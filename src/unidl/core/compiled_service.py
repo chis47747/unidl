@@ -8,6 +8,7 @@ import importlib.util
 import platform
 import re
 import sys
+import sysconfig
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -15,14 +16,28 @@ from typing import Any
 from .service import Service, registry
 
 _VERSION_RE = re.compile(r"\d+")
+_CPYTHON_ABI_RE = re.compile(r"^(?:cpython|cp)[_-]?(\d+(?:\.\d+)?)$")
+_ABI3_PATTERNS = (
+    re.compile(r"^abi3(?:[_-]?(?:(?:cpython|cp|py)[_-]?)?(\d+(?:\.\d+)?))?$"),
+    re.compile(r"^(?:cpython|cp|py)[_-]?(\d+(?:\.\d+)?)[_-]?abi3$"),
+)
 
 
 class CompiledServiceError(ImportError):
     """A compiled-only service package is invalid or cannot be loaded."""
 
 
+def _is_free_threaded_runtime() -> bool:
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        return True
+    return "t" in str(getattr(sys, "abiflags", "") or "")
+
+
 def runtime_abi() -> str:
-    return str(getattr(sys.implementation, "cache_tag", "") or "")
+    tag = str(getattr(sys.implementation, "cache_tag", "") or "")
+    if tag and _is_free_threaded_runtime() and not tag.lower().endswith("t"):
+        return f"{tag}t"
+    return tag
 
 
 def runtime_platform() -> str:
@@ -37,24 +52,79 @@ def runtime_platform() -> str:
     return f"{system}-{machine}"
 
 
-def _abi_matches(current: str, candidate: object) -> bool:
+def _parse_py_version(raw: str) -> tuple[int, int] | None:
+    text = raw.strip()
+    if "." in text:
+        parts = text.split(".")
+        if len(parts) == 2 and all(part.isdecimal() for part in parts):
+            return (int(parts[0]), int(parts[1]))
+        return None
+    if text.isdecimal() and len(text) >= 2:
+        return (int(text[0]), int(text[1:]))
+    return None
+
+
+def _parse_standard_cpython_version(abi_tag: str) -> tuple[int, int] | None:
+    match = _CPYTHON_ABI_RE.match(str(abi_tag or "").strip().lower())
+    if not match:
+        return None
+    return _parse_py_version(match.group(1))
+
+
+def _parse_abi3_min_version(candidate: object) -> tuple[int, int] | None:
+    raw = str(candidate or "").strip().lower()
+    if not raw:
+        return None
+    for pattern in _ABI3_PATTERNS:
+        match = pattern.match(raw)
+        if match:
+            group = match.group(1)
+            return (3, 2) if group is None else _parse_py_version(group)
+    return None
+
+
+def _abi_match_rank(current: str, candidate: object) -> int:
     value = str(candidate or "").strip().lower().replace("-", "")
-    active = current.lower().replace("-", "")
+    active = str(current or "").strip().lower().replace("-", "")
+    if not value or not active:
+        return 0
     # Hand-written manifests commonly use ``cp312`` while Python exposes
     # ``cpython-312`` as its cache tag. Accept both spellings (and the bare
     # version) without accepting a neighbouring ABI.
     version = active.removeprefix("cpython").removeprefix("python")
-    return value in {active, version, f"cp{version}"}
+    if value in {active, version, f"cp{version}"}:
+        return 2
+    min_version = _parse_abi3_min_version(candidate)
+    if min_version is None:
+        return 0
+    current_version = _parse_standard_cpython_version(current)
+    if current_version is None:
+        return 0
+    if current_version[0] == min_version[0] == 3 and current_version >= min_version:
+        return 1
+    return 0
+
+
+def _abi_matches(current: str, candidate: object) -> bool:
+    return _abi_match_rank(current, candidate) > 0
+
+
+def _platform_match_rank(current: str, candidate: object) -> int:
+    value = str(candidate or "").strip().lower().replace("-", "_")
+    active = str(current or "").strip().lower().replace("-", "_")
+    if not value or not active:
+        return 0
+    if value.replace("amd64", "x86_64") == active.replace("amd64", "x86_64"):
+        return 2
+    if value == "any":
+        return 1
+    if value == "macos_universal2" and active.startswith("macos_"):
+        return 1
+    return 0
 
 
 def _platform_matches(current: str, candidate: object) -> bool:
-    value = str(candidate or "").strip().lower().replace("-", "_")
-    active = current.lower().replace("-", "_")
-    if value in {active, "any"}:
-        return True
-    if value == "macos_universal2" and active.startswith("macos_"):
-        return True
-    return value.replace("amd64", "x86_64") == active.replace("amd64", "x86_64")
+    return _platform_match_rank(current, candidate) > 0
 
 
 def _version_tuple(value: object) -> tuple[int, ...]:
@@ -110,8 +180,10 @@ def _variant_manifest(
     variants_root = root_path.parent / raw_dir
     if not variants_root.is_dir():
         raise CompiledServiceError(f"compiled service variants directory is missing: {variants_root}")
-    candidates: list[tuple[str, Path, dict[str, Any]]] = []
+    candidates: list[tuple[tuple[int, int], tuple[str, Path, dict[str, Any]]]] = []
     reasons: list[str] = []
+    abi = runtime_abi()
+    platform_tag = runtime_platform()
     for child in sorted(variants_root.iterdir(), key=lambda path: path.name.casefold()):
         if not child.is_dir() or not child.name.isidentifier():
             continue
@@ -130,7 +202,9 @@ def _variant_manifest(
         if compatibility:
             reasons.append(f"{child.name}: {compatibility}")
             continue
-        candidates.append((package, manifest, metadata))
+        abi_rank = max((_abi_match_rank(abi, item) for item in metadata.get("python_abis", ())), default=0)
+        platform_rank = max((_platform_match_rank(platform_tag, item) for item in metadata.get("platforms", ())), default=0)
+        candidates.append(((abi_rank, platform_rank), (package, manifest, metadata)))
     if not candidates:
         detail = "; ".join(reasons[:4])
         suffix = f" ({detail})" if detail else ""
@@ -138,10 +212,12 @@ def _variant_manifest(
             f"no compiled service variant matches Python ABI {runtime_abi() or 'unknown'} "
             f"and platform {runtime_platform()}{suffix}"
         )
-    if len(candidates) > 1:
-        names = ", ".join(item[1].parent.name for item in candidates)
+    best_rank = max(rank for rank, _entry in candidates)
+    best_candidates = [entry for rank, entry in candidates if rank == best_rank]
+    if len(best_candidates) > 1:
+        names = ", ".join(item[1].parent.name for item in best_candidates)
         raise CompiledServiceError(f"multiple compiled service variants match this runtime: {names}")
-    return candidates[0]
+    return best_candidates[0]
 
 
 def register_compiled_services(
@@ -175,15 +251,23 @@ def register_compiled_services(
         raise CompiledServiceError("service.toml must declare entry_classes")
     module_name_full = f"{package}.{module_name}"
     variant_dir = selected_manifest.parent
-    extension_paths: dict[str, Path] = {}
-    for candidate_path in variant_dir.iterdir():
+    suffix_order = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+    ranked_extensions: dict[str, tuple[int, Path]] = {}
+    for candidate_path in sorted(variant_dir.iterdir(), key=lambda path: path.name.casefold()):
         if not candidate_path.is_file():
             continue
-        if not any(candidate_path.name.endswith(suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES):
+        stem, dot, ext = candidate_path.name.partition(".")
+        if not stem or not dot:
             continue
-        stem = candidate_path.name.split(".", 1)[0]
-        if stem:
-            extension_paths[stem] = candidate_path
+        suffix = f".{ext}"
+        try:
+            rank = suffix_order.index(suffix)
+        except ValueError:
+            continue
+        existing_ext = ranked_extensions.get(stem)
+        if existing_ext is None or rank < existing_ext[0]:
+            ranked_extensions[stem] = (rank, candidate_path)
+    extension_paths: dict[str, Path] = {stem: path for stem, (_rank, path) in ranked_extensions.items()}
     module_path = extension_paths.get(module_name)
     try:
         if module_path is not None:

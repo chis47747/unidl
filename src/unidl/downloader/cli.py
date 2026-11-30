@@ -440,9 +440,9 @@ def _build_parser(
     g_crypt.add_argument(
         "--decrypter",
         "--decryption-engine",
-        choices=["auto", "internal", "mp4decrypt", "packager", "MP4DECRYPT", "SHAKA_PACKAGER"],
+        choices=["auto", "internal", "python", "rust", "mp4decrypt", "packager", "MP4DECRYPT", "SHAKA_PACKAGER"],
         default="auto",
-        help="Decryption engine. External names are accepted for old scripts but all decryption uses the internal engine.",
+        help="Decryption engine: auto/internal/python (Pure Python) or rust (Python + Rust accelerated). External names map to internal.",
     )
     g_crypt.add_argument("--no-decrypt", action="store_true", help="Skip decryption even if stream is marked encrypted.")
     g_crypt.add_argument("--verify-keys", action="store_true", help="Best-effort small-sample key verification for selected encrypted VOD tracks. Live streams are skipped.")
@@ -2726,6 +2726,7 @@ def _download_selected_stream(
                     current_path,
                     bounded_path(current_path.with_suffix(".dec.ts"), max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT),
                     _bbts_key_hex(keys, hls_crypto, stream),
+                    decrypter=_decrypter_for_stream(args.decrypter, stream),
                 )
             _cleanup_replaced_intermediate(previous_path, current_path, args, colors)
             if current_path not in cleanup_paths:
@@ -2784,6 +2785,7 @@ def _download_selected_stream(
                             temp_dir=_task_temp_subdir(args, "postprocess"),
                             event_callback=decrypt_event,
                             restamp_timestamps=_stream_needs_fragment_timestamp_restamp(stream),
+                            decrypter=decrypter,
                         )
                     elif result.sections:
                         if _stream_sections_need_whole_file_decryption(stream):
@@ -5219,7 +5221,14 @@ class _LivePipeMuxSession:
         patch_kid = self._candidate_patch_kid(stream, segment)
         while True:
             try:
-                return self._decrypt_pipe_fragment_once(stream, part, init_path, decrypter="internal", segment=segment, patch_kid=patch_kid)
+                return self._decrypt_pipe_fragment_once(
+                    stream,
+                    part,
+                    init_path,
+                    decrypter=decrypter or "internal",
+                    segment=segment,
+                    patch_kid=patch_kid,
+                )
             except CencFragmentKeyError as exc:
                 if not self.keys:
                     raise
@@ -5274,7 +5283,7 @@ class _LivePipeMuxSession:
         patch_kid: str | None = None,
     ) -> Path:
         output = self._pipe_work_path(stream, part, "frag.dec.mp4")
-        decrypter = "internal"
+        decrypter = _normalize_decrypter_name(decrypter or "internal")
         effective_init = self._init_for_kid(stream, init_path, patch_kid)
         decrypted = decrypt_fragmented_mp4_part(
             part,
@@ -5658,6 +5667,7 @@ def _record_live_streams(live_streams, all_streams, args, headers, keys, output,
                     current_path,
                     bounded_path(current_path.with_suffix(".dec.ts"), max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT),
                     _bbts_key_hex(keys, hls_crypto, result.stream),
+                    decrypter=_decrypter_for_stream(args.decrypter, result.stream),
                 )
             cleanup_paths.append(current_path)
             status.update("Recorded ✓", "Decrypted ✓")
@@ -5701,6 +5711,7 @@ def _record_live_streams(live_streams, all_streams, args, headers, keys, output,
                             temp_dir=_task_temp_subdir(args, "postprocess"),
                             event_callback=decrypt_event,
                             restamp_timestamps=_stream_uses_json_dvr_sequence_fragments(result.stream),
+                            decrypter=_decrypter_for_stream(args.decrypter, result.stream),
                         )
                     else:
                         current_path = decrypt_file(
@@ -9716,6 +9727,9 @@ def _pipe_min_fragment_duration(stream, segment) -> float | None:
 
 
 def _normalize_decrypter_name(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if cleaned.lower() == "rust":
+        return "rust"
     lookup = {
         "auto": "internal",
         "mp4decrypt": "internal",
@@ -9723,7 +9737,7 @@ def _normalize_decrypter_name(value: str) -> str:
         "MP4DECRYPT": "internal",
         "SHAKA_PACKAGER": "internal",
     }
-    return lookup.get(value, value or "internal")
+    return lookup.get(cleaned, cleaned or "internal")
 
 
 def _cancel_futures_now(pool: ThreadPoolExecutor, futures) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import mmap
 import os
 import shutil
+import struct
 import tempfile
 import threading
 from bisect import bisect_right
@@ -13,6 +14,7 @@ from operator import itemgetter
 from pathlib import Path
 from time import monotonic
 
+from .crypto_backend import require_rust_kernel, use_rust_decrypter
 from .mp4_metadata import box_ranges, walk_boxes
 
 CTR_SCHEMES = {b"cenc", b"cens"}
@@ -20,12 +22,25 @@ CBC_SCHEMES = {b"cbcs", b"cbc1"}
 PIFF_SAMPLE_ENCRYPTION_UUID = bytes.fromhex("a2394f525a9b4f14a2446c427c648df4")
 _AES_ECB_THREAD_LOCAL = threading.local()
 _MDAT_RANGE_START = itemgetter(0)
+_STRUCT_U16 = struct.Struct(">H")
+_STRUCT_U32 = struct.Struct(">I")
+_STRUCT_I32 = struct.Struct(">i")
+_STRUCT_U64 = struct.Struct(">Q")
+_STRUCT_SUBSAMPLE = struct.Struct(">HI")
 
 # A whole-file CENC pass should never create a second resident copy of the
-# media. Keep the original bytearray path for small fragments, but map larger
-# files and decrypt directly into a disk-backed output mapping.
+# media.  Keep the original bytearray path for small fragments (it is faster for
+# the tiny files used by unit tests), and stream standard moof+mdat files in a
+# single pass for larger inputs (falling back to a disk-backed writable mapping
+# for unusual box layouts).
 MMAP_DECRYPT_THRESHOLD = 256 * 1024 * 1024
+STREAM_FRAGMENT_MAX_BYTES = 128 * 1024 * 1024
+_STREAM_COPY_CHUNK = 4 * 1024 * 1024
 CencProgressCallback = Callable[[int, int], None]
+
+
+class _FallbackToMmap(Exception):
+    """Raised internally when a file layout requires whole-file mmap fallback."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +139,7 @@ def decrypt_cenc_fragment(
     data_callback: Callable[[bytearray], None] | None = None,
     init_metadata: CencInitMetadata | None = None,
     progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "python",
 ) -> Path | None:
     """Decrypt a fragmented MP4 media fragment that carries CENC info in sgpd/senc.
 
@@ -135,11 +151,30 @@ def decrypt_cenc_fragment(
 
     source = Path(input_path)
     output = Path(output_path)
+    if use_rust_decrypter(decrypter):
+        require_rust_kernel()
     try:
         source_size = source.stat().st_size
     except OSError:
         source_size = 0
     if source_size >= MMAP_DECRYPT_THRESHOLD:
+        if _can_stream_cenc_fragment(data_callback):
+            try:
+                return _decrypt_cenc_fragment_stream(
+                    source,
+                    source_size,
+                    output,
+                    keys,
+                    expected_kids,
+                    init_path,
+                    default_constant_iv,
+                    data_callback,
+                    init_metadata,
+                    progress_callback,
+                    decrypter=decrypter,
+                )
+            except _FallbackToMmap:
+                pass
         return _decrypt_cenc_fragment_mmap(
             source,
             output,
@@ -150,6 +185,7 @@ def decrypt_cenc_fragment(
             data_callback,
             init_metadata,
             progress_callback,
+            decrypter=decrypter,
         )
     data = bytearray(source.read_bytes())
     return _decrypt_cenc_fragment_buffer(
@@ -163,7 +199,328 @@ def decrypt_cenc_fragment(
         data_callback,
         init_metadata,
         progress_callback=progress_callback,
+        decrypter=decrypter,
     )
+
+
+def decrypt_cenc_fragment_bytes(
+    input_path: str | Path,
+    keys: Iterable[object],
+    expected_kids: Iterable[str | None] | None = None,
+    init_path: str | Path | None = None,
+    default_constant_iv: bytes | None = None,
+    data_callback: Callable[[bytearray], None] | None = None,
+    init_metadata: CencInitMetadata | None = None,
+    progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "python",
+) -> bytearray | None:
+    """Decrypt a small fragmented MP4 into an in-memory buffer without disk temp I/O."""
+    if use_rust_decrypter(decrypter):
+        require_rust_kernel()
+    source = Path(input_path)
+    data = bytearray(source.read_bytes())
+    result = _decrypt_cenc_fragment_buffer(
+        data,
+        source,
+        source,
+        keys,
+        expected_kids,
+        init_path,
+        default_constant_iv,
+        data_callback,
+        init_metadata,
+        write_output=False,
+        progress_callback=progress_callback,
+        decrypter=decrypter,
+    )
+    return data if result is not None else None
+
+
+def _can_stream_cenc_fragment(data_callback: Callable[[bytearray], None] | None) -> bool:
+    if _decrypt_cenc_fragment_buffer is not _DEFAULT_DECRYPT_CENC_FRAGMENT_BUFFER:
+        return False
+    return data_callback is None or getattr(data_callback, "__name__", "") == "_patch_encrypted_sample_entries"
+
+
+def _scan_top_level_boxes_stream(handle, total_size: int) -> list[tuple[int, int, bytes, int]]:
+    boxes: list[tuple[int, int, bytes, int]] = []
+    position = 0
+    while position + 8 <= total_size:
+        handle.seek(position)
+        header = handle.read(8)
+        if len(header) < 8:
+            break
+        size = _STRUCT_U32.unpack_from(header, 0)[0]
+        box_type = header[4:8]
+        header_size = 8
+        if size == 1:
+            if position + 16 > total_size:
+                break
+            ext = handle.read(8)
+            if len(ext) < 8:
+                break
+            size = _STRUCT_U64.unpack_from(ext, 0)[0]
+            header_size = 16
+        elif size == 0:
+            size = total_size - position
+        if size < header_size or position + size > total_size:
+            break
+        boxes.append((position, size, box_type, header_size))
+        position += size
+    if position != total_size:
+        raise _FallbackToMmap()
+    return boxes
+
+
+def _stream_copy_exact(source_handle, target_handle, size: int) -> None:
+    remaining = size
+    while remaining > 0:
+        chunk = source_handle.read(min(_STREAM_COPY_CHUNK, remaining))
+        if not chunk:
+            raise OSError("unexpected end of file while streaming MP4 box")
+        target_handle.write(chunk)
+        remaining -= len(chunk)
+
+
+def _read_exact_bytearray(source_handle, size: int) -> bytearray:
+    buf = bytearray(size)
+    view = memoryview(buf)
+    offset = 0
+    while offset < size:
+        n = source_handle.readinto(view[offset:])
+        if not n:
+            view.release()
+            raise OSError("unexpected end of file while reading MP4 fragment")
+        offset += n
+    view.release()
+    return buf
+
+
+def _decrypt_cenc_fragment_stream(
+    source: Path,
+    source_size: int,
+    output: Path,
+    keys: Iterable[object],
+    expected_kids: Iterable[str | None] | None,
+    init_path: str | Path | None,
+    default_constant_iv: bytes | None,
+    data_callback: Callable[[bytearray], None] | None,
+    init_metadata: CencInitMetadata | None,
+    progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "python",
+) -> Path | None:
+    """Single-pass streaming CENC/CBCS decryptor for large fragmented MP4 files.
+
+    Avoids the 2x disk copy and page-flush storms of copying the entire file
+    before mmap decryption.  Reads only top-level headers first (<2 ms), then
+    streams each ``moof + mdat`` fragment sequentially from source to target.
+    """
+    with source.open("rb") as source_handle:
+        boxes = _scan_top_level_boxes_stream(source_handle, source_size)
+        if not boxes:
+            raise _FallbackToMmap()
+
+        # Partition top-level boxes into standalone boxes and contiguous (moof + mdat) chunks.
+        plan: list[tuple] = []
+        moov_boxes: list[tuple[int, int, bytes, int]] = []
+        total_moofs = 0
+        has_mdat = False
+        idx = 0
+        count = len(boxes)
+        while idx < count:
+            box = boxes[idx]
+            pos, size, btype, hdr = box
+            if btype == b"moov":
+                if size > STREAM_FRAGMENT_MAX_BYTES:
+                    raise _FallbackToMmap()
+                moov_boxes.append(box)
+                plan.append(("box", box))
+                idx += 1
+            elif btype == b"moof":
+                if idx + 1 >= count or boxes[idx + 1][2] != b"mdat":
+                    raise _FallbackToMmap()
+                mdat_box = boxes[idx + 1]
+                frag_end = mdat_box[0] + mdat_box[1]
+                if frag_end - pos > STREAM_FRAGMENT_MAX_BYTES:
+                    raise _FallbackToMmap()
+                plan.append(("frag", pos, frag_end, box, mdat_box))
+                total_moofs += 1
+                has_mdat = True
+                idx += 2
+            else:
+                if btype == b"mdat":
+                    has_mdat = True
+                plan.append(("box", box))
+                idx += 1
+
+        if total_moofs == 0 or not has_mdat:
+            raise _FallbackToMmap()
+
+        moov_blob = b""
+        if moov_boxes:
+            parts: list[bytes] = []
+            for pos, size, _btype, _hdr in moov_boxes:
+                source_handle.seek(pos)
+                parts.append(source_handle.read(size))
+            moov_blob = b"".join(parts)
+
+        default_groups_by_track: dict[int, _SeigGroup] = {}
+        if init_metadata is None and init_path is not None:
+            init = Path(init_path)
+            init_data = moov_blob if _same_file(init, source) else init.read_bytes()
+            init_metadata = parse_cenc_init_metadata(init_data, expected_kids)
+        sample_entry_encrypted_by_track: dict[int, tuple[bool, ...]] = {}
+        if init_metadata is not None:
+            schemes = init_metadata.schemes
+            if schemes and not any(scheme in CTR_SCHEMES or scheme in CBC_SCHEMES for scheme in schemes):
+                return None
+            default_groups_by_track = dict(init_metadata.default_groups_by_track)
+            sample_entry_encrypted_by_track = dict(init_metadata.sample_entry_encrypted_by_track)
+        if default_constant_iv:
+            default_groups_by_track = _with_default_constant_iv(default_groups_by_track, default_constant_iv)
+        has_constant_iv_defaults = any(group.constant_iv for group in default_groups_by_track.values())
+        key_map, fallback_key = _fragment_key_map(keys, expected_kids)
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        temporary_fd = -1
+        try:
+            temporary_fd, temporary_name = tempfile.mkstemp(
+                prefix=f".{output.name}.",
+                suffix=".tmp",
+                dir=output.parent,
+            )
+            temporary = Path(temporary_name)
+            os.close(temporary_fd)
+            temporary_fd = -1
+
+            changed = False
+            handled_clear = False
+            saw_fragment_markers = False
+            saw_encryption_group = False
+            moof_index = 0
+            last_progress = 0.0
+            if progress_callback:
+                progress_callback(0, total_moofs)
+                last_progress = monotonic()
+
+            source_handle.seek(0)
+            with temporary.open("wb", buffering=_STREAM_COPY_CHUNK) as target_handle:
+                for item in plan:
+                    if item[0] == "box":
+                        pos, size, btype, _hdr = item[1]
+                        if btype == b"moov" and data_callback is not None:
+                            moov_buf = _read_exact_bytearray(source_handle, size)
+                            data_callback(moov_buf)
+                            target_handle.write(moov_buf)
+                        else:
+                            _stream_copy_exact(source_handle, target_handle, size)
+                        continue
+
+                    _kind, frag_start, frag_end, moof_box, mdat_box = item
+                    frag_size = frag_end - frag_start
+                    buf = _read_exact_bytearray(source_handle, frag_size)
+                    moof_size = moof_box[1]
+                    moof_header = moof_box[3]
+                    mdat_rel_start = (mdat_box[0] - frag_start) + mdat_box[3]
+                    mdat_ranges = [(mdat_rel_start, frag_size)]
+
+                    frag_has_markers = False
+                    frag_changed = False
+                    frag_clear = False
+                    with memoryview(buf) as view:
+                        for traf_pos, traf_size, box_type, traf_header in _mp4_boxes(buf, moof_header, moof_size):
+                            if box_type != b"traf":
+                                continue
+                            traf_start = traf_pos + traf_header
+                            traf_end = traf_pos + traf_size
+                            has_saiz = False
+                            has_saio = False
+                            for cpos, csize, ctype, chdr in _mp4_boxes(buf, traf_start, traf_end):
+                                if ctype == b"senc" or (
+                                    ctype == b"uuid"
+                                    and _is_piff_sample_encryption_box(buf, cpos, csize, chdr)
+                                ):
+                                    frag_has_markers = True
+                                elif ctype == b"saiz":
+                                    has_saiz = True
+                                elif ctype == b"saio":
+                                    has_saio = True
+                                elif ctype in {b"sgpd", b"sbgp"}:
+                                    payload = cpos + chdr
+                                    if payload + 8 <= cpos + csize and bytes(view[payload + 4 : payload + 8]) == b"seig":
+                                        saw_encryption_group = True
+                            if has_saiz and has_saio:
+                                frag_has_markers = True
+                            res = _decrypt_traf(
+                                buf,
+                                0,
+                                traf_start,
+                                traf_end,
+                                mdat_ranges,
+                                key_map,
+                                fallback_key,
+                                default_groups_by_track,
+                                sample_entry_encrypted_by_track,
+                                view=view,
+                                decrypter=decrypter,
+                            )
+                            if res.changed:
+                                frag_changed = True
+                                changed = True
+                            if res.handled_clear:
+                                frag_clear = True
+                                handled_clear = True
+
+                    if frag_has_markers:
+                        saw_fragment_markers = True
+                        if not frag_changed and not frag_clear:
+                            # Fragment carried encryption metadata but did not match its
+                            # immediately following mdat (e.g. non-adjacent data_offset).
+                            raise _FallbackToMmap()
+
+                    if frag_changed or frag_clear:
+                        _mark_fragment_encryption_boxes_clear_in_range(buf, moof_header, moof_size)
+
+                    target_handle.write(buf)
+                    moof_index += 1
+                    if progress_callback:
+                        now = monotonic()
+                        if moof_index == total_moofs or now - last_progress >= 0.5:
+                            progress_callback(moof_index, total_moofs)
+                            last_progress = now
+
+                if not saw_fragment_markers and not has_constant_iv_defaults:
+                    explicitly_clear = (
+                        init_metadata is not None
+                        and not init_metadata.schemes
+                        and not init_metadata.default_groups_by_track
+                        and not saw_encryption_group
+                        and not _has_box_type(moov_blob, b"tenc")
+                        and not _has_box_type(moov_blob, b"sinf")
+                        and not _has_encryption_group_boxes(moov_blob)
+                        and bool(sample_entry_encrypted_by_track)
+                        and all(entries and not any(entries) for entries in sample_entry_encrypted_by_track.values())
+                    )
+                    if not explicitly_clear:
+                        return None
+                elif not changed and not handled_clear:
+                    return None
+                target_handle.flush()
+
+            temporary.replace(output)
+            return output
+        finally:
+            if temporary_fd >= 0:
+                try:
+                    os.close(temporary_fd)
+                except OSError:
+                    pass
+            try:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _decrypt_cenc_fragment_mmap(
@@ -176,6 +533,7 @@ def _decrypt_cenc_fragment_mmap(
     data_callback: Callable[[bytearray], None] | None,
     init_metadata: CencInitMetadata | None,
     progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "python",
 ) -> Path | None:
     """Decrypt a large fragmented MP4 without materialising it in RAM.
 
@@ -236,6 +594,7 @@ def _decrypt_cenc_fragment_mmap(
                     write_output=False,
                     release_callback=release_pages_through,
                     progress_callback=progress_callback,
+                    decrypter=decrypter,
                 )
                 if result is None:
                     return None
@@ -269,6 +628,7 @@ def _decrypt_cenc_fragment_buffer(
     write_output: bool = True,
     release_callback: Callable[[int], None] | None = None,
     progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "python",
 ) -> Path | None:
     has_fragment_markers = _has_fragment_cenc_markers(data)
     default_groups_by_track: dict[int, _SeigGroup] = {}
@@ -311,6 +671,7 @@ def _decrypt_cenc_fragment_buffer(
         sample_entry_encrypted_by_track,
         release_callback,
         progress_callback,
+        decrypter=decrypter,
     )
     if not result.changed and not result.handled_clear:
         return None
@@ -322,6 +683,9 @@ def _decrypt_cenc_fragment_buffer(
     if write_output:
         output.write_bytes(data)
     return output
+
+
+_DEFAULT_DECRYPT_CENC_FRAGMENT_BUFFER = _decrypt_cenc_fragment_buffer
 
 
 def parse_cenc_init_metadata(data: bytes | bytearray, expected_kids: Iterable[str | None] | None = None) -> CencInitMetadata:
@@ -379,12 +743,12 @@ def _decrypt_fragment_data(
     sample_entry_encrypted_by_track: dict[int, tuple[bool, ...]] | None = None,
     release_callback: Callable[[int], None] | None = None,
     progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "python",
 ) -> _FragmentDecryptResult:
     mdat_ranges = _top_level_mdat_payload_ranges(data)
     if not mdat_ranges:
         return _FragmentDecryptResult()
     changed = False
-    handled_clear = False
     handled_clear = False
     moofs = [box for box in _mp4_boxes(data) if box[2] == b"moof"]
     last_progress = 0.0
@@ -394,24 +758,27 @@ def _decrypt_fragment_data(
     for moof_index, (moof_position, moof_size, _box_type, moof_header) in enumerate(moofs):
         moof_start = moof_position
         moof_end = moof_position + moof_size
-        for traf_position, traf_size, box_type, traf_header in _mp4_boxes(data, moof_position + moof_header, moof_end):
-            if box_type != b"traf":
-                continue
-            result = _decrypt_traf(
-                data,
-                moof_start,
-                traf_position + traf_header,
-                traf_position + traf_size,
-                mdat_ranges,
-                key_map,
-                fallback_key,
-                default_groups_by_track or {},
-                sample_entry_encrypted_by_track or {},
-            )
-            if result.changed:
-                changed = True
-            if result.handled_clear:
-                handled_clear = True
+        with memoryview(data) as view:
+            for traf_position, traf_size, box_type, traf_header in _mp4_boxes(data, moof_position + moof_header, moof_end):
+                if box_type != b"traf":
+                    continue
+                result = _decrypt_traf(
+                    data,
+                    moof_start,
+                    traf_position + traf_header,
+                    traf_position + traf_size,
+                    mdat_ranges,
+                    key_map,
+                    fallback_key,
+                    default_groups_by_track or {},
+                    sample_entry_encrypted_by_track or {},
+                    view=view,
+                    decrypter=decrypter,
+                )
+                if result.changed:
+                    changed = True
+                if result.handled_clear:
+                    handled_clear = True
         if release_callback:
             next_moof = moofs[moof_index + 1][0] if moof_index + 1 < len(moofs) else len(data)
             release_callback(next_moof)
@@ -433,6 +800,9 @@ def _decrypt_traf(
     fallback_key: bytes | None,
     default_groups_by_track: dict[int, _SeigGroup],
     sample_entry_encrypted_by_track: dict[int, tuple[bool, ...]],
+    *,
+    view: memoryview | None = None,
+    decrypter: str = "python",
 ) -> _FragmentDecryptResult:
     default_sample_size: int | None = None
     track_id: int | None = None
@@ -487,11 +857,17 @@ def _decrypt_traf(
     if not sample_groups:
         return _FragmentDecryptResult()
 
+    rust_kernel = require_rust_kernel() if use_rust_decrypter(decrypter) else None
+    rust_ops: list[tuple[list[tuple[int, int]], bytes, bytes, bool, int, int]] | None = (
+        [] if rust_kernel is not None else None
+    )
+
     for group in groups:
         senc_by_iv_size.setdefault(group.iv_size, _parse_senc(data, traf_start, traf_end, group.iv_size))
 
     changed = False
     handled_clear = False
+    truncated = False
     sample_index = 0
     next_sample_start: int | None = None
     for trun in truns:
@@ -500,7 +876,8 @@ def _decrypt_traf(
             sample_start = _first_mdat_payload_start(mdat_ranges)
         for sample_size in trun.sample_sizes:
             if sample_index >= len(sample_groups):
-                return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear)
+                truncated = True
+                break
             group = sample_groups[sample_index]
             sample_encryptions = senc_by_iv_size.get(group.iv_size) or []
             if not sample_encryptions:
@@ -510,18 +887,22 @@ def _decrypt_traf(
                 )
             if sample_encryptions:
                 if sample_index >= len(sample_encryptions):
-                    return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear)
+                    truncated = True
+                    break
                 enc = sample_encryptions[sample_index]
                 if not enc.iv and group.constant_iv is not None:
                     enc = _SampleEncryption(group.constant_iv, enc.subsamples)
             elif group.constant_iv is not None:
                 enc = _SampleEncryption(group.constant_iv, ())
             else:
-                return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear)
+                truncated = True
+                break
+            subsamples = enc.subsamples
             clear_only = (
-                bool(enc.subsamples)
-                and all(encrypted_size == 0 for _clear_size, encrypted_size in enc.subsamples)
-                and sum(clear_size for clear_size, _encrypted_size in enc.subsamples) == sample_size
+                bool(subsamples)
+                and subsamples[0][1] == 0
+                and all(encrypted_size == 0 for _clear_size, encrypted_size in subsamples)
+                and sum(clear_size for clear_size, _encrypted_size in subsamples) == sample_size
             )
             if clear_only:
                 # A CENC sample may be explicitly all-clear while its track still
@@ -535,12 +916,55 @@ def _decrypt_traf(
             key = key_map.get(group.kid) or fallback_key
             if key is None:
                 raise CencFragmentKeyError(group.kid)
-            if _decrypt_sample(data, sample_start, sample_size, enc, key, mdat_ranges, group):
+            if rust_ops is not None:
+                ranges = _collect_sample_cipher_ranges(sample_start, sample_size, enc, mdat_ranges)
+                if ranges:
+                    rust_ops.append(
+                        (
+                            ranges,
+                            key,
+                            enc.iv,
+                            group.scheme in CBC_SCHEMES,
+                            group.crypt_byte_block,
+                            group.skip_byte_block,
+                        )
+                    )
+            elif _decrypt_sample(data, sample_start, sample_size, enc, key, mdat_ranges, group, view=view):
                 changed = True
             sample_start += sample_size
             next_sample_start = sample_start
             sample_index += 1
+        if truncated:
+            break
+    if rust_ops:
+        if rust_kernel.decrypt_cenc_traf_inplace(data, rust_ops):
+            changed = True
     return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear)
+
+
+def _collect_sample_cipher_ranges(
+    sample_start: int,
+    sample_size: int,
+    enc: _SampleEncryption,
+    mdat_ranges: list[tuple[int, int]],
+) -> list[tuple[int, int]] | None:
+    if sample_size <= 0 or not _range_inside_any(sample_start, sample_start + sample_size, mdat_ranges):
+        return None
+    ranges: list[tuple[int, int]] = []
+    if enc.subsamples:
+        cursor = sample_start
+        sample_end = sample_start + sample_size
+        for clear_size, encrypted_size in enc.subsamples:
+            cursor += clear_size
+            encrypted_end = cursor + encrypted_size
+            if encrypted_size > 0:
+                if encrypted_end > sample_end:
+                    return None
+                ranges.append((cursor, encrypted_end))
+            cursor = encrypted_end
+    else:
+        ranges.append((sample_start, sample_start + sample_size))
+    return ranges or None
 
 
 def _decrypt_sample(
@@ -551,47 +975,41 @@ def _decrypt_sample(
     key: bytes,
     mdat_ranges: list[tuple[int, int]],
     group: _SeigGroup,
+    *,
+    view: memoryview | None = None,
 ) -> bool:
-    if sample_size <= 0 or not _range_inside_any(sample_start, sample_start + sample_size, mdat_ranges):
-        return False
-    ranges: list[tuple[int, int]] = []
-    if enc.subsamples:
-        cursor = sample_start
-        sample_end = sample_start + sample_size
-        for clear_size, encrypted_size in enc.subsamples:
-            cursor += clear_size
-            encrypted_end = cursor + encrypted_size
-            if encrypted_size > 0:
-                if encrypted_end > sample_end:
-                    return False
-                ranges.append((cursor, encrypted_end))
-            cursor = encrypted_end
-    else:
-        ranges.append((sample_start, sample_start + sample_size))
+    ranges = _collect_sample_cipher_ranges(sample_start, sample_size, enc, mdat_ranges)
     if not ranges:
         return False
-    if len(ranges) == 1:
-        start, end = ranges[0]
-        encrypted = data[start:end]
+    own_view = view is None
+    mv = memoryview(data) if own_view else view
+    try:
         if group.scheme in CBC_SCHEMES:
-            clear = _aes_cbc_decrypt_pattern(key, enc.iv, encrypted, group.crypt_byte_block, group.skip_byte_block)
-        else:
-            clear = _aes_ctr_crypt(key, enc.iv, encrypted)
-        data[start:end] = clear
-        return True
-    if group.scheme in CBC_SCHEMES:
-        for start, end in ranges:
-            data[start:end] = _aes_cbc_decrypt_pattern(key, enc.iv, data[start:end], group.crypt_byte_block, group.skip_byte_block)
-        return True
-    else:
-        encrypted = b"".join(data[start:end] for start, end in ranges)
+            iv = enc.iv
+            cb = group.crypt_byte_block
+            sb = group.skip_byte_block
+            for start, end in ranges:
+                _aes_cbc_decrypt_pattern_inplace(mv, start, end, key, iv, cb, sb)
+            return True
+        if len(ranges) == 1:
+            start, end = ranges[0]
+            mv[start:end] = _aes_ctr_crypt(key, enc.iv, mv[start:end])
+            return True
+        encrypted = b"".join(mv[start:end] for start, end in ranges)
         clear = _aes_ctr_crypt(key, enc.iv, encrypted)
-        cursor = 0
-        for start, end in ranges:
-            size = end - start
-            data[start:end] = clear[cursor : cursor + size]
-            cursor += size
+        clear_mv = memoryview(clear)
+        try:
+            cursor = 0
+            for start, end in ranges:
+                size = end - start
+                mv[start:end] = clear_mv[cursor : cursor + size]
+                cursor += size
+        finally:
+            clear_mv.release()
         return True
+    finally:
+        if own_view:
+            mv.release()
 
 
 def _parse_tfhd(data: bytes | bytearray, position: int, size: int, header_size: int) -> _TfhdInfo | None:
@@ -713,38 +1131,42 @@ def _parse_trun(
     default_sample_size: int | None,
 ) -> _TrunInfo | None:
     payload = position + header_size
-    if payload + 8 > position + size:
+    end = position + size
+    if payload + 8 > end:
         return None
-    flags = int.from_bytes(data[payload + 1 : payload + 4], "big")
+    flags = (data[payload + 1] << 16) | (data[payload + 2] << 8) | data[payload + 3]
     cursor = payload + 4
-    sample_count = int.from_bytes(data[cursor : cursor + 4], "big")
+    sample_count = _STRUCT_U32.unpack_from(data, cursor)[0]
     cursor += 4
     data_offset: int | None = None
     if flags & 0x000001:
-        if cursor + 4 > position + size:
+        if cursor + 4 > end:
             return None
-        data_offset = int.from_bytes(data[cursor : cursor + 4], "big", signed=True)
+        data_offset = _STRUCT_I32.unpack_from(data, cursor)[0]
         cursor += 4
     if flags & 0x000004:
         cursor += 4
-    sample_sizes: list[int] = []
-    for _ in range(sample_count):
-        if flags & 0x000100:
-            cursor += 4
-        if flags & 0x000200:
-            if cursor + 4 > position + size:
-                return None
-            sample_sizes.append(int.from_bytes(data[cursor : cursor + 4], "big"))
-            cursor += 4
-        elif default_sample_size is not None:
-            sample_sizes.append(default_sample_size)
-        else:
-            return None
-        if flags & 0x000400:
-            cursor += 4
-        if flags & 0x000800:
-            cursor += 4
-    return _TrunInfo(tuple(sample_sizes), data_offset)
+    has_duration = bool(flags & 0x000100)
+    has_size = bool(flags & 0x000200)
+    has_flags = bool(flags & 0x000400)
+    has_cts = bool(flags & 0x000800)
+    if not has_size:
+        if default_sample_size is None:
+            return None if sample_count else _TrunInfo((), data_offset)
+        return _TrunInfo((default_sample_size,) * sample_count, data_offset)
+    stride = 4 * (has_duration + has_size + has_flags + has_cts)
+    if cursor + sample_count * stride > end:
+        return None
+    size_cursor = cursor + (4 if has_duration else 0)
+    unpack_u32 = _STRUCT_U32.unpack_from
+    if stride == 4:
+        sample_sizes = struct.unpack_from(f">{sample_count}I", data, size_cursor)
+    else:
+        sample_sizes = tuple(
+            unpack_u32(data, size_cursor + i * stride)[0]
+            for i in range(sample_count)
+        )
+    return _TrunInfo(sample_sizes, data_offset)
 
 
 def _parse_sgpd_seig(data: bytes | bytearray, position: int, size: int, header_size: int) -> list[_SeigGroup]:
@@ -836,6 +1258,8 @@ def _expand_sample_groups(groups: list[_SeigGroup], sbgp_entries: list[tuple[int
 
 
 def _parse_senc(data: bytes | bytearray, traf_start: int, traf_end: int, iv_size: int) -> list[_SampleEncryption]:
+    unpack_u16 = _STRUCT_U16.unpack_from
+    unpack_sub = _STRUCT_SUBSAMPLE.unpack_from
     for position, size, box_type, header_size in _mp4_boxes(data, traf_start, traf_end):
         if box_type == b"uuid" and _is_piff_sample_encryption_box(data, position, size, header_size):
             payload = position + header_size + len(PIFF_SAMPLE_ENCRYPTION_UUID)
@@ -843,32 +1267,43 @@ def _parse_senc(data: bytes | bytearray, traf_start: int, traf_end: int, iv_size
             payload = position + header_size
         else:
             continue
-        if payload + 8 > position + size:
+        box_end = position + size
+        if payload + 8 > box_end:
             return []
-        flags = int.from_bytes(data[payload + 1 : payload + 4], "big")
+        flags = (data[payload + 1] << 16) | (data[payload + 2] << 8) | data[payload + 3]
         cursor = payload + 4
-        sample_count = int.from_bytes(data[cursor : cursor + 4], "big")
+        sample_count = _STRUCT_U32.unpack_from(data, cursor)[0]
         cursor += 4
+        has_subsamples = bool(flags & 0x000002)
         samples: list[_SampleEncryption] = []
-        for _ in range(sample_count):
-            if cursor + iv_size > position + size:
-                return samples
-            iv = bytes(data[cursor : cursor + iv_size])
-            cursor += iv_size
-            subsamples: list[tuple[int, int]] = []
-            if flags & 0x000002:
-                if cursor + 2 > position + size:
+        with memoryview(data) as view:
+            for _ in range(sample_count):
+                if cursor + iv_size > box_end:
                     return samples
-                subsample_count = int.from_bytes(data[cursor : cursor + 2], "big")
-                cursor += 2
-                for _sub in range(subsample_count):
-                    if cursor + 6 > position + size:
+                iv = bytes(view[cursor : cursor + iv_size])
+                cursor += iv_size
+                if has_subsamples:
+                    if cursor + 2 > box_end:
                         return samples
-                    clear_size = int.from_bytes(data[cursor : cursor + 2], "big")
-                    encrypted_size = int.from_bytes(data[cursor + 2 : cursor + 6], "big")
-                    subsamples.append((clear_size, encrypted_size))
-                    cursor += 6
-            samples.append(_SampleEncryption(iv, tuple(subsamples)))
+                    subsample_count = unpack_u16(data, cursor)[0]
+                    cursor += 2
+                    if cursor + subsample_count * 6 > box_end:
+                        subsamples: list[tuple[int, int]] = []
+                        for _sub in range(subsample_count):
+                            if cursor + 6 > box_end:
+                                return samples
+                            subsamples.append(unpack_sub(data, cursor))
+                            cursor += 6
+                        samples.append(_SampleEncryption(iv, tuple(subsamples)))
+                    else:
+                        subsamples_tuple = tuple(
+                            unpack_sub(data, cursor + i * 6)
+                            for i in range(subsample_count)
+                        )
+                        cursor += subsample_count * 6
+                        samples.append(_SampleEncryption(iv, subsamples_tuple))
+                else:
+                    samples.append(_SampleEncryption(iv, ()))
         return samples
     return []
 
@@ -1306,31 +1741,91 @@ _RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
 _INV_SBOX: list[int] | None = None
 
 
-def _aes_ctr_crypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+def _aes_ctr_crypt(key: bytes, iv: bytes, data: bytes | memoryview) -> bytes:
     if not data:
         return b""
     if len(key) != 16:
         raise ValueError("AES-128 key must be 16 bytes.")
-    counter = _ctr_initial_counter(iv)
-    counter_block = counter.to_bytes(16, "big")
+    if len(iv) == 16:
+        counter_block = iv
+    elif len(iv) == 8:
+        counter_block = iv + b"\x00\x00\x00\x00\x00\x00\x00\x00"
+    else:
+        raise ValueError(f"Unsupported CENC IV size: {len(iv)}")
     cryptography_backend = _cryptography_cipher_backend()
     if cryptography_backend is not None:
-        Cipher, algorithms, modes = cryptography_backend
-        decryptor = Cipher(algorithms.AES(key), modes.CTR(counter_block)).decryptor()
+        Cipher, _algorithms, modes = cryptography_backend
+        decryptor = Cipher(_cryptography_aes_algorithm(key), modes.CTR(counter_block)).decryptor()
         return decryptor.update(data) + decryptor.finalize()
     crypto_aes = _crypto_aes_module()
     if crypto_aes is not None:
         AES = crypto_aes
-        cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=counter)
-        return cipher.decrypt(data)
+        cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=int.from_bytes(counter_block, "big"))
+        return cipher.decrypt(bytes(data) if isinstance(data, memoryview) else data)
+    raw = bytes(data) if isinstance(data, memoryview) else data
+    counter = int.from_bytes(counter_block, "big")
     expanded = _aes128_expand_key(key)
     output = bytearray()
-    for offset in range(0, len(data), 16):
-        block = data[offset : offset + 16]
+    for offset in range(0, len(raw), 16):
+        block = raw[offset : offset + 16]
         keystream = _aes128_encrypt_block(counter.to_bytes(16, "big"), expanded)
         output.extend(bytes(value ^ keystream[index] for index, value in enumerate(block)))
         counter = (counter + 1) & ((1 << 128) - 1)
     return bytes(output)
+
+
+def _aes_cbc_decrypt_pattern_inplace(
+    view: memoryview,
+    start: int,
+    end: int,
+    key: bytes,
+    iv: bytes,
+    crypt_byte_block: int = 0,
+    skip_byte_block: int = 0,
+) -> None:
+    if len(key) != 16:
+        raise ValueError("AES-128 key must be 16 bytes.")
+    if len(iv) != 16:
+        raise ValueError(f"Unsupported CBCS IV size: {len(iv)}")
+    full_length = ((end - start) // 16) * 16
+    if full_length <= 0:
+        return
+    stop = start + full_length
+    if crypt_byte_block <= 0 or skip_byte_block <= 0:
+        view[start:stop] = _aes_cbc_decrypt_full_blocks(key, iv, view[start:stop])
+        return
+
+    csize = crypt_byte_block * 16
+    step = (crypt_byte_block + skip_byte_block) * 16
+    # In CBCS pattern mode, CBC chaining carries across only the encrypted
+    # stripes (ignoring skipped stripes). Gathering those stripes into one
+    # contiguous buffer and decrypting with a single hardware AES-CBC call is
+    # mathematically identical while avoiding copying the clear (typically 90%)
+    # bytes at all.
+    full_stop = start + (full_length // step) * step
+    if full_stop < stop:
+        enc_blob = b"".join(
+            [
+                *(view[o : o + csize] for o in range(start, full_stop, step)),
+                view[full_stop : min(full_stop + csize, stop)],
+            ]
+        )
+    else:
+        enc_blob = b"".join(view[o : o + csize] for o in range(start, full_stop, step))
+    if not enc_blob:
+        return
+    clear_blob = _aes_cbc_decrypt_full_blocks(key, iv, enc_blob)
+    clear_mv = memoryview(clear_blob)
+    try:
+        src = 0
+        for dst in range(start, full_stop, step):
+            view[dst : dst + csize] = clear_mv[src : src + csize]
+            src += csize
+        if full_stop < stop:
+            rem = min(csize, stop - full_stop)
+            view[full_stop : full_stop + rem] = clear_mv[src : src + rem]
+    finally:
+        clear_mv.release()
 
 
 def _aes_cbc_decrypt_pattern(
@@ -1349,87 +1844,39 @@ def _aes_cbc_decrypt_pattern(
     full_length = (len(data) // 16) * 16
     if full_length <= 0:
         return data
-    encrypted = data[:full_length]
-    tail = data[full_length:]
     if crypt_byte_block <= 0 or skip_byte_block <= 0:
-        return _aes_cbc_decrypt_full_blocks(key, iv, encrypted) + tail
-
-    native_clear = _aes_cbc_decrypt_pattern_native(key, iv, encrypted, crypt_byte_block, skip_byte_block)
-    if native_clear is not None:
-        return native_clear + tail
-
-    expanded = _aes128_expand_key(key)
-    output = bytearray()
-    previous_cipher = iv
-    offset = 0
-    while offset < len(encrypted):
-        crypt_length = min(crypt_byte_block * 16, len(encrypted) - offset)
-        if crypt_length:
-            crypt_piece = encrypted[offset : offset + crypt_length]
-            clear_piece, previous_cipher = _aes_cbc_decrypt_blocks_with_chain(crypt_piece, previous_cipher, expanded)
-            output.extend(clear_piece)
-            offset += crypt_length
-        skip_length = min(skip_byte_block * 16, len(encrypted) - offset)
-        if skip_length:
-            output.extend(encrypted[offset : offset + skip_length])
-            offset += skip_length
-    return bytes(output) + tail
-
-
-def _aes_cbc_decrypt_pattern_native(
-    key: bytes,
-    iv: bytes,
-    data: bytes,
-    crypt_byte_block: int,
-    skip_byte_block: int,
-) -> bytes | None:
-    decrypt_ecb = _make_aes_ecb_decryptor(key)
-    if decrypt_ecb is None:
-        return None
-    encrypted_chunks: list[bytes] = []
-    previous_chunks: list[bytes] = []
-    positions: list[tuple[int, int]] = []
+        return _aes_cbc_decrypt_full_blocks(key, iv, data[:full_length]) + data[full_length:]
     output = bytearray(data)
-    previous_cipher = iv
-    offset = 0
-    while offset < len(data):
-        crypt_length = min(crypt_byte_block * 16, len(data) - offset)
-        if crypt_length:
-            crypt_piece = data[offset : offset + crypt_length]
-            encrypted_chunks.append(crypt_piece)
-            previous_chunks.append(previous_cipher + crypt_piece[:-16])
-            positions.append((offset, crypt_length))
-            previous_cipher = crypt_piece[-16:]
-            offset += crypt_length
-        skip_length = min(skip_byte_block * 16, len(data) - offset)
-        if skip_length:
-            offset += skip_length
-    if not encrypted_chunks:
-        return bytes(output)
-    decrypted = decrypt_ecb(b"".join(encrypted_chunks))
-    clear = _xor_bytes(decrypted, b"".join(previous_chunks))
-    cursor = 0
-    for start, size in positions:
-        output[start : start + size] = clear[cursor : cursor + size]
-        cursor += size
+    with memoryview(output) as view:
+        _aes_cbc_decrypt_pattern_inplace(view, 0, len(output), key, iv, crypt_byte_block, skip_byte_block)
     return bytes(output)
 
 
-def _aes_cbc_decrypt_full_blocks(key: bytes, iv: bytes, data: bytes) -> bytes:
+def _aes_cbc_decrypt_full_blocks(key: bytes, iv: bytes, data: bytes | memoryview) -> bytes:
     if not data:
         return b""
     cryptography_backend = _cryptography_cipher_backend()
     if cryptography_backend is not None:
-        Cipher, algorithms, modes = cryptography_backend
-        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        Cipher, _algorithms, modes = cryptography_backend
+        decryptor = Cipher(_cryptography_aes_algorithm(key), modes.CBC(iv)).decryptor()
         return decryptor.update(data) + decryptor.finalize()
     crypto_aes = _crypto_aes_module()
     if crypto_aes is not None:
         AES = crypto_aes
         cipher = AES.new(key, AES.MODE_CBC, iv=iv)
-        return cipher.decrypt(data)
-    clear, _previous_cipher = _aes_cbc_decrypt_blocks_with_chain(data, iv, _aes128_expand_key(key))
+        return cipher.decrypt(bytes(data) if isinstance(data, memoryview) else data)
+    raw = bytes(data) if isinstance(data, memoryview) else data
+    clear, _previous_cipher = _aes_cbc_decrypt_blocks_with_chain(raw, iv, _aes128_expand_key(key))
     return clear
+
+
+@lru_cache(maxsize=64)
+def _cryptography_aes_algorithm(key: bytes):
+    backend = _cryptography_cipher_backend()
+    if backend is None:
+        return None
+    _Cipher, algorithms, _modes = backend
+    return algorithms.AES(key)
 
 
 def _make_aes_ecb_decryptor(key: bytes):

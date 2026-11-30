@@ -313,6 +313,7 @@ heartbeat interval is part of the shared settings contract.
 | `title_delay` | `off`, `30`, or `20-40` | `off` | Compatibility key controlled by **Download behavior**. Adds a random or fixed delay between automatically queued VOD titles. It does not delay tracks within one title or live recording segments. |
 | `muxer` | `auto` / `ffmpeg` / `mkvmerge` / `mp4box` / `none` | `auto` | Controlled by **Download behavior → Muxer**. Choose **MP4Box (MP4)** for MP4 output, or **No mux (original tracks)** to save joined, decrypted tracks separately, without audio/subtitle conversion or Hybrid processing. 3D VOD selects MP4Box automatically. Otherwise per-service **Container** chooses MKV or MP4. |
 | `segment_downloader` | `python` / `aria2c` | `python` | Compatibility key controlled by **Download behavior**. `aria2c` is used only when chosen and installed. |
+| `decrypter` | `python` / `rust` | `python` | Controlled by **Download behavior → Decrypter**. Choose built-in **Pure Python** (`python`) or **Python + Rust (accelerated)** (`rust`), which uses the optional `_unidl_crypto` PyO3/Rayon kernel (for CENC/CBCS and BBTS) while keeping container and streaming orchestration in Python. Build/inspect `_unidl_crypto` from **Readiness → Install tools** (`i`). |
 | `resume_parts` | on / off | on | Compatibility key controlled by **Download behavior**. Reuse verified segments and completed track-stage checkpoints after failure or cancellation. Off starts fresh. |
 | `check_segments_count` | on / off | on | Compatibility key controlled by **Download behavior**. Fail a track whose downloaded part count does not match the manifest. |
 | `keep_temp` | on / off | off | Compatibility key controlled by **Download behavior**. Debug mode also keeps temp files. |
@@ -391,8 +392,11 @@ finishes (and optionally **Run post-download hook on failure**,
   `{episode}`, `{year}`, `{air_date}`, `{edition}`, `{save_name}`, `{quality}`,
   `{output_dir}`, `{output_file}`, `{output_path}`, `{artifacts_json}`,
   `{artifact_count}`, and `{failure}` (each also exported as `UNIDL_<NAME>`).
-- **Process environment**: hooks inherit UniDL's process environment along with
-  the delivery metadata. Only configure commands you trust to run locally.
+- **Secret isolation**: credentials, tokens, cookies, and DRM content keys are
+  deliberately never passed to hook commands. Hooks receive a small portable
+  environment (`PATH`, locale, terminal and standard home/temp variables),
+  plus the documented `UNIDL_*` delivery metadata; unrelated variables from
+  UniDL's parent process are not inherited.
 
 ### Files & naming
 

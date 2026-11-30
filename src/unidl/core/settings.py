@@ -1305,6 +1305,14 @@ GLOBAL_SETTINGS: list[Setting] = [
         "The native engine's segment backend. aria2c is used only when chosen and installed.",
         visible=False,
     ),
+    _choice(
+        "decrypter",
+        "Decrypter",
+        [("python", "Pure Python"), ("rust", "Python + Rust (accelerated)")],
+        "python",
+        "Decryption engine for DRM media: Pure Python (built-in) or Python + Rust (uses optional _unidl_crypto kernel when built). Orchestration stays in Python.",
+        visible=False,
+    ),
     Setting(
         "resume_parts",
         "Reuse downloaded segments",

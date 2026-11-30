@@ -8,6 +8,7 @@ from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Checkbox, Label, OptionList, Static
 from textual.widgets.option_list import Option
@@ -17,6 +18,7 @@ from ..core.i18n import phrase, setting_label, setting_value, tr
 from ..core.service_repo import (
     RepoSyncResult,
     ServiceRepoSpec,
+    _redact_git_url,
     parse_service_repos,
     refresh_service_repos,
 )
@@ -25,7 +27,7 @@ from ..core.settings import Setting, Settings, service_license_settings
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card
 from .input import ClipboardInput as Input
-from .settings_layout import label_width, setting_row
+from .settings_layout import StableHelp, label_width, setting_row
 from .vault_targets import VaultCheckbox
 
 # Static declarations shared by the manager and Home's metadata-only search.
@@ -751,7 +753,7 @@ class _ServiceReposModal(ModalScreen[None]):
                 meta = " · ".join(meta_parts)
                 row = (
                     f"  {glyph}  [$accent]{escape_markup(spec.name)}[/]"
-                    f"  [$dim]{escape_markup(meta)}[/]  {escape_markup(spec.url)}"
+                    f"  [$dim]{escape_markup(meta)}[/]  {escape_markup(_redact_git_url(spec.url))}"
                 )
                 options.add_option(Option(row, id=f"repo-{index}"))
             options.highlighted = min(max(0, previous or 0), len(self._specs) - 1)
@@ -944,6 +946,7 @@ class ServicesManagerScreen(Screen[None]):
         self._rows = tuple(ident for ident, _key in SERVICE_MANAGER_ITEMS)
         self._focus_key = focus_key
         self._sources = []
+        self._help_peers: tuple[Content, ...] = ()
 
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
@@ -1033,11 +1036,22 @@ class ServicesManagerScreen(Screen[None]):
         longest = label_width(label for _, label, _ in rows)
         for ident, label, value in rows:
             options.add_option(Option(setting_row(options, label, value, longest), id=ident))
+        self._help_peers = tuple(
+            Content(text)
+            for text in (
+                tr("settings.services.help"),
+                *(tr(f"service.{ident}.help") for ident in self._rows),
+            )
+        )
         options.highlighted = min(previous or 0, len(rows) - 1)
         self._show_help(self._rows[options.highlighted or 0])
 
     def _show_help(self, ident: str) -> None:
-        self.query_one("#settings-group-help", Static).update(tr(f"service.{ident}.help"))
+        help_widget = self.query_one("#settings-group-help", Static)
+        active = Content(tr(f"service.{ident}.help"))
+        peers = self._help_peers or (active,)
+        help_widget.update(StableHelp(active, peers))
+        help_widget.scroll_y = 0
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()

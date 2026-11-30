@@ -14,7 +14,15 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .cenc_fragment import CencInitMetadata, CencProgressCallback, decrypt_cenc_fragment, load_cenc_init_metadata
+from .cenc_fragment import (
+    MMAP_DECRYPT_THRESHOLD,
+    CencInitMetadata,
+    CencProgressCallback,
+    decrypt_cenc_fragment,
+    decrypt_cenc_fragment_bytes,
+    load_cenc_init_metadata,
+)
+from .crypto_backend import use_rust_decrypter
 from .embedding import DownloadRuntime, current_download_runtime, managed_popen, managed_run
 from .mp4_metadata import box_ranges, normalize_empty_c608_samples
 from .mp4box import join_stereo_sections, require_mp4box, stereo_configurations, validate_stereo
@@ -28,6 +36,7 @@ from .utils import (
 )
 
 DecryptEventCallback = Callable[[str], None]
+_DEFAULT_DECRYPT_CENC_FRAGMENT = decrypt_cenc_fragment
 
 
 class _MP4MetadataBuffer:
@@ -279,10 +288,17 @@ def decrypt_file(
     input_path = Path(input_path)
     output = Path(output_path) if output_path else _decrypted_output_path(input_path)
     _ensure_decryption_free_space(input_path, output)
-    label = "internal MP4/CENC/CBCS"
+    label = "internal MP4/CENC/CBCS (Rust)" if use_rust_decrypter(decrypter) else "internal MP4/CENC/CBCS"
     _report_decrypt_event(event_callback, f"engine: {label}")
     try:
-        internal_output = _decrypt_internal_mp4_file(input_path, output, keys, expected_kids, progress_callback)
+        internal_output = _decrypt_internal_mp4_file(
+            input_path,
+            output,
+            keys,
+            expected_kids,
+            progress_callback,
+            decrypter=decrypter,
+        )
         if internal_output is not None:
             return internal_output
         message = "unsupported MP4 CENC/CBCS layout"
@@ -305,7 +321,9 @@ def _decrypt_internal_mp4_file(
     keys: list[RawKey],
     expected_kids: Iterable[str | None] | None = None,
     progress_callback: CencProgressCallback | None = None,
+    decrypter: str = "internal",
 ) -> Path | None:
+    cenc_kwargs = {"decrypter": decrypter} if use_rust_decrypter(decrypter) else {}
     decrypted = decrypt_cenc_fragment(
         input_path,
         keys,
@@ -314,6 +332,7 @@ def _decrypt_internal_mp4_file(
         init_path=input_path,
         data_callback=_patch_encrypted_sample_entries,
         progress_callback=progress_callback,
+        **cenc_kwargs,
     )
     if decrypted is None:
         return None
@@ -469,6 +488,7 @@ def decrypt_fragmented_mp4_parts(
     temp_dir: str | Path | None = None,
     event_callback: DecryptEventCallback | None = None,
     restamp_timestamps: bool = False,
+    decrypter: str = "internal",
 ) -> Path:
     if not keys:
         raise ValueError("Encrypted stream needs at least one --key KID:KEY or --key KEY.")
@@ -525,9 +545,43 @@ def decrypt_fragmented_mp4_parts(
                     init_metadata = load_cenc_init_metadata(fragment_init, fragment_expected_kids)
                     init_metadata_cache[metadata_key] = init_metadata
                 if not reported_internal:
-                    _report_decrypt_event(event_callback, "engine: internal fMP4 CENC fragments")
+                    frag_label = (
+                        "internal fMP4 CENC fragments (Rust)"
+                        if use_rust_decrypter(decrypter)
+                        else "internal fMP4 CENC fragments"
+                    )
+                    _report_decrypt_event(event_callback, f"engine: {frag_label}")
                     reported_internal = True
                 internal_error: Exception | None = None
+                cenc_kwargs = {"decrypter": decrypter} if use_rust_decrypter(decrypter) else {}
+                use_memory_fast_path = (
+                    not restamp_timestamps
+                    and decrypt_cenc_fragment is _DEFAULT_DECRYPT_CENC_FRAGMENT
+                    and part.stat().st_size < MMAP_DECRYPT_THRESHOLD
+                )
+                if use_memory_fast_path:
+                    try:
+                        clear_bytes = decrypt_cenc_fragment_bytes(
+                            part,
+                            keys,
+                            fragment_expected_kids,
+                            init_path=fragment_init,
+                            default_constant_iv=getattr(segment, "key_iv", None),
+                            init_metadata=init_metadata,
+                            data_callback=_patch_encrypted_sample_entries,
+                            **cenc_kwargs,
+                        )
+                    except Exception as exc:
+                        internal_error = exc
+                        clear_bytes = None
+                        _report_decrypt_event(event_callback, f"failed: internal fMP4 CENC fragment: {_compact_error(exc)}")
+                    if clear_bytes is None:
+                        if internal_error is None:
+                            _report_decrypt_event(event_callback, "failed: internal fMP4 CENC fragment: unsupported fragment layout")
+                            raise RuntimeError("internal fragmented MP4 decryption could not handle this fragment.")
+                        raise RuntimeError(f"internal fragmented MP4 decryption failed: {_compact_error(internal_error)}") from internal_error
+                    target.write(clear_bytes)
+                    continue
                 try:
                     custom_clear = decrypt_cenc_fragment(
                         part,
@@ -538,6 +592,7 @@ def decrypt_fragmented_mp4_parts(
                         default_constant_iv=getattr(segment, "key_iv", None),
                         init_metadata=init_metadata,
                         data_callback=_patch_encrypted_sample_entries,
+                        **cenc_kwargs,
                     )
                 except Exception as exc:
                     internal_error = exc
@@ -654,8 +709,14 @@ def decrypt_fragmented_mp4_part(
         max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT,
     )
     output.parent.mkdir(parents=True, exist_ok=True)
-    _report_decrypt_event(event_callback, "engine: internal fMP4 CENC fragment")
+    frag_label = (
+        "internal fMP4 CENC fragment (Rust)"
+        if use_rust_decrypter(decrypter)
+        else "internal fMP4 CENC fragment"
+    )
+    _report_decrypt_event(event_callback, f"engine: {frag_label}")
     internal_error: Exception | None = None
+    cenc_kwargs = {"decrypter": decrypter} if use_rust_decrypter(decrypter) else {}
     try:
         custom_clear = decrypt_cenc_fragment(
             part,
@@ -665,6 +726,7 @@ def decrypt_fragmented_mp4_part(
             init_path=init,
             default_constant_iv=default_constant_iv,
             data_callback=_patch_encrypted_sample_entries,
+            **cenc_kwargs,
         )
     except Exception as exc:
         internal_error = exc

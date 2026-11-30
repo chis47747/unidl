@@ -4000,6 +4000,9 @@ class Engine:
         downloader = str(settings.get("segment_downloader", "python") or "python")
         if downloader not in {"python", "aria2c", "auto"}:
             downloader = "python"
+        decrypter = str(settings.get("decrypter", "python") or "python")
+        if decrypter not in {"python", "rust", "auto", "internal"}:
+            decrypter = "python"
         max_speed = str(settings.get("max_speed", "") or "").strip() or None
         default_subtitle_choice = self.default_subtitle_choice(playback, settings, tracks)
         if default_subtitle_choice is not None:
@@ -4014,6 +4017,7 @@ class Engine:
             check_segments_count=bool(settings.get("check_segments_count", True)),
             resume=bool(settings.get("resume_parts", True)),
             downloader=downloader,
+            decrypter=decrypter,
             mux=mux,
             mux_format=mux_format,
             muxer=muxer,
@@ -4259,6 +4263,9 @@ class Engine:
         downloader = str(settings.get("segment_downloader", "python") or "python")
         if downloader not in {"python", "aria2c", "auto"}:
             downloader = "python"
+        decrypter = str(settings.get("decrypter", "python") or "python")
+        if decrypter not in {"python", "rust", "auto", "internal"}:
+            decrypter = "python"
         options = api.DownloadOptions(
             verify_keys=bool(settings.get("verify_content_keys", False)),
             input=self.playback_input(playback),
@@ -4301,6 +4308,7 @@ class Engine:
             check_segments_count=bool(settings.get("check_segments_count", True)),
             no_resume=not bool(settings.get("resume_parts", True)),
             downloader=downloader,
+            decrypter=decrypter,
             mux=False if separate_output or playback.audio_only else None,
             tmp_dir=str(self.config.paths.temp),
             is_live=playback.is_live,

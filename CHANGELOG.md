@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.7.8] - 2026-11-30
+
+### Optional Rust decryption acceleration
+
+- Added a Decrypter choice in Download behavior (`python` or `rust`) and a `--decrypter rust` CLI option powered by the optional `_unidl_crypto` PyO3/Rayon kernel for CENC/CBCS and BBTS decryption while keeping container and streaming orchestration in Python.
+- Added Rust kernel status checks to Readiness and one-click installation in Tools & setup that downloads and SHA-256 verifies prebuilt 6-platform `abi3` binaries from GitHub Releases, falling back to local Cargo builds when source is available.
+
+### Compiled services
+
+- Added `abi3-py311` / `cp311-abi3` matching to the compiled-only service loader across standard CPython 3.11+ runtimes while rejecting incompatible free-threaded and non-CPython builds.
+- Preferred exact ABI variants over `abi3` fallbacks when both are present and tightened extension suffix matching.
+
+### Security, repositories, and interface
+
+- Isolated post-download hook execution to a minimal non-secret environment so credentials, tokens, cookies, and DRM content keys are not inherited.
+- Hardened external service repository URL redaction, error handling, and service discovery validation.
+- Stabilized help and preview heights across Settings, Proxy Manager, and Service Manager screens to prevent vertical shifting while navigating.
+- Updated interface translations and English and Simplified Chinese documentation.
+
 ## [2.7.7] - 2026-11-28
 
 ### Setup and connectivity

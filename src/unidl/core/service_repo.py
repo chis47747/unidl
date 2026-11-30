@@ -8,6 +8,7 @@ TTL cache and refuse to overwrite repositories with uncommitted local edits
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -16,10 +17,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SYNC_MARKER = ".unidl_sync_ts"
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,25 +121,51 @@ def _unique_slug(base: str, seen: set[str]) -> str:
     return candidate
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return whether *path* is a directory without aborting discovery."""
+    try:
+        return path.is_dir()
+    except OSError as exc:
+        _LOG.warning(
+            "Skipping inaccessible service repository path %s (%s)",
+            path,
+            exc.strerror or type(exc).__name__,
+        )
+        return False
+
+
+def _safe_children(path: Path) -> tuple[Path, ...]:
+    """List a repository directory, treating permission errors as a skip."""
+    try:
+        return tuple(sorted(path.iterdir(), key=lambda item: item.name.casefold()))
+    except OSError as exc:
+        _LOG.warning(
+            "Skipping inaccessible service repository directory %s (%s)",
+            path,
+            exc.strerror or type(exc).__name__,
+        )
+        return ()
+
+
 def _resolve_repo_service_root(repo_dir: Path, subdir: str = "") -> Path | None:
-    if not repo_dir.is_dir():
+    if not _safe_is_dir(repo_dir):
         return None
     if subdir:
-        target = (repo_dir / subdir).resolve()
         try:
+            target = (repo_dir / subdir).resolve()
             target.relative_to(repo_dir.resolve())
-        except ValueError:
+        except (OSError, ValueError):
             return None
-        return target if target.is_dir() else None
+        return target if _safe_is_dir(target) else None
     for candidate in (
         repo_dir / "src" / "unidl" / "services",
         repo_dir / "services",
         repo_dir,
     ):
-        if candidate.is_dir():
+        if _safe_is_dir(candidate):
             if candidate != repo_dir or any(
-                child.is_dir() and not child.name.startswith((".", "_"))
-                for child in candidate.iterdir()
+                _safe_is_dir(child) and not child.name.startswith((".", "_"))
+                for child in _safe_children(candidate)
             ):
                 return candidate
     return None
@@ -149,7 +177,7 @@ def service_repo_roots(
 ) -> list[Path]:
     """Return discoverable service directories inside cloned Git repositories."""
     base = service_repos_dir(home)
-    if not base.is_dir():
+    if not _safe_is_dir(base):
         return []
     roots: list[Path] = []
     if specs is not None:
@@ -160,8 +188,8 @@ def service_repo_roots(
             if resolved is not None and resolved not in roots:
                 roots.append(resolved)
         return roots
-    for child in sorted(base.iterdir(), key=lambda p: p.name.casefold()):
-        if not child.is_dir() or child.name.startswith("."):
+    for child in _safe_children(base):
+        if not _safe_is_dir(child) or child.name.startswith("."):
             continue
         resolved = _resolve_repo_service_root(child)
         if resolved is not None and resolved not in roots:
@@ -190,7 +218,11 @@ def is_dirty_git_repo(repo_dir: Path) -> bool:
     """Return True if ``repo_dir`` has tracked modifications or untracked files."""
     if not (repo_dir / ".git").exists():
         return False
-    proc = _run_git(["status", "--porcelain"], cwd=repo_dir, timeout=15.0)
+    try:
+        proc = _run_git(["status", "--porcelain"], cwd=repo_dir, timeout=15.0)
+    except (OSError, subprocess.SubprocessError):
+        # A failed status check must fail closed: never pull over unknown edits.
+        return True
     if proc.returncode != 0:
         return True
     lines = [
@@ -222,6 +254,39 @@ def _normalize_git_url(url: str) -> str:
     if text.lower().endswith(".git"):
         text = text[:-4]
     return text
+
+
+def _redact_git_url(url: str) -> str:
+    """Return a diagnostic-safe Git URL without credentials or query tokens."""
+    text = str(url or "").strip()
+    try:
+        parsed = urlsplit(text)
+        if parsed.scheme and parsed.netloc and parsed.hostname:
+            host = parsed.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            try:
+                port = f":{parsed.port}" if parsed.port else ""
+            except ValueError:
+                port = ""
+            return urlunsplit((parsed.scheme, f"{host}{port}", "", "", ""))
+    except ValueError:
+        pass
+    return "<repository>"
+
+
+def _git_exception(action: str, exc: BaseException) -> str:
+    """Describe a Git process failure without echoing its command or URL."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{action} timed out"
+    if isinstance(exc, FileNotFoundError):
+        return f"{action} unavailable (git executable not found)"
+    return f"{action} failed before completion ({type(exc).__name__})"
+
+
+def _git_failure(action: str, proc: subprocess.CompletedProcess[str]) -> str:
+    """Keep Git authentication details and remote URLs out of UI diagnostics."""
+    return f"{action} failed (git exit {proc.returncode})"
 
 
 def _git_origin_url(repo_dir: Path) -> str:
@@ -286,9 +351,9 @@ def refresh_service_repo(
         try:
             proc = _run_git(cmd)
         except (OSError, subprocess.SubprocessError) as exc:
-            return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=str(exc))
+            return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=_git_exception("git clone", exc))
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:400] or f"git clone exited {proc.returncode}"
+            detail = _git_failure("git clone", proc)
             return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=detail)
         _write_sync_ts(target, ts)
         return RepoSyncResult(spec=spec, path=target, action="cloned", ok=True, detail="cloned")
@@ -301,7 +366,8 @@ def refresh_service_repo(
             action="error",
             ok=False,
             detail=(
-                f"Existing clone origin ({actual_origin}) does not match configured URL ({spec.url}); "
+                f"Existing clone origin ({_redact_git_url(actual_origin)}) does not match configured URL "
+                f"({_redact_git_url(spec.url)}); "
                 f"remove {target} or use a different local folder name."
             ),
         )
@@ -326,18 +392,17 @@ def refresh_service_repo(
     try:
         proc = _run_git(pull_cmd, cwd=target)
     except (OSError, subprocess.SubprocessError) as exc:
-        return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=str(exc))
+        return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=_git_exception("git pull", exc))
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:400] or f"git pull exited {proc.returncode}"
+        detail = _git_failure("git pull", proc)
         return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=detail)
     _write_sync_ts(target, ts)
-    summary = (proc.stdout or "").strip().splitlines()
     return RepoSyncResult(
         spec=spec,
         path=target,
         action="updated",
         ok=True,
-        detail=summary[-1][:200] if summary else "updated",
+        detail="updated",
     )
 
 

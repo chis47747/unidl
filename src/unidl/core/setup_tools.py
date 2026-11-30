@@ -218,8 +218,47 @@ def _all_tool_specs(*, include_registered: bool = True) -> list[ToolSpec]:
     return specs
 
 
+_RUST_TOOL_SPEC = ToolSpec(
+    name="rust-crypto",
+    label="Rust crypto (_unidl_crypto)",
+    purpose="Optional PyO3/Rayon acceleration kernel for native DRM decryption",
+    candidates=("_unidl_crypto",),
+    required=False,
+)
+
+
+def _rust_crypto_tool_status(*, use_cache: bool = True) -> ToolStatus:
+    from ..downloader.crypto_backend import PREBUILT_RELEASE_REPO, inspect_rust_crypto
+
+    status = inspect_rust_crypto(use_cache=use_cache)
+    if status.prebuilt_asset is not None:
+        install_cmd = f"Download {status.prebuilt_asset} from GitHub Releases ({PREBUILT_RELEASE_REPO})"
+    elif status.crate_dir is not None:
+        install_cmd = f"cargo build --release --manifest-path {status.crate_dir / 'Cargo.toml'}"
+    else:
+        install_cmd = "Install Rust (rustup) and build rust/unidl_crypto"
+    if status.available:
+        hw = "AES-HW" if status.aes_hw else "portable AES"
+        return ToolStatus(
+            spec=_RUST_TOOL_SPEC,
+            installed=True,
+            path=str(status.extension_path or ""),
+            version=f"v{status.version or '0.1.0'} ({status.threads}t, {hw})",
+            install_command=install_cmd,
+        )
+    return ToolStatus(
+        spec=_RUST_TOOL_SPEC,
+        installed=False,
+        path="",
+        version="",
+        install_command=install_cmd,
+    )
+
+
 def find_tool_spec(name: str) -> ToolSpec | None:
     wanted = str(name or "").strip().casefold()
+    if wanted in {"rust-crypto", "unidl-crypto", "unidl_crypto", "_unidl_crypto"}:
+        return _RUST_TOOL_SPEC
     for spec in _all_tool_specs(include_registered=True):
         if spec.name.casefold() == wanted or wanted in {c.casefold() for c in spec.candidates}:
             return spec
@@ -231,6 +270,7 @@ def inspect_tools(
     include_registered: bool = True,
     use_cache: bool = False,
     manager: str | None = None,
+    include_rust: bool = True,
 ) -> list[ToolStatus]:
     """Inspect all catalogued (and optionally service-registered) external tools."""
     mgr = manager or detect_package_manager()
@@ -251,6 +291,8 @@ def inspect_tools(
                 install_command=recommended_install_command(spec, mgr),
             )
         )
+    if include_rust:
+        statuses.append(_rust_crypto_tool_status(use_cache=use_cache))
     return statuses
 
 
@@ -265,6 +307,36 @@ def install_tool(
     spec = find_tool_spec(tool_name)
     if spec is None:
         return InstallResult(tool=tool_name, ok=False, method="unknown", detail=f"Unknown tool: {tool_name}")
+    if spec.name == _RUST_TOOL_SPEC.name:
+        from ..downloader.crypto_backend import (
+            PREBUILT_RELEASE_REPO,
+            inspect_rust_crypto,
+            install_rust_kernel,
+        )
+
+        rust_status = inspect_rust_crypto(use_cache=False)
+        if rust_status.prebuilt_asset is not None and runner is None:
+            cmd_preview = (
+                f"download {rust_status.prebuilt_asset} from GitHub Releases ({PREBUILT_RELEASE_REPO})"
+                + (
+                    f" (fallback: cargo build --release --manifest-path {rust_status.crate_dir / 'Cargo.toml'})"
+                    if rust_status.crate_dir is not None
+                    else ""
+                )
+            )
+            dry_method = "dry-run:github-release"
+        elif rust_status.crate_dir is not None:
+            cmd_preview = f"cargo build --release --manifest-path {rust_status.crate_dir / 'Cargo.toml'}"
+            dry_method = "dry-run:cargo"
+        else:
+            cmd_preview = "Install Rust (rustup) and build rust/unidl_crypto"
+            dry_method = "dry-run:cargo"
+        if dry_run:
+            return InstallResult(tool=spec.name, ok=True, method=dry_method, detail=cmd_preview)
+        ok, detail = install_rust_kernel(runner=runner)
+        method = "github-release" if detail.startswith("downloaded ") else "cargo"
+        ext = str(inspect_rust_crypto(use_cache=True).extension_path or "") if ok else ""
+        return InstallResult(tool=spec.name, ok=ok, method=method, detail=detail, path=ext)
     mgr = manager or detect_package_manager()
     cmd_text = {
         "brew": spec.brew,

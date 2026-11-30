@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | 红色 | `core` | Textual、PyYAML、Requests、Cryptography、PyCryptodome、可写的 UniDL 路径 | UniDL 正常的 TUI / 下载器运行环境不完整 |
 | 黄色 | `global` | Widevine / PlayReady / MonaLisa 相关库，以及本地或远程 CDM 设备 | 受 DRM 保护的服务可能无法使用；未加密播放及不依赖对应 DRM 的服务仍可正常工作 |
-| 蓝色 | `enhancement` | 服务声明的外部助手、`dovi_tool`、`hdr10plus_tool`、`MP4Box`、`shaka-packager`、`aria2c`，以及混合输出（Hybrid）所需的 ffmpeg / ffprobe / mkvmerge 工具 | 对应服务或可选功能不可用；UniDL 的其余部分仍可正常使用 |
+| 蓝色 | `enhancement` | 服务声明的外部助手、`dovi_tool`、`hdr10plus_tool`、`MP4Box`、`shaka-packager`、`aria2c`、混合输出（Hybrid）所需的 ffmpeg / ffprobe / mkvmerge 工具，以及可选的 `rust-crypto`（`_unidl_crypto`）Rust 解密内核 | 对应服务或可选功能不可用；UniDL 的其余部分仍可正常使用 |
 | 绿色 | — | 以上三个级别的依赖全部就位 | 当前安装已完全就绪 |
 
 服务外部助手的影响范围始终限定在声明它的服务之内。某个服务标记为必需的助手缺失时，会阻止该服务运行，但绝不应导致整个应用亮红灯。同理，CDM 属于全局能力而非启动 UniDL 的先决条件：在用户添加本地或远程设备前，它显示为黄色。
@@ -17,4 +17,4 @@
 
 ## 在就绪检查页安装外部工具
 
-在**就绪检查**页面，点击顶栏中的**安装工具**按钮或按 `i` 可打开显式确认安装向导。向导会检查常用媒体工具（`ffmpeg`、`ffprobe`、`mkvmerge`、`MP4Box`、`dovi_tool`、`hdr10plus_tool`、`shaka-packager`、`aria2c`）以及服务注册的自定义二进制工具，展示已安装版本或适配当前平台的包管理器命令（`brew`、`apt`、`winget`、`choco`），且只有在用户选中条目并点击**安装所选**（或按 `Enter`）后才会真正执行安装。
+在**就绪检查**页面，点击顶栏中的**安装工具**按钮或按 `i` 可打开显式确认安装向导。向导会检查常用媒体工具（`ffmpeg`、`ffprobe`、`mkvmerge`、`MP4Box`、`dovi_tool`、`hdr10plus_tool`、`shaka-packager`、`aria2c`）、服务注册的自定义二进制工具以及可选的 Rust 解密内核（`rust-crypto`，优先从 GitHub Releases 下载并校验 SHA-256 的 6 平台预编译 `abi3` 二进制；若存在 `rust/unidl_crypto` 与 Cargo 也可自动回退本地构建），展示已安装版本或适配当前平台的安装/构建命令（`brew`、`apt`、`winget`、`choco`、`cargo`），且只有在用户选中条目并点击**安装所选**（或按 `Enter`）后才会真正执行。

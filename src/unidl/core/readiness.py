@@ -363,6 +363,37 @@ def _mp4box_items() -> list[Item]:
     )]
 
 
+def _rust_crypto_items(*, fresh: bool = False) -> list[Item]:
+    """Optional Rust/PyO3 decryption kernel status, kept non-blocking."""
+    from ..downloader.crypto_backend import inspect_rust_crypto
+
+    status = inspect_rust_crypto(use_cache=not fresh)
+    if status.available:
+        hw = "AES-HW" if status.aes_hw else "portable AES"
+        detail = f"v{status.version or '0.1.0'}  ({status.threads} threads, {hw})"
+    elif status.error and status.error not in {"not built", "not installed"}:
+        detail = f"unavailable ({status.error})"
+    else:
+        detail = "not installed"
+    if status.prebuilt_asset is not None:
+        hint = "Press i (or click Install tools) to download verified _unidl_crypto from GitHub Releases"
+    elif status.can_build:
+        hint = "Press i (or click Install tools) to build _unidl_crypto via Cargo"
+    else:
+        hint = "Install Cargo (rustup) and build rust/unidl_crypto, or use Pure Python in Settings"
+    return [
+        Item(
+            group="tools",
+            label="Rust crypto (_unidl_crypto)",
+            ok=status.available,
+            detail=detail,
+            hint=hint,
+            without="optional Rust decryption acceleration (Pure Python remains available)",
+            level=ENHANCEMENT,
+        )
+    ]
+
+
 def _folder_items(config, settings=None) -> list[Item]:
     paths = config.paths
     wanted = [
@@ -497,6 +528,7 @@ def survey(config, registry=None, *, fresh: bool = False, settings=None) -> Repo
         + _hybrid_items()
         + _registered_binary_items()
         + _mp4box_items()
+        + _rust_crypto_items(fresh=fresh)
         + _compiled_service_items()
         + _folder_items(config, settings)
     )

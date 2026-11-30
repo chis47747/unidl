@@ -152,11 +152,11 @@ class SettingRow(Visual):
 
 @dataclass
 class StableHelp(Visual):
-    """Help text Visual whose height matches the tallest sibling tab's help.
+    """Help text Visual whose height matches the tallest sibling item's help.
 
     Prevents ``Tabs`` bars, status lines, and list bodies from jumping
-    vertically when switching between tabs whose descriptions wrap to
-    different line counts at the current terminal width or locale.
+    vertically when switching between tabs or list rows whose descriptions
+    wrap to different line counts at the current terminal width or locale.
     """
 
     active: Content
@@ -164,6 +164,10 @@ class StableHelp(Visual):
 
     def __str__(self) -> str:
         return str(self.active)
+
+    @property
+    def plain(self) -> str:
+        return self.active.plain
 
     def render_strips(self, width, height, style, options):
         return self.active.render_strips(width, height, style, options)
@@ -180,10 +184,17 @@ class StableHelp(Visual):
         return container_width
 
 
-def stable_help(active_markup: str, peer_markups: Iterable[str]) -> StableHelp:
-    """Build a tab help Visual with uniform wrapped height across sibling tabs."""
-    active = Content.from_markup(active_markup)
-    peers = tuple(Content.from_markup(item) for item in peer_markups)
+def _as_content(value: str | Content) -> Content:
+    return value if isinstance(value, Content) else Content.from_markup(value)
+
+
+def stable_help(
+    active_markup: str | Content,
+    peer_markups: Iterable[str | Content],
+) -> StableHelp:
+    """Build a help Visual with uniform wrapped height across sibling tabs or rows."""
+    active = _as_content(active_markup)
+    peers = tuple(_as_content(item) for item in peer_markups)
     return StableHelp(active, peers)
 
 

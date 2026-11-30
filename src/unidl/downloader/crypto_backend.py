@@ -1,0 +1,567 @@
+"""Optional Rust/PyO3 crypto kernel loader, status inspector, downloader, and builder."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib
+import importlib.util
+import inspect
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+DECRYPTER_MODES: tuple[str, str] = ("python", "rust")
+RUST_EXTENSION_BASENAME = "_unidl_crypto"
+PREBUILT_RELEASE_REPO = "chis47747/unidl"
+PREBUILT_CHECKSUMS_FILENAME = "unidl_crypto-SHA256SUMS.txt"
+_MAX_CHECKSUMS_BYTES = 64 * 1024
+_MAX_BINARY_DOWNLOAD_BYTES = 16 * 1024 * 1024
+
+_LOAD_LOCK = threading.Lock()
+_CACHED_MODULE: Any | None = None
+_CACHED_LOADED = False
+_CACHED_ERROR: str | None = None
+_CACHED_STATUS: RustCryptoStatus | None = None
+
+
+class CryptoBackendError(RuntimeError):
+    """Raised when the explicitly selected crypto acceleration backend cannot run."""
+
+
+@dataclass(frozen=True, slots=True)
+class RustCryptoStatus:
+    """Point-in-time availability and capabilities of the optional Rust kernel."""
+
+    available: bool
+    version: str | None = None
+    threads: int = 0
+    aes_hw: bool = False
+    features: tuple[str, ...] = ()
+    extension_path: Path | None = None
+    error: str | None = None
+    crate_dir: Path | None = None
+    cargo_path: str | None = None
+    prebuilt_asset: str | None = None
+
+    @property
+    def can_build(self) -> bool:
+        return self.crate_dir is not None and self.cargo_path is not None
+
+    @property
+    def can_install(self) -> bool:
+        return self.prebuilt_asset is not None or self.can_build
+
+
+def normalize_decrypter_mode(value: str | None) -> Literal["python", "rust"]:
+    """Map CLI and settings values onto the active decryption backend."""
+    cleaned = str(value or "").strip().lower()
+    if cleaned == "rust":
+        return "rust"
+    return "python"
+
+
+def use_rust_decrypter(decrypter: str | None) -> bool:
+    """Return True when the caller explicitly requested Rust acceleration."""
+    return normalize_decrypter_mode(decrypter) == "rust"
+
+
+def runtime_crypto_platform() -> str | None:
+    """Return the prebuilt release target tag for this OS/CPU, or None if unsupported."""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system == "darwin":
+        if machine in {"arm64", "aarch64"}:
+            return "macos-arm64"
+        if machine in {"x86_64", "amd64"}:
+            return "macos-x86_64"
+    elif system == "linux":
+        if machine in {"x86_64", "amd64"}:
+            return "linux-x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "linux-arm64"
+    elif system == "windows" or os.name == "nt":
+        if machine in {"amd64", "x86_64"}:
+            return "windows-amd64"
+        if machine in {"arm64", "aarch64"}:
+            return "windows-arm64"
+    return None
+
+
+def prebuilt_asset_filename(target: str | None = None) -> str | None:
+    """Return the flat GitHub Release asset name for the given or current platform."""
+    resolved = target or runtime_crypto_platform()
+    if not resolved:
+        return None
+    suffix = ".pyd" if resolved.startswith("windows-") else ".abi3.so"
+    return f"unidl_crypto-{resolved}{suffix}"
+
+
+def _abi3_runtime_error() -> str | None:
+    if getattr(sys.implementation, "name", "") != "cpython":
+        return f"requires CPython >= 3.11 (running {getattr(sys.implementation, 'name', 'unknown')})"
+    if tuple(sys.version_info[:2]) < (3, 11):
+        return f"requires CPython >= 3.11 (running {sys.version_info.major}.{sys.version_info.minor})"
+    if sysconfig.get_config_var("Py_GIL_DISABLED") or "t" in str(getattr(sys, "abiflags", "") or ""):
+        return "free-threaded Python (GIL disabled) is not compatible with standard abi3 extensions"
+    return None
+
+
+def user_crypto_install_dir() -> Path:
+    """Return the user-writable directory storing downloaded prebuilt kernels."""
+    override = str(os.environ.get("UNIDL_CRYPTO_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    tag = runtime_crypto_platform() or f"{platform.system().lower()}-{platform.machine().lower()}"
+    if os.name == "nt" or platform.system().lower().startswith("win"):
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "unidl" / "crypto" / tag
+    xdg = str(os.environ.get("XDG_DATA_HOME") or "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "unidl" / "crypto" / tag
+    return Path.home() / ".local" / "share" / "unidl" / "crypto" / tag
+
+
+def rust_crate_dir() -> Path | None:
+    """Locate the bundled rust/unidl_crypto Cargo workspace if present."""
+    downloader_dir = Path(__file__).resolve().parent
+    candidates = [
+        downloader_dir.parents[2] / "rust" / "unidl_crypto",
+        downloader_dir.parents[3] / "rust" / "unidl_crypto" if len(downloader_dir.parents) > 3 else None,
+        Path.cwd() / "rust" / "unidl_crypto",
+    ]
+    for candidate in candidates:
+        if candidate is not None and (candidate / "Cargo.toml").is_file():
+            return candidate
+    return None
+
+
+def compiled_extension_candidates() -> list[Path]:
+    """Return existing native extension artifacts in package and user cache directories."""
+    found: list[Path] = []
+    package_dir = Path(__file__).resolve().parent
+    for directory in (package_dir, user_crypto_install_dir()):
+        if not directory.is_dir():
+            continue
+        found.extend(sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.so")))
+        found.extend(sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.pyd")))
+    return found
+
+
+def find_cargo_binary() -> str | None:
+    """Find cargo in PATH or the default ~/.cargo/bin toolchain location."""
+    found = shutil.which("cargo")
+    if found:
+        return found
+    home_cargo = Path.home() / ".cargo" / "bin" / ("cargo.exe" if os.name == "nt" else "cargo")
+    if home_cargo.is_file():
+        return str(home_cargo)
+    return None
+
+
+def target_extension_filename() -> str:
+    """Return the platform-specific Python abi3 extension filename."""
+    if os.name == "nt" or platform.system().lower().startswith("win"):
+        return f"{RUST_EXTENSION_BASENAME}.pyd"
+    return f"{RUST_EXTENSION_BASENAME}.abi3.so"
+
+
+def _cargo_cdylib_filename() -> str:
+    system = platform.system().lower()
+    if system == "darwin":
+        return f"lib{RUST_EXTENSION_BASENAME}.dylib"
+    if os.name == "nt" or system.startswith("win"):
+        return f"{RUST_EXTENSION_BASENAME}.dll"
+    return f"lib{RUST_EXTENSION_BASENAME}.so"
+
+
+def _import_extension_module() -> Any:
+    abi_err = _abi3_runtime_error()
+    if abi_err:
+        raise ImportError(abi_err)
+    package = __package__ or "unidl.downloader"
+    fullname = f"{package}.{RUST_EXTENSION_BASENAME}"
+    try:
+        return importlib.import_module(f".{RUST_EXTENSION_BASENAME}", package=package)
+    except ModuleNotFoundError as original_exc:
+        user_ext = user_crypto_install_dir() / target_extension_filename()
+        if not user_ext.is_file():
+            raise original_exc
+        spec = importlib.util.spec_from_file_location(fullname, user_ext)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"could not create module spec for {user_ext}") from original_exc
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[fullname] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(fullname, None)
+            raise
+        return module
+
+
+def load_rust_kernel(*, refresh: bool = False) -> Any | None:
+    """Import and cache the optional PyO3 crypto extension, returning None if absent."""
+    global _CACHED_MODULE, _CACHED_LOADED, _CACHED_ERROR
+    with _LOAD_LOCK:
+        if _CACHED_LOADED and not refresh:
+            return _CACHED_MODULE
+        if _CACHED_MODULE is not None and not refresh:
+            return _CACHED_MODULE
+        if refresh:
+            importlib.invalidate_caches()
+        try:
+            module = _import_extension_module()
+            _ = module.info()
+        except Exception as exc:  # pragma: no cover - tested via monkeypatch/real import
+            _CACHED_MODULE = None
+            _CACHED_LOADED = True
+            _CACHED_ERROR = str(exc) or type(exc).__name__
+            return None
+        _CACHED_MODULE = module
+        _CACHED_LOADED = True
+        _CACHED_ERROR = None
+        return module
+
+
+def require_rust_kernel() -> Any:
+    """Return the loaded Rust crypto extension or raise an actionable CryptoBackendError."""
+    module = load_rust_kernel()
+    if module is not None:
+        return module
+    reason = _CACHED_ERROR or "extension module not installed"
+    raise CryptoBackendError(
+        f"Python + Rust decryption was selected, but the Rust kernel ({RUST_EXTENSION_BASENAME}) "
+        f"is unavailable ({reason}). Install it in Readiness → Tools & setup or switch "
+        "Settings → Download behavior → Decrypter to Built-in Python."
+    )
+
+
+def inspect_rust_crypto(*, use_cache: bool = True) -> RustCryptoStatus:
+    """Return structured availability and capability information for UI and diagnostics."""
+    global _CACHED_STATUS
+    if use_cache and _CACHED_STATUS is not None:
+        return _CACHED_STATUS
+
+    crate = rust_crate_dir()
+    cargo = find_cargo_binary()
+    prebuilt = prebuilt_asset_filename() if _abi3_runtime_error() is None else None
+    candidates = compiled_extension_candidates()
+    ext_path = candidates[0] if candidates else None
+    module = load_rust_kernel(refresh=not use_cache)
+    if module is None:
+        status = RustCryptoStatus(
+            available=False,
+            extension_path=ext_path,
+            error=_CACHED_ERROR or "not installed",
+            crate_dir=crate,
+            cargo_path=cargo,
+            prebuilt_asset=prebuilt,
+        )
+    else:
+        raw_info = module.info()
+        module_file = getattr(module, "__file__", None)
+        resolved_ext = Path(module_file) if module_file else ext_path
+        status = RustCryptoStatus(
+            available=True,
+            version=str(raw_info.get("version") or "0.1.0"),
+            threads=int(raw_info.get("threads") or 0),
+            aes_hw=bool(raw_info.get("aes_hw", False)),
+            features=tuple(str(item) for item in raw_info.get("features") or ()),
+            extension_path=resolved_ext,
+            error=None,
+            crate_dir=crate,
+            cargo_path=cargo,
+            prebuilt_asset=prebuilt,
+        )
+    _CACHED_STATUS = status
+    return status
+
+
+def reset_rust_crypto_cache() -> None:
+    """Clear cached kernel load/status state (intended for tests or post-build refresh)."""
+    global _CACHED_MODULE, _CACHED_LOADED, _CACHED_ERROR, _CACHED_STATUS
+    with _LOAD_LOCK:
+        _CACHED_MODULE = None
+        _CACHED_LOADED = False
+        _CACHED_ERROR = None
+        _CACHED_STATUS = None
+
+
+def _current_unidl_version() -> str:
+    try:
+        from .. import __version__ as unidl_version
+
+        return str(unidl_version or "").strip().lstrip("vV")
+    except Exception:
+        return ""
+
+
+def _release_base_urls(*, version: str | None = None, base_url: str | None = None) -> list[str]:
+    override = str(base_url or os.environ.get("UNIDL_CRYPTO_RELEASE_URL") or "").strip()
+    if override:
+        return [override.rstrip("/")]
+    urls: list[str] = []
+    ver = str(version or _current_unidl_version() or "").strip().lstrip("vV")
+    if ver:
+        urls.append(f"https://github.com/{PREBUILT_RELEASE_REPO}/releases/download/v{ver}")
+    urls.append(f"https://github.com/{PREBUILT_RELEASE_REPO}/releases/latest/download")
+    return urls
+
+
+def _fetch_bytes(url: str, *, timeout: float, max_bytes: int) -> bytes:
+    ver = _current_unidl_version() or "0"
+    request = Request(
+        url,
+        headers={
+            "Accept": "application/octet-stream",
+            "User-Agent": f"UniDL/{ver} rust-crypto-fetch",
+        },
+    )
+    with urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed HTTPS release URLs or explicit override
+        payload = response.read(max_bytes + 1)
+    if len(payload) > max_bytes:
+        raise ValueError(f"download exceeded maximum allowed size ({max_bytes} bytes)")
+    return payload
+
+
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for line in text.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        parts = cleaned.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].strip().lower(), parts[1].strip().lstrip("*")
+        if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
+            parsed[Path(name).name] = digest
+    return parsed
+
+
+def download_rust_kernel(
+    *,
+    version: str | None = None,
+    base_url: str | None = None,
+    dest_dir: Path | None = None,
+    timeout: float = 60.0,
+) -> tuple[bool, str]:
+    """Download, SHA-256 verify, and install the prebuilt abi3 Rust kernel from GitHub Releases."""
+    abi_err = _abi3_runtime_error()
+    if abi_err:
+        return False, f"cannot install prebuilt _unidl_crypto: {abi_err}"
+    asset_name = prebuilt_asset_filename()
+    if asset_name is None:
+        return (
+            False,
+            f"no prebuilt _unidl_crypto binary is published for {platform.system()}/{platform.machine()}",
+        )
+
+    urls = _release_base_urls(version=version, base_url=base_url)
+    last_error = "release asset unavailable"
+    expected_sha = ""
+    chosen_base = ""
+    for candidate_base in urls:
+        sums_url = f"{candidate_base}/{PREBUILT_CHECKSUMS_FILENAME}"
+        try:
+            raw_sums = _fetch_bytes(sums_url, timeout=timeout, max_bytes=_MAX_CHECKSUMS_BYTES)
+        except HTTPError as exc:
+            last_error = f"HTTP {exc.code} fetching {PREBUILT_CHECKSUMS_FILENAME}"
+            if exc.code == 404:
+                continue
+            return False, f"failed to download {PREBUILT_CHECKSUMS_FILENAME}: {last_error}"
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            last_error = str(exc) or type(exc).__name__
+            return False, f"failed to download {PREBUILT_CHECKSUMS_FILENAME}: {last_error}"
+
+        checksums = _parse_sha256sums(raw_sums.decode("utf-8", errors="replace"))
+        digest = checksums.get(asset_name)
+        if not digest:
+            last_error = f"{asset_name} was not listed in {PREBUILT_CHECKSUMS_FILENAME}"
+            continue
+        expected_sha = digest
+        chosen_base = candidate_base
+        break
+
+    if not expected_sha or not chosen_base:
+        return False, f"prebuilt {asset_name} not found in GitHub Releases ({last_error})"
+
+    asset_url = f"{chosen_base}/{asset_name}"
+    try:
+        payload = _fetch_bytes(asset_url, timeout=timeout, max_bytes=_MAX_BINARY_DOWNLOAD_BYTES)
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+        return False, f"failed to download {asset_name}: {exc}"
+
+    actual_sha = hashlib.sha256(payload).hexdigest().lower()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        return (
+            False,
+            f"SHA-256 mismatch for {asset_name} (expected {expected_sha[:12]}…, got {actual_sha[:12]}…)",
+        )
+
+    target_dir = dest_dir if dest_dir is not None else user_crypto_install_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = target_dir / target_extension_filename()
+    existed_before = dest_path.exists()
+    fd, tmp_name = tempfile.mkstemp(prefix=".unidl_crypto.", suffix=".tmp", dir=str(target_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(fd)
+        tmp_path.write_bytes(payload)
+        os.chmod(tmp_path, 0o755)
+        tmp_path.replace(dest_path)
+    except PermissionError as exc:
+        tmp_path.unlink(missing_ok=True)
+        return (
+            False,
+            f"cannot replace {dest_path.name} while it is loaded in this process ({exc}); "
+            "close and restart UniDL before updating",
+        )
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        return False, f"failed to install {asset_name} to {dest_path}: {exc}"
+
+    importlib.invalidate_caches()
+    reset_rust_crypto_cache()
+    status = inspect_rust_crypto(use_cache=False)
+    if status.available:
+        return True, f"downloaded {asset_name} v{status.version} ({status.threads} threads)"
+    if not existed_before:
+        dest_path.unlink(missing_ok=True)
+        reset_rust_crypto_cache()
+    return False, f"downloaded {asset_name} could not be loaded ({status.error or 'unknown error'})"
+
+
+def _invoke_cargo_runner(
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        return runner(argv)
+    params = sig.parameters
+    has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    kwargs: dict[str, Any] = {}
+    if has_var_kw or "cwd" in params:
+        kwargs["cwd"] = str(cwd)
+    if has_var_kw or "env" in params:
+        kwargs["env"] = env
+    return runner(argv, **kwargs)
+
+
+def build_rust_kernel(
+    *,
+    timeout: float = 300.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[bool, str]:
+    """Compile rust/unidl_crypto with Cargo and stage the extension atomically."""
+    crate = rust_crate_dir()
+    if crate is None:
+        return False, "rust/unidl_crypto source crate was not found alongside this installation."
+    cargo = find_cargo_binary()
+    if not cargo and runner is None:
+        return False, "cargo was not found in PATH or ~/.cargo/bin. Install Rust (rustup) first."
+
+    manifest = crate / "Cargo.toml"
+    env = os.environ.copy()
+    if cargo:
+        cargo_bin_dir = str(Path(cargo).resolve().parent)
+        if cargo_bin_dir not in (env.get("PATH") or "").split(os.pathsep):
+            env["PATH"] = f"{cargo_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env.setdefault("PYO3_PYTHON", sys.executable)
+
+    argv = [cargo or "cargo", "build", "--release", "--manifest-path", str(manifest)]
+    try:
+        if runner is not None:
+            proc = _invoke_cargo_runner(runner, argv, cwd=crate, env=env)
+        else:
+            proc = subprocess.run(
+                argv,
+                cwd=str(crate),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"cargo build failed: {exc}"
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        tail = detail.splitlines()[-1] if detail else f"exit {proc.returncode}"
+        return False, f"cargo build failed: {tail}"
+
+    built = crate / "target" / "release" / _cargo_cdylib_filename()
+    if not built.is_file():
+        return False, f"cargo build succeeded but expected library was missing: {built}"
+
+    dest_dir = Path(__file__).resolve().parent
+    dest_path = dest_dir / target_extension_filename()
+    fd, tmp_name = tempfile.mkstemp(prefix=".unidl_crypto.", suffix=".tmp", dir=str(dest_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(fd)
+        shutil.copyfile(built, tmp_path)
+        os.chmod(tmp_path, 0o755)
+        tmp_path.replace(dest_path)
+    except PermissionError as exc:
+        tmp_path.unlink(missing_ok=True)
+        return (
+            False,
+            f"cannot replace {dest_path.name} while it is loaded in this process ({exc}); "
+            "close and restart UniDL before rebuilding",
+        )
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        return False, f"failed to install extension to {dest_path}: {exc}"
+
+    importlib.invalidate_caches()
+    reset_rust_crypto_cache()
+    status = inspect_rust_crypto(use_cache=False)
+    if status.available:
+        return True, f"built {dest_path.name} v{status.version} ({status.threads} threads)"
+    return True, f"built {dest_path.name}; restart UniDL if the previous library was already loaded"
+
+
+def install_rust_kernel(
+    *,
+    prefer_download: bool = True,
+    timeout: float = 300.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[bool, str]:
+    """Install _unidl_crypto by downloading the verified prebuilt binary, falling back to Cargo."""
+    if runner is not None:
+        return build_rust_kernel(timeout=timeout, runner=runner)
+    download_error = ""
+    if prefer_download and prebuilt_asset_filename() is not None and _abi3_runtime_error() is None:
+        ok, detail = download_rust_kernel(timeout=min(timeout, 60.0))
+        if ok:
+            return True, detail
+        download_error = detail
+    if rust_crate_dir() is not None and find_cargo_binary() is not None:
+        ok, detail = build_rust_kernel(timeout=timeout)
+        if ok:
+            return True, detail
+        if download_error:
+            return False, f"{download_error}; Cargo fallback failed: {detail}"
+        return False, detail
+    if download_error:
+        return False, download_error
+    return build_rust_kernel(timeout=timeout)

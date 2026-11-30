@@ -2,8 +2,9 @@
 
 Hooks run after a delivery finishes (on success, and optionally on failure).
 Metadata is passed via ``UNIDL_*`` environment variables and optional
-``{variable}`` placeholders in the configured command template. Hooks inherit
-the UniDL process environment.
+``{variable}`` placeholders in the configured command template. Hooks receive
+a minimal process environment so credentials, tokens, cookies, and DRM keys
+from UniDL's parent process are not inherited.
 """
 
 from __future__ import annotations
@@ -22,6 +23,11 @@ from .diagnostics import current_recorder
 
 DEFAULT_HOOK_TIMEOUT = 120.0
 _MAX_OUTPUT_CHARS = 2000
+_HOOK_ENV_KEYS = (
+    "PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANGUAGE", "TERM",
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +125,19 @@ def _render_command_tokens(command_template: str, metadata: Mapping[str, str]) -
     return expanded
 
 
+def _hook_environment(metadata: Mapping[str, str]) -> dict[str, str]:
+    """Build a minimal, non-secret environment for user hooks."""
+    env = {
+        key: value
+        for key in _HOOK_ENV_KEYS
+        if (value := os.environ.get(key)) is not None
+    }
+    env.setdefault("PATH", os.defpath)
+    for key, value in metadata.items():
+        env[f"UNIDL_{key.upper()}"] = str(value)
+    return env
+
+
 def run_post_download_hook(
     command_template: str | None,
     metadata: Mapping[str, str],
@@ -146,9 +165,7 @@ def run_post_download_hook(
     # Expand ~ on executable path when a user enters ~/scripts/post.sh
     argv[0] = str(Path(argv[0]).expanduser()) if argv[0].startswith("~") else argv[0]
 
-    env = dict(os.environ)
-    for key, value in metadata.items():
-        env[f"UNIDL_{key.upper()}"] = value
+    env = _hook_environment(metadata)
 
     bounded_timeout = max(1.0, min(3600.0, float(timeout or DEFAULT_HOOK_TIMEOUT)))
     work_dir = str(Path(cwd)) if cwd and Path(cwd).is_dir() else None

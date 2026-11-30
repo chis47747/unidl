@@ -107,6 +107,19 @@ def format_diagnostics_report(app: object, report: readiness.Report) -> str:
         if hasattr(globals_scope, "get")
         else "unknown"
     )
+    decrypter_pref = (
+        str(globals_scope.get("decrypter", "python") or "python")
+        if hasattr(globals_scope, "get")
+        else "python"
+    )
+    from ..downloader.crypto_backend import inspect_rust_crypto
+
+    rust_status = inspect_rust_crypto()
+    rust_summary = (
+        f"ready v{rust_status.version or '0.1.0'} ({rust_status.threads}t, {'AES-HW' if rust_status.aes_hw else 'sw'})"
+        if rust_status.available
+        else f"unavailable ({rust_status.error or 'not built'})"
+    )
     config = getattr(app, "config", None)
     device_kind = "none"
     if config is not None and hasattr(config, "device_name_for"):
@@ -133,6 +146,7 @@ def format_diagnostics_report(app: object, report: readiness.Report) -> str:
             f"semantic={semantic} · density={density} · posters={poster_mode}({poster_cap})"
         ),
         f"DRM:       system={drm_system} · device={device_kind}",
+        f"Decrypter: mode={decrypter_pref} · rust_kernel={rust_summary}",
     ]
     try:
         from ..core.binaries import collect_tool_versions
@@ -429,7 +443,7 @@ class _ToolSetupModal(ModalScreen[bool]):
         option_list.clear_options()
         self._missing = [st for st in statuses if not st.installed]
         if not self._missing:
-            option_list.add_option(Option(tr("ready.setup.all_ok", default="All catalogued CLI tools are installed."), disabled=True))
+            option_list.add_option(Option(tr("ready.setup.all_ok", default="All cataloged CLI tools are installed."), disabled=True))
             self.query_one("#ready-setup-install", Button).disabled = True
             fit_modal_card(self, "#modal-card", "#ready-setup-list")
             return

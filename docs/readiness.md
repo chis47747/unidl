@@ -10,7 +10,7 @@ the scope of what is unavailable.
 | --- | --- | --- | --- |
 | red | `core` | Textual, PyYAML, Requests, Cryptography, PyCryptodome, writable UniDL paths | UniDL's normal TUI/downloader runtime is incomplete |
 | yellow | `global` | Widevine/PlayReady/MonaLisa libraries and local or remote CDM devices | DRM-protected services may be unavailable; clear playback and services that do not use that DRM continue to work |
-| blue | `enhancement` | service-declared helpers, `dovi_tool`, `hdr10plus_tool`, `MP4Box`, `shaka-packager`, `aria2c`, and Hybrid's ffmpeg/ffprobe/mkvmerge tools | The affected service or optional feature is unavailable; the rest of UniDL remains usable |
+| blue | `enhancement` | service-declared helpers, `dovi_tool`, `hdr10plus_tool`, `MP4Box`, `shaka-packager`, `aria2c`, Hybrid's ffmpeg/ffprobe/mkvmerge tools, and the optional `rust-crypto` (`_unidl_crypto`) decryption kernel | The affected service or optional feature is unavailable; the rest of UniDL remains usable |
 | green | — | all three levels are present | The installation is fully ready |
 
 Service helpers are always scoped to their service.  A helper marked required by
@@ -31,6 +31,9 @@ From the **Readiness** screen, click the **Install tools** chip in the header
 bar or press `i` to open the explicit confirmation install wizard. It inspects
 standard tools (`ffmpeg`, `ffprobe`, `mkvmerge`, `MP4Box`, `dovi_tool`,
 `hdr10plus_tool`, `shaka-packager`, `aria2c`) alongside any service-registered
-binaries, shows detected versions or the recommended package-manager command
+binaries and the optional Rust decryption kernel (`rust-crypto`, downloaded and
+SHA-256 verified from GitHub Releases for 6 platforms, with automatic Cargo
+source-build fallback when `rust/unidl_crypto` is present), shows detected
+versions or the recommended package-manager command
 for your platform (`brew`, `apt`, `winget`, or `choco`), and installs a tool
 only when you select it and click **Install selected** (or press `Enter`).

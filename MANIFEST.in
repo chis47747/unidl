@@ -3,6 +3,9 @@
 include LICENSE README.md README.zh-CN.md CHANGELOG.md pyproject.toml requirements.txt requirements-dev.txt
 include src/unidl/unidl.yaml
 recursive-include docs *.md *.yaml
+recursive-include rust *.toml *.rs *.lock
+include rust/unidl_crypto/.cargo/config.toml
+prune rust/unidl_crypto/target
 exclude AGENTS.md
 exclude unidl.yaml
 prune test
@@ -19,4 +22,5 @@ recursive-exclude exports *
 recursive-exclude logs *
 recursive-exclude cache *
 global-exclude *.wvd *.prd *.mld *.sqlite *.sqlite3 *.db-shm *.db-wal *.db-journal
+global-exclude _unidl_crypto*.so _unidl_crypto*.pyd
 global-exclude *.pem

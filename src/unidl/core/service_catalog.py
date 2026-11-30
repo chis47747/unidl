@@ -10,6 +10,7 @@ code that needs a restart is deliberately a persistent, atomic choice.
 from __future__ import annotations
 
 import ast
+import logging
 import os
 import re
 import tomllib
@@ -37,6 +38,7 @@ _SERVICE_CLASS_HINT = re.compile(
     r"^\s*class\s+\w+\s*\([^)]*\b(?:[A-Za-z_]\w*)?Service\b[^)]*\)", re.MULTILINE
 )
 _DISCOVERY_CACHE: dict[Path, tuple[tuple[tuple[str, int, int], ...], tuple[ServiceSource, ...]]] = {}
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -187,26 +189,78 @@ def _class_metadata(tree: ast.AST) -> list[tuple[str, str]]:
     return found
 
 
+def _safe_glob(directory: Path, pattern: str) -> tuple[Path, ...]:
+    """Expand one service package glob without letting a denied child abort discovery."""
+    try:
+        return tuple(directory.glob(pattern))
+    except OSError as exc:
+        _LOG.warning(
+            "Skipping inaccessible service package %s (%s)",
+            directory,
+            exc.strerror or type(exc).__name__,
+        )
+        return ()
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists() or path.is_symlink()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _discover_sources_in_root(directory: Path) -> list[ServiceSource]:
     """Read one service root without importing its packages."""
 
-    if not directory.is_dir():
+    try:
+        is_directory = directory.is_dir()
+    except OSError as exc:
+        _LOG.warning(
+            "Skipping inaccessible service directory %s (%s)",
+            directory,
+            exc.strerror or type(exc).__name__,
+        )
+        return []
+    if not is_directory:
         return []
     # ``load_all`` discovers once before Textual starts; the registration screen
     # asks for the same catalog again. Reuse it when source mtimes/sizes are
     # unchanged, while still noticing a newly added or edited service package.
     signature_parts: list[tuple[str, int, int]] = []
-    for entry in sorted(directory.iterdir(), key=lambda path: path.name.casefold()):
+    try:
+        entries = sorted(directory.iterdir(), key=lambda path: path.name.casefold())
+    except OSError:
+        return []
+    for entry in entries:
         if entry.name.startswith("_") or entry.name.casefold() == "example":
             continue
         try:
             stat = entry.stat()
         except OSError:
             continue
-        if entry.is_dir():
+        try:
+            is_dir = entry.is_dir()
+            is_file = entry.is_file()
+        except OSError:
+            continue
+        if is_dir:
             signature_parts.append((str(entry), stat.st_mtime_ns, stat.st_size))
-            candidates = entry.glob("*.py")
-            candidates = tuple(candidates) + tuple(entry.glob("*.so")) + tuple(entry.glob("*.pyd"))
+            candidates = _safe_glob(entry, "*.py")
+            candidates += _safe_glob(entry, "*.so") + _safe_glob(entry, "*.pyd")
             manifest = entry / "service.toml"
             try:
                 manifest_stat = manifest.lstat()
@@ -214,7 +268,7 @@ def _discover_sources_in_root(directory: Path) -> list[ServiceSource]:
                 pass
             else:
                 signature_parts.append((str(manifest), manifest_stat.st_mtime_ns, manifest_stat.st_size))
-        elif entry.is_file() and entry.suffix.casefold() == ".py":
+        elif is_file and entry.suffix.casefold() == ".py":
             signature_parts.append((str(entry), stat.st_mtime_ns, stat.st_size))
             candidates = (entry,)
         else:
@@ -230,32 +284,37 @@ def _discover_sources_in_root(directory: Path) -> list[ServiceSource]:
     if cached is not None and cached[0] == signature:
         return list(cached[1])
     found: dict[str, ServiceSource] = {}
-    for package in sorted(directory.iterdir(), key=lambda path: path.name.casefold()):
+    for package in entries:
         # Native services are normally packages, but a single ``foo.py`` file
         # is also a valid and useful extension shape. Treat both identically;
         # ``__init__.py`` and private helpers remain excluded.
         if package.name.startswith("_") or package.name.casefold() == "example":
             continue
-        if package.is_dir():
+        try:
+            is_dir = package.is_dir()
+            is_file = package.is_file()
+        except OSError:
+            continue
+        if is_dir:
             package_name = package.name
-            files = sorted(package.glob("*.py"), key=lambda path: path.name.casefold())
+            files = sorted(_safe_glob(package, "*.py"), key=lambda path: path.name.casefold())
             manifest = package / "service.toml"
-        elif package.is_file() and package.suffix.casefold() == ".py":
+        elif is_file and package.suffix.casefold() == ".py":
             package_name = package.stem
             files = [package]
             manifest = None
         else:
             continue
-        if manifest is not None and (manifest.exists() or manifest.is_symlink()):
+        if manifest is not None and _safe_exists(manifest):
             metadata = _manifest_metadata(manifest, package_name)
             found.setdefault(metadata.service_id, metadata)
             if metadata.error or metadata.implementation == COMPILED_ONLY_IMPLEMENTATION:
                 continue
         elif manifest is not None and (
-            (package / "variants").is_dir()
-            or any(package.glob("_service_native.*.so"))
-            or any(package.glob("_service_native*.pyd"))
-            or (package / "_service_native.so").is_file()
+            _safe_is_dir(package / "variants")
+            or any(_safe_glob(package, "_service_native.*.so"))
+            or any(_safe_glob(package, "_service_native*.pyd"))
+            or _safe_is_file(package / "_service_native.so")
         ):
             # A damaged compiled-only installation must not run an adjacent
             # source checkout merely because its manifest is missing.

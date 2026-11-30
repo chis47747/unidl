@@ -7,6 +7,7 @@ from typing import Any
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
+from textual.content import Content
 from textual.screen import Screen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
@@ -15,14 +16,14 @@ from ..core.i18n import setting_help, setting_label, setting_value, tr
 from ..core.settings import Setting, Settings
 from .bidi import escape_markup
 from .chrome import Chrome, KeyBar
-from .settings_layout import SettingRow, is_setting_modified, label_width, setting_row
+from .settings_layout import SettingRow, StableHelp, is_setting_modified, label_width, setting_row
 
 SETTINGS_GROUPS = {
     "download_behavior": (
         "settings.group.download", "settings.group.download_help",
         (
             "after_resolve", "live_record", "confirm_batch", "retries", "http_timeout",
-            "max_speed", "title_delay", "muxer", "subtitle_output", "segment_downloader", "resume_parts",
+            "max_speed", "title_delay", "muxer", "subtitle_output", "segment_downloader", "decrypter", "resume_parts",
             "check_segments_count", "verify_content_keys", "keep_temp",
             "keep_failed_intermediates", "delete_temp_after_done", "auto_subtitle_fix",
             "probe_hdr_metadata", "generate_dv_from_hdr10p", "normalize_vui",
@@ -76,6 +77,9 @@ class SettingsGroupScreen(Screen[None]):
         self._visible_specs: list[Setting] = list(self.specs)
         self._modified_only = False
         self._label_width = 30
+        self._poster_cap_line = ""
+        self._rust_crypto_cap_line = ""
+        self._help_peers: tuple[Content, ...] = ()
 
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
@@ -140,6 +144,7 @@ class SettingsGroupScreen(Screen[None]):
             else list(self.specs)
         )
         self._label_width = label_width(setting_label(spec) for spec in self.specs)
+        self._refresh_help_peers()
         for spec in self._visible_specs:
             options.add_option(Option(self._row_markup(spec)))
         if self._visible_specs:
@@ -156,9 +161,7 @@ class SettingsGroupScreen(Screen[None]):
                 else tr("settings.group.empty", default="No settings in this group")
             )
             options.add_option(Option(f"  [$dim]{empty_msg}[/]", disabled=True))
-            self.query_one("#settings-group-help", Static).update(
-                f"[$muted]{escape_markup(tr(self.description, default=self.description))}[/]"
-            )
+            self._show_help(None)
         masthead = self.query("#masthead")
         if masthead:
             title = tr(self.title, default=self.title)
@@ -211,20 +214,61 @@ class SettingsGroupScreen(Screen[None]):
         index = self.query_one("#settings-group-list", OptionList).highlighted
         return self._visible_specs[index] if index is not None and index < len(self._visible_specs) else None
 
-    def _show_help(self, spec: Setting | None) -> None:
-        if spec is not None:
-            text = setting_help(spec) or tr(self.description, default=self.description)
-            if spec.key == "poster_preview":
-                from .poster import poster_capability_summary
-
-                cap_line = poster_capability_summary()
-                self.query_one("#settings-group-help", Static).update(
-                    f"[$muted]{escape_markup(text)}[/]\n[$accent]{escape_markup(cap_line)}[/]"
-                )
-                return
-            self.query_one("#settings-group-help", Static).update(
-                f"[$muted]{escape_markup(text)}[/]"
+    def _help_markup(self, spec: Setting | None) -> str:
+        fallback = tr(self.description, default=self.description)
+        if spec is None:
+            return f"[$muted]{escape_markup(fallback)}[/]"
+        text = setting_help(spec) or fallback
+        if spec.key == "poster_preview" and self._poster_cap_line:
+            return (
+                f"[$muted]{escape_markup(text)}[/]\n"
+                f"[$accent]{escape_markup(self._poster_cap_line)}[/]"
             )
+        if spec.key == "decrypter" and self._rust_crypto_cap_line:
+            return (
+                f"[$muted]{escape_markup(text)}[/]\n"
+                f"[$accent]{escape_markup(self._rust_crypto_cap_line)}[/]"
+            )
+        return f"[$muted]{escape_markup(text)}[/]"
+
+    def _refresh_help_peers(self) -> None:
+        if any(spec.key == "poster_preview" for spec in self.specs):
+            from .poster import poster_capability_summary
+
+            self._poster_cap_line = poster_capability_summary()
+        else:
+            self._poster_cap_line = ""
+        if any(spec.key == "decrypter" for spec in self.specs):
+            from ..downloader.crypto_backend import inspect_rust_crypto
+
+            rust = inspect_rust_crypto()
+            if rust.available:
+                hw = tr("setting.decrypter.rust_hw", default="AES-HW") if rust.aes_hw else tr("setting.decrypter.rust_sw", default="portable AES")
+                self._rust_crypto_cap_line = tr(
+                    "setting.decrypter.rust_ready",
+                    version=rust.version or "0.1.0",
+                    threads=rust.threads,
+                    hw=hw,
+                    default=f"Rust kernel: ready (v{rust.version or '0.1.0'}, {rust.threads} threads, {hw})",
+                )
+            else:
+                self._rust_crypto_cap_line = tr(
+                    "setting.decrypter.rust_missing",
+                    default="Rust kernel: not built (build in Readiness → Tools & setup)",
+                )
+        else:
+            self._rust_crypto_cap_line = ""
+        self._help_peers = tuple(
+            Content.from_markup(self._help_markup(item))
+            for item in (None, *self.specs)
+        )
+
+    def _show_help(self, spec: Setting | None) -> None:
+        help_widget = self.query_one("#settings-group-help", Static)
+        active = Content.from_markup(self._help_markup(spec))
+        peers = self._help_peers or (active,)
+        help_widget.update(StableHelp(active, peers))
+        help_widget.scroll_y = 0
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()

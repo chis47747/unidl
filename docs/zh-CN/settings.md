@@ -143,6 +143,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `title_delay` | `off`、`30` 或 `20-40` | `off` | 由 **下载行为** 控制的兼容键。在自动排队的多个 VOD 标题之间增加固定或随机延迟，不会在单个标题的轨道之间或直播录制分片之间施加延迟。 |
 | `muxer` | `auto` / `ffmpeg` / `mkvmerge` / `mp4box` / `none` | `auto` | 由 **下载行为 → 混流器** 控制。需要 MP4 输出时可选择 **MP4Box (MP4)**；选择 **不混流（保留原始轨道）** 会分别保存合并并解密后的原始轨道，不执行音频/字幕转换或混合处理。3D VOD 会自动选用 MP4Box；其余情况由各服务的 **容器** 设置决定输出 MKV 还是 MP4。 |
 | `segment_downloader` | `python` / `aria2c` | `python` | 由 **下载行为** 控制的兼容键。仅当选中且系统已安装 `aria2c` 时才会调用它。 |
+| `decrypter` | `python` / `rust` | `python` | 由 **下载行为 → 解密器** 控制。可选内置 **纯 Python**（`python`）或 **Python + Rust（加速）**（`rust`）：在 Python 保留流调度与容器解析的同时，调用可选 `_unidl_crypto` PyO3/Rayon 原生内核加速 CENC/CBCS 与 BBTS 核心加解密循环。可在 **就绪检查 → 安装工具**（`i`）中查看并构建 `_unidl_crypto`。 |
 | `resume_parts` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。在失败或取消后复用已校验的分片与已完成轨道阶段的检查点；关闭则从头开始。 |
 | `check_segments_count` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。当已下载分片数量与 manifest 不一致时判定该轨道失败。 |
 | `keep_temp` | 开 / 关 | 关 | 由 **下载行为** 控制的兼容键。开启调试模式（`debug`）时也会保留临时文件。 |
@@ -184,7 +185,7 @@ JustWatch 搜索界面和上架查询界面各自保留了 `Ctrl+R` 地区选择
 
 - **安全执行**：UniDL 会先以 `shlex.split` 解析命令模板，*再* 替换 `{变量}` 占位符，且始终使用 `shell=False`（默认超时 `120s`），片名或文件名中的空格与特殊字符绝不会造成命令注入。
 - **可用占位符与 `UNIDL_*` 环境变量**：`{status}`、`{exit_code}`、`{service}`、`{title}`、`{title_kind}`、`{episode_name}`、`{season}`、`{episode}`、`{year}`、`{air_date}`、`{edition}`、`{save_name}`、`{quality}`、`{output_dir}`、`{output_file}`、`{output_path}`、`{artifacts_json}`、`{artifact_count}`、`{failure}`（同时以对应大写的 `UNIDL_<NAME>` 环境变量传入）。
-- **进程环境**：钩子会继承 UniDL 的进程环境并接收下载元数据。请只配置你信任的本地命令。
+- **秘密隔离**：钩子不会继承 UniDL 父进程中与下载无关的环境变量，也不会接收凭证、令牌、Cookie 或 DRM 内容密钥。钩子只会获得便携的 `PATH`、语言环境、终端、用户目录/临时目录变量，以及文档所列的 `UNIDL_*` 下载元数据。
 
 ### 文件与命名
 

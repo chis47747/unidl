@@ -1225,7 +1225,7 @@ class AskHost(Screen):
     # -------------------------------------------------------------------- asks
     @property
     def waiting(self) -> bool:
-        return self._ask_event is not None
+        return getattr(self, "_ask_event", None) is not None
 
     def show_ask(self, ask: Ask, box: dict[str, Any], event: threading.Event) -> None:
         """Mount the widget for ``ask``. The worker is waiting on ``event``."""

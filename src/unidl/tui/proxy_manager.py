@@ -17,6 +17,7 @@ from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
+from textual.content import Content
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Checkbox, Label, OptionList, Static, Tab, Tabs
 from textual.widgets.option_list import Option
@@ -28,7 +29,7 @@ from ..core.settings import Settings
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card, refresh_locale_widgets
 from .input import ClipboardInput as Input
-from .settings_layout import SettingRow, label_width, setting_row, stable_help
+from .settings_layout import SettingRow, StableHelp, label_width, setting_row, stable_help
 from .vault_targets import VaultCheckbox
 
 PROXY_ROUTING_ROWS = (
@@ -866,6 +867,7 @@ class ProxyManagerScreen(Screen[None]):
         self.globals = globals_scope
         self._tab = "routing"
         self._rows: list[ProxyRow | None] = []
+        self._preview_peers: tuple[Content, ...] = ()
 
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
@@ -956,6 +958,11 @@ class ProxyManagerScreen(Screen[None]):
         )
         for row in self._rows:
             option_list.add_option(Option(self._row_markup(row)))
+        self._preview_peers = tuple(
+            Content.from_markup(self._preview_markup(row))
+            for row in self._rows
+            if row is not None
+        )
         option_list.highlighted = min(selected or 0, max(0, len(self._rows) - 1)) if self._rows else None
         self._preview()
         self._refresh_actions()
@@ -982,35 +989,37 @@ class ProxyManagerScreen(Screen[None]):
     def _row_label(row: ProxyRow) -> str:
         return PROVIDER_LABELS.get(row.name, row.name) if row.kind == "provider" else row.name
 
-    def _preview(self) -> None:
-        row = self._selected()
-        if row is None:
-            self.query_one("#proxy-preview", Static).update("")
-            return
+    def _preview_markup(self, row: ProxyRow) -> str:
         if row.kind == "route":
             route = str(self.globals.get("proxy") or "")
-            self.query_one("#proxy-preview", Static).update(
-                f"[$dim]{tr('proxy.preview.route')}[/] {visual_markup(route or tr('proxy.direct'))}"
-            )
-        elif row.kind == "download":
+            return f"[$dim]{tr('proxy.preview.route')}[/] {visual_markup(route or tr('proxy.direct'))}"
+        if row.kind == "download":
             state = tr("proxy.downloads_on") if self.globals.get("proxy_downloads") else tr("proxy.downloads_off")
-            self.query_one("#proxy-preview", Static).update(f"[$dim]{visual_markup(state)}[/]")
-        elif row.kind == "endpoint":
+            return f"[$dim]{visual_markup(state)}[/]"
+        if row.kind == "endpoint":
             urls = row.value.get("urls", row.value.get("url", "")) if isinstance(row.value, dict) else row.value
             if isinstance(urls, list):
                 urls = urls[0] if urls else ""
-            self.query_one("#proxy-preview", Static).update(
-                f"[$dim]{tr('proxy.preview.endpoint')}[/] {visual_markup(safe_proxy_label(str(urls or '')))}"
-            )
-        elif row.name == "expressvpn":
+            return f"[$dim]{tr('proxy.preview.endpoint')}[/] {visual_markup(safe_proxy_label(str(urls or '')))}"
+        if row.name == "expressvpn":
             client = ExpressVPNClient(
                 dict(row.value) if isinstance(row.value, dict) else {},
                 self.app.config.paths.tokens / "vpn",
             )
             state = tr("proxy.preview.authorized") if client.has_silent_session() else tr("proxy.preview.need_auth")
-            self.query_one("#proxy-preview", Static).update(f"[$dim]{tr('proxy.preview.express')}[/] {state}")
-        else:
-            self.query_one("#proxy-preview", Static).update(f"[$dim]{tr('proxy.preview.hidden')}[/]")
+            return f"[$dim]{tr('proxy.preview.express')}[/] {state}"
+        return f"[$dim]{tr('proxy.preview.hidden')}[/]"
+
+    def _preview(self) -> None:
+        preview = self.query_one("#proxy-preview", Static)
+        row = self._selected()
+        if row is None:
+            preview.update("")
+            return
+        active = Content.from_markup(self._preview_markup(row))
+        peers = self._preview_peers or (active,)
+        preview.update(StableHelp(active, peers))
+        preview.scroll_y = 0
 
     def _selected(self) -> ProxyRow | None:
         index = self.query_one("#proxy-list", OptionList).highlighted

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import re
+import struct
 from pathlib import Path
+
+from .crypto_backend import require_rust_kernel, use_rust_decrypter
 
 try:
     from Crypto.Util.strxor import strxor as _native_xor
@@ -11,16 +14,25 @@ except (ImportError, OSError):
 TS_PACKET_SIZE = 188
 _SPARSE_BATCH_BLOCKS = 4096  # 64 KiB masks, never a file-sized keystream.
 _PACKET_WRITE_BATCH_BYTES = TS_PACKET_SIZE * 4096
+_STRUCT_U64X2 = struct.Struct(">QQ")
+_U64_LIMIT = 1 << 64
+_U64_MASK = _U64_LIMIT - 1
+_U128_MASK = (1 << 128) - 1
 
 
 class BbtsError(RuntimeError):
     pass
 
 
-def decrypt_bbts_file(input_path: str | Path, output_path: str | Path, key_hex: str) -> Path:
+def decrypt_bbts_file(
+    input_path: str | Path,
+    output_path: str | Path,
+    key_hex: str,
+    decrypter: str = "python",
+) -> Path:
     input_path = Path(input_path)
     output_path = Path(output_path)
-    _decrypt_stream(input_path, output_path, _hex_key(key_hex))
+    _decrypt_stream(input_path, output_path, _hex_key(key_hex), decrypter=decrypter)
     if not output_path.exists():
         raise BbtsError(f"BBTS decryption output was not created: {output_path}")
     return output_path
@@ -71,6 +83,23 @@ def _make_aes_encryptor(key: bytes):
         return encryptor.update
     except Exception as exc:
         raise BbtsError("BBTS decryption needs pycryptodome or cryptography installed.") from exc
+
+
+class _RustBbtsEncryptor:
+    """Drop-in encrypt_block handle carrying optional Rust sparse decryption."""
+
+    def __init__(self, decryption_key: bytes, rust_kernel) -> None:
+        self._decryption_key = decryption_key
+        self._rust_kernel = rust_kernel
+        self._fallback = None
+
+    def decrypt_sparse(self, es: bytes, block_key: bytes) -> bytes:
+        return self._rust_kernel.decrypt_bbts_sparse_payload(es, block_key, self._decryption_key)
+
+    def __call__(self, data: bytes) -> bytes:
+        if self._fallback is None:
+            self._fallback = _make_aes_encryptor(self._decryption_key)
+        return self._fallback(data)
 
 
 def _packet_info(packet: bytes) -> tuple[int, bool, int, int, int | None]:
@@ -211,29 +240,44 @@ def _track_is_video(track: dict) -> bool:
 # Keep the sparse cipher schedule and NAL boundary rules compatible with
 # BBTSDecrypt 1.5 (ReiDoBrega, MIT); BBTS depends on its unusual tail handling.
 def _decrypt_sparse_payload(es: bytes, block_key: bytes, encrypt_block) -> bytes:
+    rust_sparse = getattr(encrypt_block, "decrypt_sparse", None)
+    if rust_sparse is not None:
+        return rust_sparse(es, block_key)
     # Non-overlapping replacement matches the reference's left-to-right scan,
     # including its deliberately nonstandard restoration of the original tail.
     stripped = es.replace(b"\x00\x00\x03", b"\x00\x00")
     size = len(stripped)
     blocks = (size + 15) // 16
     counter = int.from_bytes(block_key[:12].ljust(16, b"\x00"), "big")
+    base_hi = counter >> 64
+    base_lo = counter & _U64_MASK
+    pack_into = _STRUCT_U64X2.pack_into
     output = bytearray(len(es))
     for first in range(0, blocks, _SPARSE_BATCH_BLOCKS):
         count = min(_SPARSE_BATCH_BLOCKS, blocks - first)
-        mask = bytearray(b"".join(
-            ((counter + first + index + 1) & ((1 << 128) - 1)).to_bytes(16, "big")
-            for index in range(count)
-        ))
+        mask = bytearray(count * 16)
+        lo_start = base_lo + first + 1
+        if lo_start + count <= _U64_LIMIT:
+            hi = base_hi
+            for index in range(count):
+                pack_into(mask, index * 16, hi, lo_start + index)
+        else:
+            for index in range(count):
+                value = (counter + first + index + 1) & _U128_MASK
+                pack_into(mask, index * 16, value >> 64, value & _U64_MASK)
         encrypted_indexes = list(range((-first) % 10, count, 10))
         # Every tenth block uses AES; the final block always does, even when
         # it is a complete 16-byte block. Other blocks XOR the raw counter.
         if first + count == blocks and (blocks - 1) % 10:
             encrypted_indexes.append(count - 1)
-        encrypted = encrypt_block(b"".join(
-            mask[index * 16:index * 16 + 16] for index in encrypted_indexes
-        )) if encrypted_indexes else b""
-        for offset, index in enumerate(encrypted_indexes):
-            mask[index * 16:index * 16 + 16] = encrypted[offset * 16:offset * 16 + 16]
+        if encrypted_indexes:
+            with memoryview(mask) as mask_view:
+                encrypted = encrypt_block(
+                    b"".join(mask_view[index * 16 : index * 16 + 16] for index in encrypted_indexes)
+                )
+                with memoryview(encrypted) as enc_view:
+                    for offset, index in enumerate(encrypted_indexes):
+                        mask_view[index * 16 : index * 16 + 16] = enc_view[offset * 16 : offset * 16 + 16]
         start, end = first * 16, min(size, (first + count) * 16)
         left, right = stripped[start:end], mask[:end - start]
         if _native_xor is not None:
@@ -436,10 +480,21 @@ def _patch_group(
     return True
 
 
-def _decrypt_stream(input_path: Path, output_path: Path, decryption_key: bytes) -> None:
+def _decrypt_stream(
+    input_path: Path,
+    output_path: Path,
+    decryption_key: bytes,
+    *,
+    decrypter: str = "python",
+) -> None:
     if input_path.stat().st_size < TS_PACKET_SIZE:
         raise BbtsError("Input file is too small to be a TS/BBTS file.")
-    encrypt_block = _make_aes_encryptor(decryption_key)
+    rust_kernel = require_rust_kernel() if use_rust_decrypter(decrypter) else None
+    encrypt_block = (
+        _RustBbtsEncryptor(decryption_key, rust_kernel)
+        if rust_kernel is not None
+        else _make_aes_encryptor(decryption_key)
+    )
     programs: dict[int, int] = {}
     pmt_pids: set[int] = set()
     tracks: list[dict] = []
@@ -467,42 +522,52 @@ def _decrypt_stream(input_path: Path, output_path: Path, decryption_key: bytes) 
         current_group_keys[pid] = active_block_key
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    base_offset = 0
     with input_path.open("rb") as source, output_path.open("wb+") as output:
         while True:
-            packet = source.read(TS_PACKET_SIZE)
-            if not packet:
+            chunk = source.read(_PACKET_WRITE_BATCH_BYTES)
+            if not chunk:
                 break
-            if len(packet) != TS_PACKET_SIZE:
+            usable_len = (len(chunk) // TS_PACKET_SIZE) * TS_PACKET_SIZE
+            if usable_len == 0:
                 break
-            output_offset = output.tell()
-            output.write(packet)
-            pid, payload_unit_start, _afc, _cc, payload_offset = _packet_info(packet)
-            if pid == 17:
-                found_key = _extract_packet_block_key(packet)
-                if found_key is not None:
-                    active_block_key = found_key
-            if pid == 0:
-                found_programs = _parse_pat(packet)
-                if found_programs:
-                    programs.update(found_programs)
-                    pmt_pids.update(found_programs.values())
-            elif pid in pmt_pids:
-                program_number = next((number for number, pmt_pid in programs.items() if pmt_pid == pid), 0)
-                found_tracks = _parse_pmt(packet, program_number)
-                if found_tracks:
-                    tracks = found_tracks
-                    refresh_target_pids()
-            if not target_pids and payload_unit_start and active_block_key is not None and payload_offset is not None and 32 <= pid <= 256:
-                fallback_video_pid = pid
-                refresh_target_pids()
-            if pid in target_pids and payload_offset is not None:
-                if payload_unit_start:
-                    if pid in current_groups and current_groups[pid]:
-                        flush_group(output, pid)
-                    current_groups[pid] = []
-                    current_group_keys[pid] = active_block_key
-                if pid in current_groups:
-                    current_groups[pid].append({"offset": output_offset, "packet": packet})
+            partial_tail = usable_len < len(chunk)
+            if partial_tail:
+                chunk = chunk[:usable_len]
+            output.write(chunk)
+            with memoryview(chunk) as chunk_view:
+                for off in range(0, usable_len, TS_PACKET_SIZE):
+                    packet_view = chunk_view[off : off + TS_PACKET_SIZE]
+                    pid, payload_unit_start, _afc, _cc, payload_offset = _packet_info(packet_view)
+                    if pid == 17:
+                        found_key = _extract_packet_block_key(bytes(packet_view))
+                        if found_key is not None:
+                            active_block_key = found_key
+                    if pid == 0:
+                        found_programs = _parse_pat(bytes(packet_view))
+                        if found_programs:
+                            programs.update(found_programs)
+                            pmt_pids.update(found_programs.values())
+                    elif pid in pmt_pids:
+                        program_number = next((number for number, pmt_pid in programs.items() if pmt_pid == pid), 0)
+                        found_tracks = _parse_pmt(bytes(packet_view), program_number)
+                        if found_tracks:
+                            tracks = found_tracks
+                            refresh_target_pids()
+                    if not target_pids and payload_unit_start and active_block_key is not None and payload_offset is not None and 32 <= pid <= 256:
+                        fallback_video_pid = pid
+                        refresh_target_pids()
+                    if pid in target_pids and payload_offset is not None:
+                        if payload_unit_start:
+                            if pid in current_groups and current_groups[pid]:
+                                flush_group(output, pid)
+                            current_groups[pid] = []
+                            current_group_keys[pid] = active_block_key
+                        if pid in current_groups:
+                            current_groups[pid].append({"offset": base_offset + off, "packet": chunk[off : off + TS_PACKET_SIZE]})
+            base_offset += usable_len
+            if partial_tail:
+                break
         for pid in list(current_groups):
             if current_groups[pid]:
                 flush_group(output, pid)
