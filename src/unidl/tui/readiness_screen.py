@@ -447,7 +447,8 @@ class _ToolSetupModal(ModalScreen[bool]):
             self.query_one("#ready-setup-install", Button).disabled = True
             fit_modal_card(self, "#modal-card", "#ready-setup-list")
             return
-        self.query_one("#ready-setup-install", Button).disabled = False
+        option_list.disabled = self._installing
+        self.query_one("#ready-setup-install", Button).disabled = self._installing
         for st in self._missing:
             option_list.add_option(Option(f"{st.spec.name:<16}  {st.install_command}", id=st.spec.name))
         option_list.highlighted = 0
@@ -464,36 +465,53 @@ class _ToolSetupModal(ModalScreen[bool]):
         event.stop()
         self._trigger_install()
 
+    @property
+    def _installing(self) -> bool:
+        return bool(getattr(self.app, "_ready_installing_tool", None))
+
     def _trigger_install(self) -> None:
+        if self._installing:
+            return
         option_list = self.query_one("#ready-setup-list", OptionList)
         idx = option_list.highlighted
         if idx is None or idx >= len(self._missing):
             return
         target = self._missing[idx].spec.name
+        app = self.app
+        app._ready_installing_tool = target
+        option_list.disabled = True
+        self.query_one("#ready-setup-install", Button).disabled = True
         self.notify(tr("ready.setup.running", tool=target, default=f"Installing {target}…"), timeout=6)
-        self._run_install(target)
+        # Package installation may outlive this modal. Own it on the app so
+        # Back is safe and reopening the modal cannot start a second install.
+        app.run_worker(lambda: self._run_install(app, target), thread=True, group="tool-install")
 
-    @work(thread=True, exclusive=True)
-    def _run_install(self, tool_name: str) -> None:
-        from ..core.setup_tools import install_tool
+    def _run_install(self, app, tool_name: str) -> None:
+        from ..core.setup_tools import InstallResult, install_tool
 
-        result = install_tool(tool_name)
-        if result.ok:
-            self._installed_any = True
         try:
-            self.app.call_from_thread(self._after_install, result)
+            result = install_tool(tool_name)
+        except Exception as exc:
+            result = InstallResult(tool_name, False, "error", type(exc).__name__)
+        try:
+            app.call_from_thread(self._install_finished, app, result)
         except RuntimeError:
             pass
 
-    def _after_install(self, result) -> None:
-        if not self.is_attached:
-            return
-        self.notify(
+    @staticmethod
+    def _install_finished(app, result) -> None:
+        app._ready_installing_tool = None
+        app.notify(
             f"{result.tool}: {result.detail}",
             severity="information" if result.ok else "warning",
             timeout=8,
         )
-        self._start_inspect()
+        screen = app.screen
+        if isinstance(screen, _ToolSetupModal):
+            screen._installed_any |= result.ok
+            screen._start_inspect()
+        elif result.ok and isinstance(screen, ReadinessScreen):
+            screen.build(fresh=True)
 
     def action_close(self) -> None:
         self.dismiss(self._installed_any)

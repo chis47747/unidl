@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import re
 import socket
 import ssl
 import struct
@@ -28,6 +29,33 @@ class HttpClientError(RuntimeError):
     def __init__(self, message: str, *, http_status: int | None = None) -> None:
         super().__init__(message)
         self.http_status = http_status
+
+
+def checked_range_length(requested: str | None, returned: str | None, length: str | None) -> int | None:
+    """Validate a single-range 206 before any response bytes reach the part file."""
+    if not requested:
+        return None
+    req = re.fullmatch(r"bytes=(\d*)-(\d*)", requested.strip(), re.I)
+    got = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", (returned or "").strip(), re.I)
+    if not req or not got or not (req[1] or req[2]):
+        raise HttpClientError("Invalid or missing Content-Range for requested byte range.")
+    first, last = int(got[1]), int(got[2])
+    total = None if got[3] == "*" else int(got[3])
+    if req[1]:
+        start = int(req[1])
+        end = int(req[2]) if req[2] else None
+    elif total is not None:
+        start, end = max(0, total - int(req[2])), total - 1
+    else:
+        raise HttpClientError("Cannot verify a suffix range without an object length.")
+    if total is not None:
+        end = total - 1 if end is None else min(end, total - 1)
+    size = last - first + 1
+    if first != start or size <= 0 or (end is not None and last != end):
+        raise HttpClientError("Content-Range does not match the requested byte range.")
+    if length is not None and (not length.isascii() or not length.isdigit() or int(length) != size):
+        raise HttpClientError("Content-Length disagrees with Content-Range.")
+    return size
 
 
 def _encoded_http_url(url: str) -> str:
@@ -319,6 +347,9 @@ class NativeHttpClient:
                 response.crossed_origin = crossed_origin
                 if method == "GET" and response.status in {200, 206}:
                     try:
+                        if response.status == 206:
+                            checked_range_length(_header_value(request_headers, "range"),
+                                                 response.get_header("Content-Range"), response.get_header("Content-Length"))
                         observe_media_response(url, response.get_header("ETag"))
                     except BaseException:
                         response.close()
@@ -373,6 +404,9 @@ class NativeHttpClient:
                 and not (allow_range_status_200 and response.status == 200)
             ):
                 raise HttpClientError(f"Range request was not honored: HTTP {response.status} {response.reason}")
+            expected = (checked_range_length(_header_value(headers or {}, "range"),
+                                             response.get_header("Content-Range"), response.get_header("Content-Length"))
+                        if response.status == 206 else None)
             total = 0
             low_speed = _LowSpeedWatch(low_speed_limit, low_speed_time, low_speed_min_bytes)
             while True:
@@ -382,6 +416,8 @@ class NativeHttpClient:
                 chunk = response.read(chunk_size)
                 if not chunk:
                     break
+                if expected is not None and total + len(chunk) > expected:
+                    raise HttpClientError("Range response exceeds Content-Range.")
                 low_speed.add(len(chunk))
                 if limiter:
                     limiter.consume(len(chunk))
@@ -389,6 +425,8 @@ class NativeHttpClient:
                 total += len(chunk)
                 if progress:
                     progress(len(chunk))
+            if expected is not None and total != expected:
+                raise HttpClientError("Incomplete range response.")
             return total, response
 
     def _request_once(
@@ -632,6 +670,8 @@ def http2_download_to_file(
         total = 0
         low_speed = _LowSpeedWatch(low_speed_limit, low_speed_time, low_speed_min_bytes)
         pending_header_blocks: dict[int, bytearray] = {}
+        requested = _header_value(headers or {}, "range")
+        expected = None
         while True:
             frame_type, flags, frame_stream_id, payload = _h2_read_frame(tls_sock)
             if frame_type == 0x4:  # SETTINGS
@@ -673,8 +713,15 @@ def http2_download_to_file(
                 continue
             if frame_type != 0x0:  # DATA
                 continue
+            if requested and expected is None:
+                if status != 206:
+                    raise HttpClientError(f"Range request was not honored: HTTP {status}", http_status=status)
+                expected = checked_range_length(requested, _header_value(response_headers, "content-range"),
+                                                _header_value(response_headers, "content-length"))
             data = _h2_data_payload(payload, flags)
             if data:
+                if expected is not None and total + len(data) > expected:
+                    raise HttpClientError("Range response exceeds Content-Range.")
                 if should_stop and should_stop():
                     raise HttpClientError("download superseded by another attempt")
                 low_speed.before_read()
@@ -692,6 +739,8 @@ def http2_download_to_file(
         status = status or _status_from_headers(response_headers)
         if status >= 400 or not status:
             raise HttpClientError(f"HTTP/2 Error {status or 'unknown'}", http_status=status)
+        if requested and (expected is None or total != expected):
+            raise HttpClientError("Incomplete HTTP/2 range response.")
         return total, Http2DownloadResponse(status=status, reason=str(status), headers=response_headers, url=url)
     finally:
         if runtime:

@@ -18,3 +18,5 @@
 ## 在就绪检查页安装外部工具
 
 在**就绪检查**页面，点击顶栏中的**安装工具**按钮或按 `i` 可打开显式确认安装向导。向导会检查常用媒体工具（`ffmpeg`、`ffprobe`、`mkvmerge`、`MP4Box`、`dovi_tool`、`hdr10plus_tool`、`shaka-packager`、`aria2c`）、服务注册的自定义二进制工具以及可选的 Rust 解密内核（`rust-crypto`，优先从 GitHub Releases 下载并校验 SHA-256 的 6 平台预编译 `abi3` 二进制；若存在 `rust/unidl_crypto` 与 Cargo 也可自动回退本地构建），展示已安装版本或适配当前平台的安装/构建命令（`brew`、`apt`、`winget`、`choco`、`cargo`），且只有在用户选中条目并点击**安装所选**（或按 `Enter`）后才会真正执行。
+
+安装器会先验证新的 Rust 内核可以加载、且接口与当前 UniDL 兼容，再替换已有文件。如果安装或更新后提示重启，请关闭所有 UniDL 会话，再重新打开以启用新内核。没有兼容的 Rust 内核时，可以选择内置的**纯 Python** 解密器。

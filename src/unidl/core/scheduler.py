@@ -547,18 +547,20 @@ class ScheduleStore:
             if self.backup_path.is_file():
                 try:
                     return self._parse_store_text(self.backup_path.read_text("utf-8"))
-                except (OSError, ScheduleError):
-                    pass
+                except (OSError, UnicodeError, ScheduleError) as exc:
+                    self.last_error = f"Could not read schedules backup {self.backup_path}: {exc}"
+                    if for_write:
+                        raise ScheduleError(self.last_error) from exc
             return [], []
         try:
             return self._parse_store_text(self.path.read_text("utf-8"))
-        except (OSError, ScheduleError) as exc:
+        except (OSError, UnicodeError, ScheduleError) as exc:
             if self.backup_path.is_file():
                 try:
                     restored = self._parse_store_text(self.backup_path.read_text("utf-8"))
                     self.last_error = f"Recovered schedules from backup after read error: {exc}"
                     return restored
-                except (OSError, ScheduleError):
+                except (OSError, UnicodeError, ScheduleError):
                     pass
             self.last_error = f"Could not read schedules file {self.path}: {exc}"
             if for_write:
@@ -576,7 +578,7 @@ class ScheduleStore:
             try:
                 previous = self.path.read_text("utf-8")
                 self._parse_store_text(previous)
-            except (OSError, ScheduleError):
+            except (OSError, UnicodeError, ScheduleError):
                 previous = ""
             if previous:
                 atomic_write_text(self.backup_path, previous, mode=FILE_MODE)
@@ -1983,7 +1985,7 @@ def execute_scheduled_job(
         episodes=episodes,
         logs=sink.lines,
     )
-    if store is not None:
+    if store is not None and not dry_run:
         store.append_history(record)
 
     return JobExecutionResult(
@@ -2013,7 +2015,8 @@ def run_due_jobs(
             if on_log:
                 on_log("Scheduler lock held by another running UniDL process; skipping tick.")
             return []
-        store.recover_stale_running()
+        if not dry_run:
+            store.recover_stale_running()
         if job_id:
             target = store.get_job(job_id)
             jobs = [target] if target is not None else []

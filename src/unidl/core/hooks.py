@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -19,7 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .diagnostics import current_recorder
+from .diagnostics import current_recorder, redact_text
+from .redact import redact
 
 DEFAULT_HOOK_TIMEOUT = 120.0
 _MAX_OUTPUT_CHARS = 2000
@@ -93,7 +95,7 @@ def build_hook_metadata(
         "output_path": primary_file,
         "artifacts_json": json.dumps(artifact_paths, ensure_ascii=False),
         "artifact_count": str(len(artifact_paths)),
-        "failure": str(failure or ""),
+        "failure": _hook_failure(failure),
     }
     if extra:
         for key, value in extra.items():
@@ -101,6 +103,16 @@ def build_hook_metadata(
             if clean_key and clean_key not in meta:
                 meta[clean_key] = str(value if value is not None else "")
     return meta
+
+
+def _hook_failure(message: str) -> str:
+    # Unlike a copied manifest, an error passed to an external process never
+    # needs a usable URL (signatures also occur in CDN paths and fragments).
+    text = re.sub(r"(?i)https?://[^\s<>\"']+", "<url>", str(message or ""))
+    text = re.sub(r"(?im)\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-Api-Key)\s*:[^\r\n]*",
+                  r"\1: <redacted>", text)
+    text = re.sub(r"(?i)\b[0-9a-f]{32}:[0-9a-f]{32}\b", "<redacted>", text)
+    return redact(redact_text(text)) if text else ""
 
 
 def _render_command_tokens(command_template: str, metadata: Mapping[str, str]) -> list[str]:
@@ -151,6 +163,8 @@ def run_post_download_hook(
     if not raw:
         return HookResult(executed=False, ok=True)
 
+    if metadata.get("failure"):
+        metadata = {**metadata, "failure": _hook_failure(metadata["failure"])}
     try:
         argv = _render_command_tokens(raw, metadata)
     except ValueError as exc:

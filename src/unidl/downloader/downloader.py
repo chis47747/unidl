@@ -36,6 +36,7 @@ from .embedding import (
 )
 from .http_client import (
     HttpClientError,
+    checked_range_length,
     get_global_http_client,
     http2_download_to_file,
     httpx_http2_available,
@@ -3519,6 +3520,9 @@ def _stream_part_to_file(
         return _write_empty_part(out, progress_bytes=progress_bytes, part_id=part_id)
     if progress_bytes:
         progress_bytes.discard_part(part_id)
+    # Closing a socket wakes the last attempt with a transport error; callers
+    # must still see cancellation, not a failed track eligible for retry.
+    _runtime_checkpoint()
     raise DownloadError(
         f"Failed to download segment {_segment_label(segment)} after {max(1, retries)} attempts: {_error_text(last_error)}",
         url=segment.url,
@@ -3974,6 +3978,56 @@ def _run_curl(
     output_path: Path | None,
     resume: bool = False,
 ) -> subprocess.CompletedProcess[bytes]:
+    offset = output_path.stat().st_size if resume and output_path and output_path.is_file() else 0
+    if not segment.byte_range and not offset:
+        return _run_curl_request(segment, headers, retries, request_timeout, output_path, resume)
+    requested = (f"bytes={segment.byte_range[0]}-{segment.byte_range[1]}"
+                 if segment.byte_range else f"bytes={offset}-")
+    with tempfile.TemporaryDirectory(prefix="unidl-range-") as directory:
+        dump = Path(directory) / "headers"
+        verified = False
+        try:
+            result = _run_curl_request(segment, headers, retries, request_timeout, output_path, resume, dump)
+            # Curl may dump proxy negotiation, redirects and retries before the
+            # final response. Never use an intermediate response's range.
+            blocks = re.split(rb"\r?\n\r?\n", dump.read_bytes())
+            final = next((b for b in reversed(blocks) if b.startswith(b"HTTP/")), b"")
+            lines = final.decode("latin1").splitlines()
+            status = lines[0].split()[1:2] if lines else []
+            received = (output_path.stat().st_size - offset if output_path is not None else len(result.stdout))
+            if status == ["200"] and segment.allow_range_status_200 and segment.byte_range and not offset:
+                if received != segment.byte_range[1] - segment.byte_range[0] + 1:
+                    raise HttpClientError("Unexpected size for range-addressed response.")
+                verified = True
+                return result
+            if status != ["206"]:
+                raise HttpClientError("Range request was not honored by curl response.")
+            fields = {}
+            for line in lines[1:]:
+                name, separator, value = line.partition(":")
+                if separator:
+                    fields[name.lower()] = value.strip()
+            expected = checked_range_length(requested, fields.get("content-range"), fields.get("content-length"))
+            if received != expected:
+                raise HttpClientError("Incomplete curl range response.")
+            verified = True
+            return result
+        except (HttpClientError, OSError) as exc:
+            raise DownloadError(f"curl range verification failed: {exc}", url=segment.url) from exc
+        finally:
+            # Failed transfers must not seed the next retry with unverified bytes.
+            if output_path is not None and not verified and output_path.exists():
+                if offset:
+                    with output_path.open("r+b") as target:
+                        target.truncate(offset)
+                else:
+                    output_path.unlink(missing_ok=True)
+
+
+def _run_curl_request(
+    segment: SegmentInfo, headers: dict[str, str] | None, retries: int, request_timeout: int,
+    output_path: Path | None, resume: bool, header_dump: Path | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     executable = shutil.which("curl")
     if not executable:
         raise DownloadError("curl fallback is unavailable.", url=segment.url)
@@ -3993,6 +4047,8 @@ def _run_curl(
         "1",
         "--retry-all-errors",
     ]
+    if header_dump is not None:
+        args.extend(["--dump-header", str(header_dump)])
     if resume:
         if output_path is None:
             raise DownloadError("curl resume needs a file target.", url=segment.url)

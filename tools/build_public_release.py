@@ -17,9 +17,11 @@ _PUBLIC_INPUTS = (
     "src/unidl", "docs", "pyproject.toml", "MANIFEST.in", "LICENSE",
     "README.md", "README.zh-CN.md", "CHANGELOG.md", "requirements.txt",
     "requirements-dev.txt",
+    "rust/unidl_crypto/.cargo/config.toml", "rust/unidl_crypto/Cargo.toml",
+    "rust/unidl_crypto/Cargo.lock", "rust/unidl_crypto/src",
 )
 _BUNDLED_DEFAULTS = {"src/unidl/unidl.yaml", "unidl/unidl.yaml"}
-_PRIVATE_DIRS = {"test", "tests", "tools", "tokens", "cookies", "logs", "cache", "downloads",
+_PRIVATE_DIRS = {"test", "tests", "tools", "target", "tokens", "cookies", "logs", "cache", "downloads",
                  "download_commands", "cdm", "db", "__pycache__", "exports", ".git"}
 _PRIVATE_EXTENSIONS = {".wvd", ".prd", ".mld", ".sqlite", ".sqlite3", ".db", ".pem", ".so", ".pyd", ".zip"}
 _EGG_METADATA = {"PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt",

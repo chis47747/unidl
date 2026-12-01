@@ -88,12 +88,23 @@ class _TfhdInfo:
     track_id_position: int
     sample_description_index: int
     default_sample_size: int | None
+    base_data_offset: int | None
+    default_base_is_moof: bool
 
 
 @dataclass(frozen=True, slots=True)
 class _FragmentDecryptResult:
     changed: bool = False
     handled_clear: bool = False
+    data_ranges: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return self.changed or self.handled_clear
+
+    @property
+    def data_end(self) -> int | None:
+        return self.data_ranges[-1][1] if self.data_ranges else None
 
 
 class CencFragmentKeyError(RuntimeError):
@@ -159,6 +170,10 @@ def decrypt_cenc_fragment(
         source_size = 0
     if source_size >= MMAP_DECRYPT_THRESHOLD:
         if _can_stream_cenc_fragment(data_callback):
+            # The fallback reprocesses the original source, including its keys.
+            keys = tuple(keys)
+            if expected_kids is not None:
+                expected_kids = tuple(expected_kids)
             try:
                 return _decrypt_cenc_fragment_stream(
                     source,
@@ -396,6 +411,7 @@ def _decrypt_cenc_fragment_stream(
 
             changed = False
             handled_clear = False
+            all_trafs_handled = True
             saw_fragment_markers = False
             saw_encryption_group = False
             moof_index = 0
@@ -428,6 +444,9 @@ def _decrypt_cenc_fragment_stream(
                     frag_has_markers = False
                     frag_changed = False
                     frag_clear = False
+                    frag_complete = True
+                    implicit_base = 0
+                    fragment_ranges: list[tuple[int, int]] = []
                     with memoryview(buf) as view:
                         for traf_pos, traf_size, box_type, traf_header in _mp4_boxes(buf, moof_header, moof_size):
                             if box_type != b"traf":
@@ -464,20 +483,27 @@ def _decrypt_cenc_fragment_stream(
                                 sample_entry_encrypted_by_track,
                                 view=view,
                                 decrypter=decrypter,
+                                file_offset=frag_start,
+                                implicit_base=implicit_base,
                             )
+                            if res.data_end is not None:
+                                implicit_base = res.data_end
+                            fragment_ranges.extend(res.data_ranges)
+                            frag_complete &= res.complete
                             if res.changed:
                                 frag_changed = True
                                 changed = True
                             if res.handled_clear:
                                 frag_clear = True
                                 handled_clear = True
+                    all_trafs_handled &= frag_complete
 
-                    if frag_has_markers:
-                        saw_fragment_markers = True
-                        if not frag_changed and not frag_clear:
-                            # Fragment carried encryption metadata but did not match its
-                            # immediately following mdat (e.g. non-adjacent data_offset).
-                            raise _FallbackToMmap()
+                    saw_fragment_markers |= frag_has_markers
+                    frag_complete &= _disjoint_sample_ranges(fragment_ranges)
+                    if not frag_complete and (frag_has_markers or frag_changed or frag_clear):
+                        # Discard the temporary copy and retry original bytes with
+                        # all mdats in view, never commit a partial fragment.
+                        raise _FallbackToMmap()
 
                     if frag_changed or frag_clear:
                         _mark_fragment_encryption_boxes_clear_in_range(buf, moof_header, moof_size)
@@ -504,6 +530,8 @@ def _decrypt_cenc_fragment_stream(
                     )
                     if not explicitly_clear:
                         return None
+                elif not all_trafs_handled:
+                    raise _FallbackToMmap()
                 elif not changed and not handled_clear:
                     return None
                 target_handle.flush()
@@ -758,6 +786,8 @@ def _decrypt_fragment_data(
     for moof_index, (moof_position, moof_size, _box_type, moof_header) in enumerate(moofs):
         moof_start = moof_position
         moof_end = moof_position + moof_size
+        implicit_base = moof_start
+        fragment_ranges: list[tuple[int, int]] = []
         with memoryview(data) as view:
             for traf_position, traf_size, box_type, traf_header in _mp4_boxes(data, moof_position + moof_header, moof_end):
                 if box_type != b"traf":
@@ -774,11 +804,19 @@ def _decrypt_fragment_data(
                     sample_entry_encrypted_by_track or {},
                     view=view,
                     decrypter=decrypter,
+                    implicit_base=implicit_base,
                 )
+                if not result.complete:
+                    return _FragmentDecryptResult()
+                if result.data_end is not None:
+                    implicit_base = result.data_end
+                fragment_ranges.extend(result.data_ranges)
                 if result.changed:
                     changed = True
                 if result.handled_clear:
                     handled_clear = True
+        if not _disjoint_sample_ranges(fragment_ranges):
+            return _FragmentDecryptResult()
         if release_callback:
             next_moof = moofs[moof_index + 1][0] if moof_index + 1 < len(moofs) else len(data)
             release_callback(next_moof)
@@ -803,25 +841,35 @@ def _decrypt_traf(
     *,
     view: memoryview | None = None,
     decrypter: str = "python",
+    file_offset: int = 0,
+    implicit_base: int | None = None,
 ) -> _FragmentDecryptResult:
     default_sample_size: int | None = None
     track_id: int | None = None
     track_id_position: int | None = None
     sample_description_index = 1
+    base_data_offset: int | None = None
+    default_base_is_moof = False
     groups: list[_SeigGroup] = []
     sbgp_entries: list[tuple[int, int]] = []
     senc_by_iv_size: dict[int, list[_SampleEncryption]] = {}
     aux_by_iv_size: dict[int, list[_SampleEncryption]] = {}
     truns: list[_TrunInfo] = []
+    has_senc = False
+    has_saiz = False
+    has_saio = False
 
     for position, size, box_type, header_size in _mp4_boxes(data, traf_start, traf_end):
         if box_type == b"tfhd":
             tfhd = _parse_tfhd(data, position, size, header_size)
-            if tfhd:
-                track_id = tfhd.track_id
-                track_id_position = tfhd.track_id_position
-                sample_description_index = tfhd.sample_description_index
-                default_sample_size = tfhd.default_sample_size
+            if tfhd is None:
+                return _FragmentDecryptResult()
+            track_id = tfhd.track_id
+            track_id_position = tfhd.track_id_position
+            sample_description_index = tfhd.sample_description_index
+            default_sample_size = tfhd.default_sample_size
+            base_data_offset = tfhd.base_data_offset
+            default_base_is_moof = tfhd.default_base_is_moof
         elif box_type == b"sgpd":
             parsed_groups = _parse_sgpd_seig(data, position, size, header_size)
             if parsed_groups:
@@ -832,8 +880,18 @@ def _decrypt_traf(
                 sbgp_entries = parsed_sbgp
         elif box_type == b"trun":
             trun = _parse_trun(data, position, size, header_size, default_sample_size)
-            if trun and trun.sample_sizes:
+            if trun is None:
+                return _FragmentDecryptResult()
+            if trun.sample_sizes:
                 truns.append(trun)
+        elif box_type == b"senc" or (
+            box_type == b"uuid" and _is_piff_sample_encryption_box(data, position, size, header_size)
+        ):
+            has_senc = True
+        elif box_type == b"saiz":
+            has_saiz = True
+        elif box_type == b"saio":
+            has_saio = True
 
     metadata_track_id = _matching_init_track_id(track_id, default_groups_by_track, sample_entry_encrypted_by_track)
     if metadata_track_id is not None and track_id_position is not None and metadata_track_id != track_id:
@@ -844,13 +902,46 @@ def _decrypt_traf(
         if group:
             groups = [group]
 
-    if not groups or not truns:
+    if track_id is None or not truns:
         return _FragmentDecryptResult()
 
+    base = moof_start if default_base_is_moof or implicit_base is None else implicit_base
+    if base_data_offset is not None:
+        base = base_data_offset - file_offset
+    next_sample_start: int | None = None
+    runs: list[tuple[int, _TrunInfo]] = []
+    data_ranges: list[tuple[int, int]] = []
+    for trun in truns:
+        if trun.data_offset is not None:
+            start = base + trun.data_offset
+        elif next_sample_start is not None:
+            start = next_sample_start
+        elif base_data_offset is not None or base != moof_start:
+            start = base
+        else:
+            # Keep support for single-track streams that omit trun.data_offset.
+            # The candidate must follow this moof, not the first moof in the file.
+            index = bisect_right(mdat_ranges, moof_start, key=_MDAT_RANGE_START)
+            if index == len(mdat_ranges):
+                return _FragmentDecryptResult()
+            start = mdat_ranges[index][0]
+        end = start + sum(trun.sample_sizes)
+        if (next_sample_start is not None and start < next_sample_start) or not _range_inside_any(
+            start, end, mdat_ranges
+        ):
+            return _FragmentDecryptResult()
+        next_sample_start = end
+        runs.append((start, trun))
+        data_ranges.append((start, end))
+
     sample_entry_states = sample_entry_encrypted_by_track.get(metadata_track_id or -1)
-    if sample_entry_states and 1 <= sample_description_index <= len(sample_entry_states):
-        if not sample_entry_states[sample_description_index - 1]:
-            return _FragmentDecryptResult(handled_clear=True)
+    if sample_entry_states:
+        if not 1 <= sample_description_index <= len(sample_entry_states):
+            return _FragmentDecryptResult()
+        if not sample_entry_states[sample_description_index - 1] and not (has_senc or has_saiz and has_saio):
+            return _FragmentDecryptResult(handled_clear=True, data_ranges=tuple(data_ranges))
+    if not groups:
+        return _FragmentDecryptResult()
 
     sample_count = sum(len(trun.sample_sizes) for trun in truns)
     sample_groups = _expand_sample_groups(groups, sbgp_entries, sample_count)
@@ -867,36 +958,27 @@ def _decrypt_traf(
 
     changed = False
     handled_clear = False
-    truncated = False
     sample_index = 0
-    next_sample_start: int | None = None
-    for trun in truns:
-        sample_start = moof_start + trun.data_offset if trun.data_offset is not None else next_sample_start
-        if sample_start is None:
-            sample_start = _first_mdat_payload_start(mdat_ranges)
+    for sample_start, trun in runs:
         for sample_size in trun.sample_sizes:
-            if sample_index >= len(sample_groups):
-                truncated = True
-                break
             group = sample_groups[sample_index]
             sample_encryptions = senc_by_iv_size.get(group.iv_size) or []
-            if not sample_encryptions:
-                sample_encryptions = aux_by_iv_size.setdefault(
-                    group.iv_size,
-                    _parse_saiz_saio_encryption(data, moof_start, traf_start, traf_end, group.iv_size),
-                )
+            if not sample_encryptions and has_saiz and has_saio:
+                if group.iv_size not in aux_by_iv_size:
+                    aux_by_iv_size[group.iv_size] = _parse_saiz_saio_encryption(
+                        data, base, traf_start, traf_end, group.iv_size
+                    )
+                sample_encryptions = aux_by_iv_size[group.iv_size]
             if sample_encryptions:
                 if sample_index >= len(sample_encryptions):
-                    truncated = True
-                    break
+                    return _FragmentDecryptResult()
                 enc = sample_encryptions[sample_index]
                 if not enc.iv and group.constant_iv is not None:
                     enc = _SampleEncryption(group.constant_iv, enc.subsamples)
-            elif group.constant_iv is not None:
+            elif group.constant_iv is not None and not (has_senc or has_saiz and has_saio):
                 enc = _SampleEncryption(group.constant_iv, ())
             else:
-                truncated = True
-                break
+                return _FragmentDecryptResult()
             subsamples = enc.subsamples
             clear_only = (
                 bool(subsamples)
@@ -904,13 +986,12 @@ def _decrypt_traf(
                 and all(encrypted_size == 0 for _clear_size, encrypted_size in subsamples)
                 and sum(clear_size for clear_size, _encrypted_size in subsamples) == sample_size
             )
-            if clear_only:
+            if clear_only or sample_size == 0:
                 # A CENC sample may be explicitly all-clear while its track still
                 # uses an encrypted sample entry. It is handled media, not an
                 # unsupported fragment and does not need a decryption key.
                 handled_clear = True
                 sample_start += sample_size
-                next_sample_start = sample_start
                 sample_index += 1
                 continue
             key = key_map.get(group.kid) or fallback_key
@@ -929,17 +1010,31 @@ def _decrypt_traf(
                             group.skip_byte_block,
                         )
                     )
+                else:
+                    return _FragmentDecryptResult()
             elif _decrypt_sample(data, sample_start, sample_size, enc, key, mdat_ranges, group, view=view):
                 changed = True
+            else:
+                return _FragmentDecryptResult()
             sample_start += sample_size
-            next_sample_start = sample_start
             sample_index += 1
-        if truncated:
-            break
     if rust_ops:
         if rust_kernel.decrypt_cenc_traf_inplace(data, rust_ops):
             changed = True
-    return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear)
+    return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear, data_ranges=tuple(data_ranges))
+
+
+def _disjoint_sample_ranges(ranges: list[tuple[int, int]]) -> bool:
+    if len(ranges) < 2:
+        return True
+    end = -1
+    for start, stop in sorted(ranges):
+        if start == stop:
+            continue
+        if start < end:
+            return False
+        end = stop
+    return True
 
 
 def _collect_sample_cipher_ranges(
@@ -957,9 +1052,9 @@ def _collect_sample_cipher_ranges(
         for clear_size, encrypted_size in enc.subsamples:
             cursor += clear_size
             encrypted_end = cursor + encrypted_size
+            if encrypted_end > sample_end:
+                return None
             if encrypted_size > 0:
-                if encrypted_end > sample_end:
-                    return None
                 ranges.append((cursor, encrypted_end))
             cursor = encrypted_end
     else:
@@ -1024,23 +1119,36 @@ def _parse_tfhd(data: bytes | bytearray, position: int, size: int, header_size: 
     track_id = int.from_bytes(data[cursor : cursor + 4], "big")
     cursor += 4
     sample_description_index = 1
+    base_data_offset = None
     if flags & 0x000001:
+        if cursor + 8 > position + size:
+            return None
+        base_data_offset = _STRUCT_U64.unpack_from(data, cursor)[0]
         cursor += 8
     if flags & 0x000002:
-        if cursor + 4 <= position + size:
-            sample_description_index = int.from_bytes(data[cursor : cursor + 4], "big")
+        if cursor + 4 > position + size:
+            return None
+        sample_description_index = _STRUCT_U32.unpack_from(data, cursor)[0]
         cursor += 4
     if flags & 0x000008:
         cursor += 4
     default_sample_size: int | None = None
     if flags & 0x000010:
-        if cursor + 4 <= position + size:
-            default_sample_size = int.from_bytes(data[cursor : cursor + 4], "big")
+        if cursor + 4 > position + size:
+            return None
+        default_sample_size = _STRUCT_U32.unpack_from(data, cursor)[0]
+        cursor += 4
+    if flags & 0x000020:
+        cursor += 4
+    if cursor > position + size:
+        return None
     return _TfhdInfo(
         track_id=track_id,
         track_id_position=track_id_position,
         sample_description_index=sample_description_index,
         default_sample_size=default_sample_size,
+        base_data_offset=base_data_offset,
+        default_base_is_moof=bool(flags & 0x020000),
     )
 
 
@@ -1310,19 +1418,19 @@ def _parse_senc(data: bytes | bytearray, traf_start: int, traf_end: int, iv_size
 
 def _parse_saiz_saio_encryption(
     data: bytes | bytearray,
-    moof_start: int,
+    base: int,
     traf_start: int,
     traf_end: int,
     iv_size: int,
 ) -> list[_SampleEncryption]:
     sizes = _parse_saiz(data, traf_start, traf_end)
     offsets = _parse_saio(data, traf_start, traf_end)
-    if not sizes or not offsets:
+    if not sizes or len(offsets) != 1:
         return []
     samples: list[_SampleEncryption] = []
     size_index = 0
     for offset in offsets:
-        cursor = moof_start + offset
+        cursor = base + offset
         while size_index < len(sizes):
             info_size = sizes[size_index]
             size_index += 1
@@ -1397,7 +1505,7 @@ def _parse_saio(data: bytes | bytearray, traf_start: int, traf_end: int) -> list
         offsets: list[int] = []
         for _ in range(entry_count):
             if cursor + field_size > position + size:
-                return offsets
+                return []
             offsets.append(int.from_bytes(data[cursor : cursor + field_size], "big"))
             cursor += field_size
         return offsets
@@ -1416,7 +1524,11 @@ def _mark_fragment_encryption_boxes_clear_in_range(data: bytearray, start: int, 
         box_end = position + size
         if box_type in {b"traf", b"moof"}:
             _mark_fragment_encryption_boxes_clear_in_range(data, position + header_size, box_end)
-        elif box_type in {b"senc", b"saiz", b"saio", b"sbgp", b"sgpd"} or (
+        elif box_type in {b"senc", b"saiz", b"saio"} or (
+            box_type in {b"sbgp", b"sgpd"}
+            and position + header_size + 8 <= box_end
+            and data[position + header_size + 4 : position + header_size + 8] == b"seig"
+        ) or (
             box_type == b"uuid" and _is_piff_sample_encryption_box(data, position, size, header_size)
         ):
             _free_box(data, position)
@@ -1675,10 +1787,6 @@ def _normalize_kid(value: object | None) -> str | None:
 
 def _top_level_mdat_payload_ranges(data: bytes | bytearray) -> list[tuple[int, int]]:
     return [(position + header_size, position + size) for position, size, box_type, header_size in _mp4_boxes(data) if box_type == b"mdat"]
-
-
-def _first_mdat_payload_start(ranges: list[tuple[int, int]]) -> int:
-    return ranges[0][0]
 
 
 def _range_inside_any(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:

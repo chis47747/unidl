@@ -312,6 +312,7 @@ def install_tool(
             PREBUILT_RELEASE_REPO,
             inspect_rust_crypto,
             install_rust_kernel,
+            rust_kernel_install_path,
         )
 
         rust_status = inspect_rust_crypto(use_cache=False)
@@ -319,14 +320,14 @@ def install_tool(
             cmd_preview = (
                 f"download {rust_status.prebuilt_asset} from GitHub Releases ({PREBUILT_RELEASE_REPO})"
                 + (
-                    f" (fallback: cargo build --release --manifest-path {rust_status.crate_dir / 'Cargo.toml'})"
+                    f" (fallback: cargo build --release --locked --manifest-path {rust_status.crate_dir / 'Cargo.toml'})"
                     if rust_status.crate_dir is not None
                     else ""
                 )
             )
             dry_method = "dry-run:github-release"
         elif rust_status.crate_dir is not None:
-            cmd_preview = f"cargo build --release --manifest-path {rust_status.crate_dir / 'Cargo.toml'}"
+            cmd_preview = f"cargo build --release --locked --manifest-path {rust_status.crate_dir / 'Cargo.toml'}"
             dry_method = "dry-run:cargo"
         else:
             cmd_preview = "Install Rust (rustup) and build rust/unidl_crypto"
@@ -335,7 +336,7 @@ def install_tool(
             return InstallResult(tool=spec.name, ok=True, method=dry_method, detail=cmd_preview)
         ok, detail = install_rust_kernel(runner=runner)
         method = "github-release" if detail.startswith("downloaded ") else "cargo"
-        ext = str(inspect_rust_crypto(use_cache=True).extension_path or "") if ok else ""
+        ext = str(rust_kernel_install_path()) if ok else ""
         return InstallResult(tool=spec.name, ok=ok, method=method, detail=detail, path=ext)
     mgr = manager or detect_package_manager()
     cmd_text = {

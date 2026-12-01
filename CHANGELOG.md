@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.7.9] - 2026-12-01
+
+### Downloads and Rust
+
+- Hardened CENC/CBCS decryption against invalid sample ranges and improved handling of fragmented MP4 data.
+- Updated the optional Rust kernel to 0.1.1 and verified that replacement kernels load and expose a compatible API before installation.
+- Validated HTTP byte-range responses and made interrupted transfers report cancellation instead of retryable failure.
+
+### Scheduling, hooks, and setup
+
+- Kept scheduler dry runs from changing run history or recovering interrupted jobs, and improved recovery from unreadable schedule files.
+- Redacted signed URLs and sensitive values from errors passed to post-download hooks.
+- Improved Rust installation status and restart guidance in Readiness.
+
 ## [2.7.8] - 2026-11-30
 
 ### Optional Rust decryption acceleration

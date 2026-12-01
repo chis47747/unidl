@@ -92,6 +92,9 @@ Saving a name change in an open editor also preserves the latest run state.
   your query and episode expression match what you expect before the release
   time arrives.
 
+The CLI `--dry-run` also leaves run history and interrupted jobs untouched.
+Interrupted jobs are recovered on a real scheduler run, not during a test lookup.
+
 ## Job states
 
 | State | Meaning |

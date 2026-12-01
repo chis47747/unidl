@@ -5,24 +5,9 @@ use ctr::Ctr128BE;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PySlice};
 use rayon::prelude::*;
 use sm4::Sm4;
-
-#[derive(Clone, Copy)]
-struct SendMutPtr(usize);
-
-impl SendMutPtr {
-    #[inline]
-    fn new(p: *mut u8) -> Self {
-        Self(p as usize)
-    }
-
-    #[inline]
-    fn as_ptr(self) -> *mut u8 {
-        self.0 as *mut u8
-    }
-}
 
 #[derive(Clone, Copy)]
 struct SendConstPtr(usize);
@@ -48,7 +33,9 @@ fn validate_cbcs_pattern(crypt_blocks: usize, skip_blocks: usize) -> PyResult<()
             .checked_mul(16)
             .ok_or_else(|| PyValueError::new_err("CBCS pattern stride overflow"))?;
         if step == 0 {
-            return Err(PyValueError::new_err("CBCS pattern stride must be positive"));
+            return Err(PyValueError::new_err(
+                "CBCS pattern stride must be positive",
+            ));
         }
     }
     Ok(())
@@ -73,10 +60,11 @@ fn cbcs_pattern_inplace_slice(
         return;
     }
     let (cbytes, step) = if crypt_blocks > 0 && skip_blocks > 0 {
-        match crypt_blocks
-            .checked_mul(16)
-            .zip(crypt_blocks.checked_add(skip_blocks).and_then(|s| s.checked_mul(16)))
-        {
+        match crypt_blocks.checked_mul(16).zip(
+            crypt_blocks
+                .checked_add(skip_blocks)
+                .and_then(|s| s.checked_mul(16)),
+        ) {
             Some((c, s)) if c > 0 && s > 0 => (c, s),
             _ => return,
         }
@@ -136,14 +124,34 @@ fn cbcs_pattern_inplace_slice(
     flush(data, &mut blocks, &prevs, &offsets, batch_len);
 }
 
-fn validate_writable_buffer(buf: &PyBuffer<u8>) -> PyResult<(*mut u8, usize)> {
+fn validate_writable_buffer(buf: &PyBuffer<u8>) -> PyResult<usize> {
     if buf.readonly() {
         return Err(PyValueError::new_err("buffer must be writable"));
     }
     if !buf.is_c_contiguous() || buf.dimensions() != 1 {
         return Err(PyValueError::new_err("buffer must be 1D C-contiguous"));
     }
-    Ok((buf.buf_ptr() as *mut u8, buf.len_bytes()))
+    Ok(buf.len_bytes())
+}
+
+// Access writable exporters using Python's memoryview operations while the GIL
+// is held. Buffer exports pin storage, but do not give Rust exclusive access.
+fn snapshot_range(
+    view: &Bound<'_, PyAny>,
+    start: usize,
+    end: usize,
+    output: &mut Vec<u8>,
+) -> PyResult<()> {
+    let slice = PySlice::new(view.py(), start as isize, end as isize, 1);
+    let snapshot = view.get_item(slice)?.call_method0("tobytes")?;
+    output.extend_from_slice(snapshot.downcast::<PyBytes>()?.as_bytes());
+    Ok(())
+}
+
+fn write_range(view: &Bound<'_, PyAny>, start: usize, bytes: &[u8]) -> PyResult<()> {
+    let py = view.py();
+    let slice = PySlice::new(py, start as isize, (start + bytes.len()) as isize, 1);
+    view.set_item(slice, PyBytes::new(py, bytes))
 }
 
 fn strip_epb(raw: &[u8]) -> (Vec<u8>, usize) {
@@ -204,6 +212,7 @@ fn detect_aes_hw() -> bool {
 fn info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("version", env!("CARGO_PKG_VERSION"))?;
+    dict.set_item("api_version", 2)?;
     dict.set_item("threads", rayon::current_num_threads())?;
     dict.set_item("aes_hw", detect_aes_hw())?;
     let features = PyList::new(
@@ -234,20 +243,20 @@ fn decrypt_cbcs_pattern_inplace(
         .map_err(|_| PyValueError::new_err("CBCS IV must be 16 bytes."))?;
     validate_cbcs_pattern(crypt_blocks, skip_blocks)?;
 
-    let py_buf = PyBuffer::<u8>::get(buf)?;
-    let (ptr, len) = validate_writable_buffer(&py_buf)?;
+    let view = PyMemoryView::from(buf)?;
+    let py_buf = PyBuffer::<u8>::get(view.as_any())?;
+    let len = validate_writable_buffer(&py_buf)?;
     if start > end || end > len {
         return Err(PyValueError::new_err("slice bounds out of range"));
     }
-    let send_ptr = SendMutPtr::new(ptr);
-    py.allow_threads(move || {
-        // SAFETY: `py_buf` remains pinned on the caller's stack for the entire
-        // duration of `allow_threads`, and `start <= end <= len` was verified above.
-        let slice = unsafe { std::slice::from_raw_parts_mut(send_ptr.as_ptr().add(start), end - start) };
+    let view = view.call_method1("cast", ("B",))?;
+    let mut owned = Vec::with_capacity(end - start);
+    snapshot_range(&view, start, end, &mut owned)?;
+    py.allow_threads(|| {
         let cipher = Aes128::new_from_slice(&key_arr).expect("16-byte AES key");
-        cbcs_pattern_inplace_slice(slice, &cipher, &iv_arr, crypt_blocks, skip_blocks);
+        cbcs_pattern_inplace_slice(&mut owned, &cipher, &iv_arr, crypt_blocks, skip_blocks);
     });
-    Ok(())
+    write_range(&view, start, &owned)
 }
 
 type RawTrafOp = (Vec<(usize, usize)>, Vec<u8>, Vec<u8>, bool, usize, usize);
@@ -270,8 +279,9 @@ fn decrypt_cenc_traf_inplace(
     if ops.is_empty() {
         return Ok(false);
     }
-    let py_buf = PyBuffer::<u8>::get(buf)?;
-    let (ptr, len) = validate_writable_buffer(&py_buf)?;
+    let view = PyMemoryView::from(buf)?;
+    let py_buf = PyBuffer::<u8>::get(view.as_any())?;
+    let len = validate_writable_buffer(&py_buf)?;
 
     let mut validated = Vec::with_capacity(ops.len());
     for (ranges, key, iv, is_cbc, crypt_blocks, skip_blocks) in ops {
@@ -314,47 +324,88 @@ fn decrypt_cenc_traf_inplace(
         });
     }
 
-    let send_ptr = SendMutPtr::new(ptr);
-    let changed = py.allow_threads(move || {
-        // SAFETY: `py_buf` is pinned on the caller's stack while GIL is released,
-        // and every `(s, e)` range was bounds-checked against `len` above.
-        let data = unsafe { std::slice::from_raw_parts_mut(send_ptr.as_ptr(), len) };
-        let mut cached_key: Option<([u8; 16], Aes128)> = None;
-        let mut did_any = false;
-        for op in &validated {
-            if op.ranges.is_empty() {
-                continue;
+    // Snapshot only encrypted ranges, in batches bounded by size, except for
+    // an individual large sample whose CTR state spans its subsamples.
+    const BATCH_BYTES: usize = 4 * 1024 * 1024;
+    const BATCH_SAMPLES: usize = 512;
+    let mut positions: Vec<_> = validated
+        .iter()
+        .flat_map(|op| op.ranges.iter().copied())
+        .filter(|&(s, e)| s < e)
+        .collect();
+    positions.sort_unstable();
+    if positions.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(PyValueError::new_err("overlapping encrypted sample ranges"));
+    }
+    if positions.is_empty() {
+        return Ok(false);
+    }
+    drop(positions);
+
+    let view = view.call_method1("cast", ("B",))?;
+    let mut owned = Vec::new();
+    let mut cached_key: Option<([u8; 16], Aes128)> = None;
+    let mut first = 0;
+    while first < validated.len() {
+        owned.clear();
+        let mut last = first;
+        for op in validated.iter().skip(first).take(BATCH_SAMPLES) {
+            let size: usize = op.ranges.iter().map(|&(s, e)| e - s).sum();
+            if last > first && owned.len().saturating_add(size) > BATCH_BYTES {
+                break;
             }
-            did_any = true;
-            if op.is_cbc {
-                let cipher = match &cached_key {
-                    Some((k, c)) if *k == op.key => c,
-                    _ => {
+            owned.reserve(size);
+            for &(s, e) in &op.ranges {
+                if s < e {
+                    snapshot_range(&view, s, e, &mut owned)?;
+                }
+            }
+            last += 1;
+        }
+        let batch = &validated[first..last];
+        py.allow_threads(|| {
+            let mut cursor = 0;
+            for op in batch {
+                if op.is_cbc {
+                    if cached_key.as_ref().map(|(key, _)| key) != Some(&op.key) {
                         cached_key =
                             Some((op.key, Aes128::new_from_slice(&op.key).expect("AES key")));
-                        &cached_key.as_ref().unwrap().1
                     }
-                };
-                for &(s, e) in &op.ranges {
-                    cbcs_pattern_inplace_slice(
-                        &mut data[s..e],
-                        cipher,
-                        &op.iv16,
-                        op.crypt_blocks,
-                        op.skip_blocks,
-                    );
+                    let cipher = &cached_key.as_ref().expect("cached AES key").1;
+                    for &(s, e) in &op.ranges {
+                        let next = cursor + (e - s);
+                        cbcs_pattern_inplace_slice(
+                            &mut owned[cursor..next],
+                            cipher,
+                            &op.iv16,
+                            op.crypt_blocks,
+                            op.skip_blocks,
+                        );
+                        cursor = next;
+                    }
+                } else {
+                    let mut stream = Ctr128BE::<Aes128>::new((&op.key).into(), (&op.iv16).into());
+                    for &(s, e) in &op.ranges {
+                        let next = cursor + (e - s);
+                        stream.apply_keystream(&mut owned[cursor..next]);
+                        cursor = next;
+                    }
                 }
-            } else {
-                let mut stream =
-                    Ctr128BE::<Aes128>::new((&op.key).into(), (&op.iv16).into());
-                for &(s, e) in &op.ranges {
-                    stream.apply_keystream(&mut data[s..e]);
+            }
+        });
+        let mut cursor = 0;
+        for op in batch {
+            for &(s, e) in &op.ranges {
+                if s < e {
+                    let next = cursor + (e - s);
+                    write_range(&view, s, &owned[cursor..next])?;
+                    cursor = next;
                 }
             }
         }
-        did_any
-    });
-    Ok(changed)
+        first = last;
+    }
+    Ok(true)
 }
 
 #[pyfunction]
@@ -401,8 +452,7 @@ fn decrypt_sm4_nal_batch(
         if buf.len().saturating_sub(clear_leader) > 16 {
             let encrypted_size = ((buf.len() - clear_leader - 1) / 16) * 16;
             if encrypted_size > 0 {
-                let mut dec =
-                    cbc::Decryptor::<Sm4>::new((&job.key).into(), (&job.iv).into());
+                let mut dec = cbc::Decryptor::<Sm4>::new((&job.key).into(), (&job.iv).into());
                 let target = &mut buf[clear_leader..clear_leader + encrypted_size];
                 for chunk in target.chunks_exact_mut(16) {
                     dec.decrypt_block_mut(GenericArray::from_mut_slice(chunk));

@@ -37,3 +37,8 @@ source-build fallback when `rust/unidl_crypto` is present), shows detected
 versions or the recommended package-manager command
 for your platform (`brew`, `apt`, `winget`, or `choco`), and installs a tool
 only when you select it and click **Install selected** (or press `Enter`).
+
+The installer checks that the new Rust kernel loads and exposes a compatible
+interface before replacing an existing copy. If prompted after installation or
+update, close all UniDL sessions and restart to activate the new kernel. Use
+**Pure Python** if a compatible Rust kernel is unavailable.

@@ -7,6 +7,7 @@ import hmac
 import importlib
 import importlib.util
 import inspect
+import json
 import os
 import platform
 import shutil
@@ -24,6 +25,13 @@ from urllib.request import Request, urlopen
 
 DECRYPTER_MODES: tuple[str, str] = ("python", "rust")
 RUST_EXTENSION_BASENAME = "_unidl_crypto"
+RUST_CRYPTO_API_VERSION = 2
+_REQUIRED_KERNEL_FUNCTIONS = (
+    "decrypt_cbcs_pattern_inplace",
+    "decrypt_cenc_traf_inplace",
+    "decrypt_sm4_nal_batch",
+    "decrypt_bbts_sparse_payload",
+)
 PREBUILT_RELEASE_REPO = "chis47747/unidl"
 PREBUILT_CHECKSUMS_FILENAME = "unidl_crypto-SHA256SUMS.txt"
 _MAX_CHECKSUMS_BYTES = 64 * 1024
@@ -151,7 +159,7 @@ def compiled_extension_candidates() -> list[Path]:
     """Return existing native extension artifacts in package and user cache directories."""
     found: list[Path] = []
     package_dir = Path(__file__).resolve().parent
-    for directory in (package_dir, user_crypto_install_dir()):
+    for directory in (user_crypto_install_dir(), package_dir):
         if not directory.is_dir():
             continue
         found.extend(sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.so")))
@@ -192,23 +200,50 @@ def _import_extension_module() -> Any:
         raise ImportError(abi_err)
     package = __package__ or "unidl.downloader"
     fullname = f"{package}.{RUST_EXTENSION_BASENAME}"
-    try:
+    if fullname in sys.modules:
+        return sys.modules[fullname]
+    user_ext = user_crypto_install_dir() / target_extension_filename()
+    _activate_pending_kernel(user_ext)
+    if not user_ext.is_file():
         return importlib.import_module(f".{RUST_EXTENSION_BASENAME}", package=package)
-    except ModuleNotFoundError as original_exc:
-        user_ext = user_crypto_install_dir() / target_extension_filename()
-        if not user_ext.is_file():
-            raise original_exc
-        spec = importlib.util.spec_from_file_location(fullname, user_ext)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"could not create module spec for {user_ext}") from original_exc
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[fullname] = module
-        try:
-            spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop(fullname, None)
-            raise
-        return module
+    spec = importlib.util.spec_from_file_location(fullname, user_ext)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"could not create module spec for {user_ext}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _kernel_info(module)
+    sys.modules[fullname] = module
+    return module
+
+
+def _kernel_info(module: Any) -> dict[str, Any]:
+    info = module.info()
+    if not isinstance(info, dict) or info.get("api_version") != RUST_CRYPTO_API_VERSION:
+        raise ImportError("Rust crypto kernel API is incompatible; install a matching kernel and restart UniDL")
+    if not all(callable(getattr(module, name, None)) for name in _REQUIRED_KERNEL_FUNCTIONS):
+        raise ImportError("Rust crypto kernel is missing required functions")
+    if not isinstance(info.get("version"), str) or type(info.get("threads")) is not int:
+        raise ImportError("invalid Rust crypto kernel metadata")
+    return info
+
+
+def _pending_kernel_path(dest: Path) -> Path:
+    return dest.with_name(f".pending-{dest.name}")
+
+
+def _activate_pending_kernel(dest: Path) -> bool:
+    """Promote an already-verified update before the process imports the kernel."""
+    try:
+        _pending_kernel_path(dest).replace(dest)
+    except (FileNotFoundError, PermissionError):
+        return False
+    return True
+
+
+def rust_kernel_install_path() -> Path:
+    dest = user_crypto_install_dir() / target_extension_filename()
+    pending = _pending_kernel_path(dest)
+    return pending if pending.is_file() else dest
 
 
 def load_rust_kernel(*, refresh: bool = False) -> Any | None:
@@ -223,7 +258,7 @@ def load_rust_kernel(*, refresh: bool = False) -> Any | None:
             importlib.invalidate_caches()
         try:
             module = _import_extension_module()
-            _ = module.info()
+            _kernel_info(module)
         except Exception as exc:  # pragma: no cover - tested via monkeypatch/real import
             _CACHED_MODULE = None
             _CACHED_LOADED = True
@@ -351,6 +386,82 @@ def _parse_sha256sums(text: str) -> dict[str, str]:
     return parsed
 
 
+def _probe_staged_kernel(path: Path, *, timeout: float) -> dict[str, Any]:
+    # A fresh process verifies the exact binary, without sys.modules, package
+    # search priority, or the OS native loader reusing an already-loaded image.
+    script = """
+import importlib.util
+import json
+import sys
+
+name, path, api, *functions = sys.argv[1:]
+spec = importlib.util.spec_from_file_location(name, path)
+if spec is None or spec.loader is None:
+    raise ImportError("cannot load the staged Rust kernel")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+info = module.info()
+if not isinstance(info, dict) or info.get("api_version") != int(api):
+    raise ImportError("incompatible Rust crypto kernel API")
+if not all(callable(getattr(module, name, None)) for name in functions):
+    raise ImportError("Rust crypto kernel is missing required functions")
+print(json.dumps(info))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", script, RUST_EXTENSION_BASENAME, str(path.resolve()),
+         str(RUST_CRYPTO_API_VERSION), *_REQUIRED_KERNEL_FUNCTIONS],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode:
+        details = proc.stderr.strip().splitlines()
+        raise ValueError(details[-1] if details else f"probe exited with status {proc.returncode}")
+    info = json.loads(proc.stdout)
+    if not isinstance(info.get("version"), str) or type(info.get("threads")) is not int:
+        raise ValueError("invalid Rust crypto kernel metadata")
+    return info
+
+
+def _stage_rust_kernel(
+    target_dir: Path,
+    write_artifact: Callable[[Path], Any],
+    *,
+    label: str,
+    timeout: float,
+) -> tuple[bool, str]:
+    filename = target_extension_filename()
+    dest_path = target_dir / filename
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".unidl_crypto.", dir=target_dir) as staged_dir:
+            path = Path(staged_dir) / filename
+            write_artifact(path)
+            path.chmod(0o755)
+            try:
+                info = _probe_staged_kernel(path, timeout=min(timeout, 30.0))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                return False, f"{label} could not be loaded ({exc}); existing installation was kept"
+            # Windows can lock the active native library until the last user of
+            # it exits. Keep the verified replacement beside it in that case.
+            path.replace(_pending_kernel_path(dest_path))
+            promoted = _activate_pending_kernel(dest_path)
+    except OSError as exc:
+        return False, f"failed to install {dest_path}: {exc}"
+
+    fullname = f"{__package__}.{RUST_EXTENSION_BASENAME}"
+    restart = fullname in sys.modules
+    importlib.invalidate_caches()
+    reset_rust_crypto_cache()
+    detail = f"{label} v{info['version']} ({info['threads']} threads)"
+    if not promoted:
+        detail += "; update staged, close all UniDL sessions and restart to activate it"
+    elif restart:
+        detail += "; restart UniDL to use the installed kernel"
+    return True, detail
+
+
 def download_rust_kernel(
     *,
     version: str | None = None,
@@ -411,37 +522,12 @@ def download_rust_kernel(
             f"SHA-256 mismatch for {asset_name} (expected {expected_sha[:12]}…, got {actual_sha[:12]}…)",
         )
 
-    target_dir = dest_dir if dest_dir is not None else user_crypto_install_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = target_dir / target_extension_filename()
-    existed_before = dest_path.exists()
-    fd, tmp_name = tempfile.mkstemp(prefix=".unidl_crypto.", suffix=".tmp", dir=str(target_dir))
-    tmp_path = Path(tmp_name)
-    try:
-        os.close(fd)
-        tmp_path.write_bytes(payload)
-        os.chmod(tmp_path, 0o755)
-        tmp_path.replace(dest_path)
-    except PermissionError as exc:
-        tmp_path.unlink(missing_ok=True)
-        return (
-            False,
-            f"cannot replace {dest_path.name} while it is loaded in this process ({exc}); "
-            "close and restart UniDL before updating",
-        )
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        return False, f"failed to install {asset_name} to {dest_path}: {exc}"
-
-    importlib.invalidate_caches()
-    reset_rust_crypto_cache()
-    status = inspect_rust_crypto(use_cache=False)
-    if status.available:
-        return True, f"downloaded {asset_name} v{status.version} ({status.threads} threads)"
-    if not existed_before:
-        dest_path.unlink(missing_ok=True)
-        reset_rust_crypto_cache()
-    return False, f"downloaded {asset_name} could not be loaded ({status.error or 'unknown error'})"
+    return _stage_rust_kernel(
+        dest_dir if dest_dir is not None else user_crypto_install_dir(),
+        lambda path: path.write_bytes(payload),
+        label=f"downloaded {asset_name}",
+        timeout=timeout,
+    )
 
 
 def _invoke_cargo_runner(
@@ -486,7 +572,7 @@ def build_rust_kernel(
             env["PATH"] = f"{cargo_bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env.setdefault("PYO3_PYTHON", sys.executable)
 
-    argv = [cargo or "cargo", "build", "--release", "--manifest-path", str(manifest)]
+    argv = [cargo or "cargo", "build", "--release", "--locked", "--manifest-path", str(manifest)]
     try:
         if runner is not None:
             proc = _invoke_cargo_runner(runner, argv, cwd=crate, env=env)
@@ -512,32 +598,12 @@ def build_rust_kernel(
     if not built.is_file():
         return False, f"cargo build succeeded but expected library was missing: {built}"
 
-    dest_dir = Path(__file__).resolve().parent
-    dest_path = dest_dir / target_extension_filename()
-    fd, tmp_name = tempfile.mkstemp(prefix=".unidl_crypto.", suffix=".tmp", dir=str(dest_dir))
-    tmp_path = Path(tmp_name)
-    try:
-        os.close(fd)
-        shutil.copyfile(built, tmp_path)
-        os.chmod(tmp_path, 0o755)
-        tmp_path.replace(dest_path)
-    except PermissionError as exc:
-        tmp_path.unlink(missing_ok=True)
-        return (
-            False,
-            f"cannot replace {dest_path.name} while it is loaded in this process ({exc}); "
-            "close and restart UniDL before rebuilding",
-        )
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        return False, f"failed to install extension to {dest_path}: {exc}"
-
-    importlib.invalidate_caches()
-    reset_rust_crypto_cache()
-    status = inspect_rust_crypto(use_cache=False)
-    if status.available:
-        return True, f"built {dest_path.name} v{status.version} ({status.threads} threads)"
-    return True, f"built {dest_path.name}; restart UniDL if the previous library was already loaded"
+    return _stage_rust_kernel(
+        user_crypto_install_dir(),
+        lambda path: shutil.copyfile(built, path),
+        label=f"built {target_extension_filename()}",
+        timeout=timeout,
+    )
 
 
 def install_rust_kernel(
