@@ -49,7 +49,8 @@ JustWatch) to open the editor modal.
   has a usable CDM (`✓ Ready` / `⚠ Sign in required` / `✗`).
 - **Lookup mode**:
   - **Direct URL / ID**: passes the URL or content identifier straight to the
-    service's `open_url` flow.
+    service's `open_url` flow. When scheduling from Upcoming Radar or JustWatch,
+    known provider watch URLs are prefilled automatically and remain editable.
   - **In-service search**: runs the service's own `search` flow and uses
     **conservative disambiguation** (normalized title, optional release year,
     and media type). If multiple candidates remain ambiguous, UniDL refuses to
@@ -164,7 +165,14 @@ modals.
 The TUI polls due jobs every 30 seconds. If a foreground download or service
 session is already running, due jobs are **not** dropped or run concurrently on
 top of your active session — they automatically transition to `queued` and run
-as soon as the active foreground session ends.
+as soon as the active session finishes.
+
+While a scheduled job is running inside the TUI, its live download progress bar,
+speed, and stage appear both in the job's detail pane and in the shared floating
+bottom-right mini-window (marked with `◷`) across all screens. Clicking the
+mini-window title or `[⤢]` jumps directly to that job in **Scheduled
+downloads**, and double-clicking `[✕]` cancels the running job and sets its
+status to `paused`.
 
 ### When UniDL is closed (OS background host scheduler)
 

@@ -9,6 +9,7 @@ token); keys are never written to logs or surfaced in error messages.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import html
 import re
 from collections.abc import Iterable, Sequence
@@ -220,6 +221,15 @@ def _make_session(proxy: str | None = None) -> requests.Session:
     return session
 
 
+def _session_scope(
+    session: requests.Session | None,
+    proxy: str | None = None,
+) -> contextlib.AbstractContextManager[requests.Session]:
+    if session is not None:
+        return contextlib.nullcontext(session)
+    return _make_session(proxy)
+
+
 @dataclass
 class UpcomingEpisode:
     season: int | None = None
@@ -306,27 +316,27 @@ def fetch_justwatch_upcoming(
     ref = (now or utc_now()).astimezone(timezone.utc)
     today_str = ref.strftime("%Y-%m-%d")
     svc_index = jw.service_index(services)
-    sess = session or _make_session(proxy)
     region_code = (region or "US").upper()
 
-    resp = sess.post(
-        jw.GRAPHQL_URL,
-        json={
-            "query": _JW_UPCOMING_QUERY,
-            "variables": {
-                "country": region_code,
-                "language": language,
-                "first": max(10, int(count)),
-                "filter": {
-                    "releaseYear": {"min": ref.year},
-                    "includeTitlesWithoutUrl": True,
+    with _session_scope(session, proxy) as sess:
+        resp = sess.post(
+            jw.GRAPHQL_URL,
+            json={
+                "query": _JW_UPCOMING_QUERY,
+                "variables": {
+                    "country": region_code,
+                    "language": language,
+                    "first": max(10, int(count)),
+                    "filter": {
+                        "releaseYear": {"min": ref.year},
+                        "includeTitlesWithoutUrl": True,
+                    },
                 },
             },
-        },
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
     if payload.get("errors"):
         msg = "; ".join(str(e.get("message") or "") for e in payload["errors"])[:180]
         raise RuntimeError(msg or "JustWatch query failed")
@@ -431,21 +441,21 @@ def fetch_justwatch_show_episodes(
     if not node_id:
         return []
     today_str = (now or utc_now()).astimezone(timezone.utc).strftime("%Y-%m-%d")
-    sess = session or _make_session(proxy)
-    resp = sess.post(
-        jw.GRAPHQL_URL,
-        json={
-            "query": _JW_SHOW_EPISODES_QUERY,
-            "variables": {
-                "nodeId": node_id,
-                "country": (region or "US").upper(),
-                "language": language,
+    with _session_scope(session, proxy) as sess:
+        resp = sess.post(
+            jw.GRAPHQL_URL,
+            json={
+                "query": _JW_SHOW_EPISODES_QUERY,
+                "variables": {
+                    "nodeId": node_id,
+                    "country": (region or "US").upper(),
+                    "language": language,
+                },
             },
-        },
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
     node = (payload.get("data") or {}).get("node") or {}
     episodes: list[UpcomingEpisode] = []
     for season in node.get("seasons") or []:
@@ -480,15 +490,18 @@ def fetch_tvmaze_upcoming(
 ) -> list[UpcomingItem]:
     ref = (now or utc_now()).astimezone(timezone.utc)
     svc_index = jw.service_index(services)
-    sess = session or _make_session(proxy)
     region_code = (region or "US").upper()
     items: list[UpcomingItem] = []
 
-    for offset in range(max(1, min(7, int(days)))):
-        day_str = (ref + timedelta(days=offset)).strftime("%Y-%m-%d")
-        resp = sess.get(TVMAZE_WEB_SCHEDULE_URL, params={"date": day_str}, timeout=timeout)
-        resp.raise_for_status()
-        rows = resp.json()
+    with _session_scope(session, proxy) as sess:
+        day_payloads: list[tuple[str, Any]] = []
+        for offset in range(max(1, min(7, int(days)))):
+            day_str = (ref + timedelta(days=offset)).strftime("%Y-%m-%d")
+            resp = sess.get(TVMAZE_WEB_SCHEDULE_URL, params={"date": day_str}, timeout=timeout)
+            resp.raise_for_status()
+            day_payloads.append((day_str, resp.json()))
+
+    for day_str, rows in day_payloads:
         if not isinstance(rows, list):
             continue
         for row in rows:
@@ -572,18 +585,18 @@ def fetch_anilist_upcoming(
     ref = (now or utc_now()).astimezone(timezone.utc)
     cutoff = int((ref + timedelta(days=max(1, min(30, int(days))))).timestamp())
     svc_index = jw.service_index(services)
-    sess = session or _make_session(proxy)
 
-    resp = sess.post(
-        ANILIST_GRAPHQL_URL,
-        json={
-            "query": _ANILIST_AIRING_QUERY,
-            "variables": {"perPage": max(1, min(50, int(per_page))), "until": cutoff},
-        },
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
+    with _session_scope(session, proxy) as sess:
+        resp = sess.post(
+            ANILIST_GRAPHQL_URL,
+            json={
+                "query": _ANILIST_AIRING_QUERY,
+                "variables": {"perPage": max(1, min(50, int(per_page))), "until": cutoff},
+            },
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
     schedules = ((payload.get("data") or {}).get("Page") or {}).get("airingSchedules") or []
 
     items: list[UpcomingItem] = []
@@ -722,16 +735,24 @@ def fetch_tmdb_upcoming(
     ref = (now or utc_now()).astimezone(timezone.utc)
     today_str = ref.strftime("%Y-%m-%d")
     region_code = (region or "US").upper()
-    sess = session or _make_session(proxy)
     items: list[UpcomingItem] = []
 
-    movies_data = _tmdb_request(
-        sess,
-        "/movie/upcoming",
-        token,
-        params={"region": region_code, "language": language, "page": 1},
-        timeout=timeout,
-    )
+    with _session_scope(session, proxy) as sess:
+        movies_data = _tmdb_request(
+            sess,
+            "/movie/upcoming",
+            token,
+            params={"region": region_code, "language": language, "page": 1},
+            timeout=timeout,
+        )
+        tv_data = _tmdb_request(
+            sess,
+            "/tv/on_the_air",
+            token,
+            params={"language": language, "page": 1},
+            timeout=timeout,
+        )
+
     for row in (movies_data.get("results") or [])[:20]:
         title = str(row.get("title") or "").strip()
         rel_date = str(row.get("release_date") or "").strip()[:10]
@@ -763,13 +784,6 @@ def fetch_tmdb_upcoming(
             )
         )
 
-    tv_data = _tmdb_request(
-        sess,
-        "/tv/on_the_air",
-        token,
-        params={"language": language, "page": 1},
-        timeout=timeout,
-    )
     for row in (tv_data.get("results") or [])[:20]:
         title = str(row.get("name") or "").strip()
         first_air = str(row.get("first_air_date") or "").strip()[:10]

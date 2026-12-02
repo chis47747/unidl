@@ -1704,6 +1704,7 @@ def concat_media_files(
                 "-i",
                 str(list_path),
                 *(["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-f", "mov"] if preserve_subtitles else []),
+                *(["-f", "mp4"] if not preserve_subtitles and output.suffix.lower() == ".m4a" else []),
                 *(["-map", "0:a:0"] if audio_period_durations is not None else []),
                 "-c",
                 "copy",

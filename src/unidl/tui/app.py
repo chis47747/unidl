@@ -974,8 +974,10 @@ class UnidlApp(App):
 
         flow_screen = getattr(controller, "flow_screen", None)
         service_screen = getattr(controller, "root", None)
+        controller._detached_from_root = True
+        controller.root = None
         self.run_worker(
-            self._unwind_minimized_screens(download_screen, flow_screen, service_screen),
+            self._unwind_minimized_screens(controller, download_screen, flow_screen, service_screen),
             exit_on_error=False,
         )
         self.notify(
@@ -989,6 +991,7 @@ class UnidlApp(App):
 
     async def _unwind_minimized_screens(
         self,
+        controller,
         download_screen,
         flow_screen,
         service_screen,
@@ -1003,9 +1006,13 @@ class UnidlApp(App):
         ):
             await self.pop_screen()
         if service_screen is not None and self.screen is service_screen:
-            reset_fn = getattr(service_screen, "reset_after_minimize", None)
-            if callable(reset_fn):
-                reset_fn()
+            if getattr(controller, "import_session", False):
+                if len(self.screen_stack) > 1:
+                    await self.pop_screen()
+            else:
+                reset_fn = getattr(service_screen, "reset_after_minimize", None)
+                if callable(reset_fn):
+                    reset_fn()
         self.sync_mini_dock()
 
     def restore_minimized_session(self, controller) -> bool:

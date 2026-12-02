@@ -20,6 +20,8 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_GIT_HELPER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*::")
+_ALLOWED_GIT_SCHEMES = frozenset({"https", "http", "ssh", "git", "file"})
 _SYNC_MARKER = ".unidl_sync_ts"
 _LOG = logging.getLogger(__name__)
 
@@ -197,11 +199,51 @@ def service_repo_roots(
     return roots
 
 
+def _validate_repo_url(url: str) -> str | None:
+    """Return an error reason if *url* is unsafe to pass to ``git``."""
+    text = str(url or "").strip()
+    if not text:
+        return "Repository URL is empty."
+    if any(ch in text for ch in ("\r", "\n", "\0")):
+        return "Repository URL contains invalid control characters."
+    if text.startswith("-"):
+        return "Repository URL must not start with '-'."
+    if _GIT_HELPER_RE.match(text):
+        return "Git remote-helper URLs (such as ext::) are not permitted."
+    if "://" in text:
+        scheme = urlsplit(text).scheme.lower()
+        if scheme not in _ALLOWED_GIT_SCHEMES:
+            return f"Unsupported repository URL scheme: {scheme or 'unknown'}."
+    return None
+
+
+def _validate_branch(branch: str) -> str | None:
+    """Return an error reason if *branch* is unsafe to pass to ``git``."""
+    text = str(branch or "").strip()
+    if not text:
+        return None
+    if text.startswith("-") or text.startswith("/") or text.endswith("/") or ".." in text:
+        return f"Invalid git branch name: {text!r}."
+    if any(ch.isspace() or ch in ("\0", "\r", "\n") for ch in text):
+        return f"Invalid git branch name: {text!r}."
+    return None
+
+
+def _is_root_sync_marker_status(line: str) -> bool:
+    """Return True only when a ``git status --porcelain`` line refers to the root sync marker."""
+    if len(line) < 4:
+        return False
+    path_part = line[3:].strip()
+    if len(path_part) >= 2 and path_part[0] == '"' and path_part[-1] == '"':
+        path_part = path_part[1:-1]
+    return path_part == _SYNC_MARKER
+
+
 def _run_git(argv: list[str], *, cwd: Path | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     return subprocess.run(
-        ["git", *argv],
+        ["git", "-c", "protocol.ext.allow=never", *argv],
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
@@ -228,7 +270,7 @@ def is_dirty_git_repo(repo_dir: Path) -> bool:
     lines = [
         line
         for line in proc.stdout.splitlines()
-        if line.strip() and not line.strip().endswith(_SYNC_MARKER)
+        if line.strip() and not _is_root_sync_marker_status(line)
     ]
     return bool(lines)
 
@@ -314,6 +356,21 @@ def refresh_service_repo(
     target = Path(base_dir) / spec.name
     if not spec.enabled:
         return RepoSyncResult(spec=spec, path=target, action="disabled", ok=True, detail="disabled")
+
+    if not spec.name or spec.name in {".", ".."} or "/" in spec.name or "\\" in spec.name:
+        return RepoSyncResult(
+            spec=spec,
+            path=target,
+            action="error",
+            ok=False,
+            detail=f"Invalid service repository folder name: {spec.name!r}.",
+        )
+    url_error = _validate_repo_url(spec.url)
+    if url_error is not None:
+        return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=url_error)
+    branch_error = _validate_branch(spec.branch)
+    if branch_error is not None:
+        return RepoSyncResult(spec=spec, path=target, action="error", ok=False, detail=branch_error)
 
     ts = time.time() if now is None else float(now)
     try:

@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.8.0] - 2026-12-02
+
+### Background downloads and scheduling
+
+- Kept minimized downloads separate from new service sessions and corrected navigation when minimizing an imported download.
+- Improved Upcoming Radar connection cleanup and documented provider URL prefilling and scheduled download progress.
+- Improved scheduler launch commands on Windows and Linux, including paths with spaces.
+
+### Setup and downloads
+
+- Improved Firefox cookie import, VPN error reporting, and external service repository validation.
+- Required HTTPS for remote Rust kernel downloads and kept the existing Rust 0.1.1 kernel.
+- Improved post-download hook argument handling on Windows and refined HDR probing and live download cleanup.
+
 ## [2.7.9] - 2026-12-01
 
 ### Downloads and Rust

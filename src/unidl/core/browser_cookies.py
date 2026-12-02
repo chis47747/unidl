@@ -117,14 +117,30 @@ def _snapshot_sqlite(db_path: Path, work_dir: Path) -> Path:
     """Copy a SQLite DB and any WAL/SHM files into ``work_dir`` for lock-free reads."""
     dest = work_dir / db_path.name
     shutil.copy2(db_path, dest)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
     for suffix in ("-wal", "-shm"):
         sidecar = db_path.with_name(db_path.name + suffix)
         if sidecar.is_file():
+            target_sidecar = dest.with_name(dest.name + suffix)
             try:
-                shutil.copy2(sidecar, dest.with_name(dest.name + suffix))
+                shutil.copy2(sidecar, target_sidecar)
+                os.chmod(target_sidecar, 0o600)
             except OSError:
                 pass
     return dest
+
+
+def _open_snapshot_sqlite(snap: Path) -> sqlite3.Connection:
+    """Open a disposable temp SQLite snapshot safely on every OS (including live WAL)."""
+    wal_sidecar = snap.with_name(snap.name + "-wal")
+    if wal_sidecar.is_file():
+        # SQLite WAL recovery on a copied snapshot requires write access to update
+        # the temporary -shm index; snap is already an isolated disposable copy.
+        return sqlite3.connect(str(snap))
+    return sqlite3.connect(f"{snap.resolve().as_uri()}?mode=ro", uri=True)
 
 
 def _domain_matches(host: str, targets: Sequence[str]) -> bool:
@@ -153,7 +169,7 @@ def extract_firefox_cookies(
     jar = MozillaCookieJar()
     with tempfile.TemporaryDirectory(prefix="unidl-ff-cookies-") as tmp:
         snap = _snapshot_sqlite(db_path, Path(tmp))
-        conn = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+        conn = _open_snapshot_sqlite(snap)
         try:
             rows = conn.execute(
                 "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies"
@@ -246,9 +262,18 @@ def _decode_lsng_value(raw: Any, *, compression_type: int = 0, utf16_length: int
 def _origin_matches(origin: str, targets: Sequence[str]) -> bool:
     if not targets:
         return True
-    low = origin.lower()
+    low = origin.strip().lower().rstrip("/")
     host = low.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
-    return _domain_matches(host, targets) or any(str(t).lower() in low for t in targets)
+    for raw in targets:
+        target = str(raw or "").strip().lower().rstrip("/")
+        if not target:
+            continue
+        if "://" in target:
+            if low == target:
+                return True
+        elif _domain_matches(host, (target,)):
+            return True
+    return False
 
 
 def extract_firefox_localstorage(
@@ -265,7 +290,7 @@ def extract_firefox_localstorage(
         legacy_db = profile_dir / "webappsstore.sqlite"
         if legacy_db.is_file():
             snap = _snapshot_sqlite(legacy_db, tmp_path)
-            conn = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+            conn = _open_snapshot_sqlite(snap)
             try:
                 rows = conn.execute(
                     "SELECT originKey, key, value FROM webappsstore2"
@@ -295,7 +320,7 @@ def extract_firefox_localstorage(
                 sub_tmp = tmp_path / f"ls_{idx}"
                 sub_tmp.mkdir(parents=True, exist_ok=True)
                 snap = _snapshot_sqlite(data_db, sub_tmp)
-                conn = sqlite3.connect(f"file:{snap}?mode=ro", uri=True)
+                conn = _open_snapshot_sqlite(snap)
                 try:
                     cols = {
                         row[1].lower()

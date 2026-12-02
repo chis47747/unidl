@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 DECRYPTER_MODES: tuple[str, str] = ("python", "rust")
@@ -355,7 +356,19 @@ def _release_base_urls(*, version: str | None = None, base_url: str | None = Non
     return urls
 
 
+def _validate_download_url(url: str) -> str:
+    parsed = urlsplit(str(url or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return url
+    if scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}:
+        return url
+    raise ValueError(f"Rust crypto download URL must use HTTPS (got {parsed.scheme or 'unknown'}://)")
+
+
 def _fetch_bytes(url: str, *, timeout: float, max_bytes: int) -> bytes:
+    _validate_download_url(url)
     ver = _current_unidl_version() or "0"
     request = Request(
         url,

@@ -3185,7 +3185,7 @@ def _decrypt_webm_output(
 def _download_parts_needed_for_postprocess(stream, result, hls_crypto, args) -> bool:
     if getattr(args, "no_decrypt", False):
         return False
-    if result.sections and _dash_audio_section_durations(stream):
+    if getattr(result, "sections", None) and _dash_audio_section_durations(stream):
         return True
     if uses_legacy_sample_aes(stream):
         return True
@@ -3195,7 +3195,7 @@ def _download_parts_needed_for_postprocess(stream, result, hls_crypto, args) -> 
         return False
     if _should_decrypt_fragmented_parts(stream, result):
         return True
-    if result.sections and not _stream_sections_need_whole_file_decryption(stream):
+    if getattr(result, "sections", None) and not _stream_sections_need_whole_file_decryption(stream):
         return True
     return False
 

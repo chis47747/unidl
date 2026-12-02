@@ -1104,7 +1104,7 @@ def _aligned_group_media_segments(
 ) -> dict[int, list[SegmentInfo]]:
     sync_states = [state for state in states if state.stream.media_type in {"video", "audio"}] or states
     sync_state_ids = {id(state) for state in sync_states}
-    if any(state.renewed for state in sync_states):
+    if any(getattr(state, "renewed", False) for state in sync_states):
         # CDN windows can renumber audio and video independently. Compare
         # only positions in a common clock, never an accidental index overlap.
         timed = _align_renewed_group(states, media_by_state, sync_states, sync_state_ids)

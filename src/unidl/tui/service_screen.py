@@ -121,7 +121,7 @@ class ServiceScreen(AskHost):
         found.first(Static).update(banner.small_art(name, self.size.width, colour))
 
     def reset_after_minimize(self) -> None:
-        """Hand this ServiceScreen a fresh controller while the old one downloads in background."""
+        """Hand this ServiceScreen a fresh isolated controller and Service while the old one runs in background."""
         if not self.is_attached:
             return
         from ..core.engine import Engine
@@ -129,13 +129,26 @@ class ServiceScreen(AskHost):
 
         previous = self.controller
         previous.detach(self)
-        extras = getattr(getattr(self.service, "ctx", None), "extras", None)
-        if isinstance(extras, dict):
-            for key in ("initial_target", "initial_search", "initial_import"):
-                extras.pop(key, None)
+        previous.root = None
+        previous._detached_from_root = True
+
+        svc_cls = type(self.service)
+        if getattr(svc_cls, "_PORTABLE_IMPORT_FALLBACK", False):
+            fresh_service = self.service
+            extras = getattr(getattr(fresh_service, "ctx", None), "extras", None)
+            if isinstance(extras, dict):
+                for key in ("initial_target", "initial_search", "initial_import"):
+                    extras.pop(key, None)
+        else:
+            fresh_service = self.app.registry.build(
+                svc_cls,
+                self.app.config,
+                self.app.settings_store,
+                globals_scope=self.app.globals,
+            )
         fresh = SessionController(
             self.app,
-            self.service,
+            fresh_service,
             Engine(
                 self.app.config,
                 vault=self.app.vault,

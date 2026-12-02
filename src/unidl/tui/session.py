@@ -746,6 +746,7 @@ class SessionController:
         self._drive_thread_started = False
         #: Minimized / background PiP download state.
         self.minimized = False
+        self._detached_from_root = False
         self.minimized_outcome: str = ""
         self.needs_attention_text: str = ""
         self._pending_minimized_ask: tuple[Ask, dict[str, Any], threading.Event] | None = None
@@ -2097,24 +2098,30 @@ class SessionController:
             box["value"] = BACK
             event.set()
             return
-        if self.minimized:
+        if self.minimized or self._detached_from_root:
             scope = getattr(ask, "scope", SCOPE_FLOW)
             if scope != SCOPE_DELIVERY:
                 self.awaiting_answer = True
                 self.run_boundary = True
                 self._after_job()
-                self._mark_minimized_done()
+                if self.minimized:
+                    self._mark_minimized_done()
+                else:
+                    self.finished = True
+                    if self.delivery is not None:
+                        self.delivery.mark_done()
                 box["quit"] = True
                 event.set()
                 return
-            self._pending_minimized_ask = (ask, box, event)
-            self.needs_attention_text = str(
-                getattr(ask, "title", "") or tr("mini_dock.action_needed", default="Action needed")
-            )
-            notify_att = getattr(self.app, "notify_minimized_attention", None)
-            if callable(notify_att):
-                notify_att(self, self.needs_attention_text)
-            return
+            if self.minimized:
+                self._pending_minimized_ask = (ask, box, event)
+                self.needs_attention_text = str(
+                    getattr(ask, "title", "") or tr("mini_dock.action_needed", default="Action needed")
+                )
+                notify_att = getattr(self.app, "notify_minimized_attention", None)
+                if callable(notify_att):
+                    notify_att(self, self.needs_attention_text)
+                return
         self._status_all("")
         # Being asked something means the flow is not producing playbacks any
         # more, which is the queue's other way of knowing it is idle when the
@@ -2192,6 +2199,8 @@ class SessionController:
 
     async def host_for(self, scope: str) -> AskHost | None:
         """The screen that hosts asks of this scope, pushing or popping to suit."""
+        if self._detached_from_root and scope != SCOPE_DELIVERY:
+            return None
         if scope == SCOPE_ROOT:
             # A command card or failed-batch delivery screen that must stay on
             # top is left in place while the menu mounts underneath it.
@@ -3031,6 +3040,9 @@ class SessionController:
             return 0
         # a queue that was cancelled is being deliberately restarted
         self.clear_cancel()
+        self.finished = False
+        self.minimized_outcome = ""
+        self._minimized_notified_done = False
         self.batch_declined = False
         self._retry_pending = True
         self._worker_started()

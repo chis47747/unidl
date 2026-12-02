@@ -303,18 +303,20 @@ def _fetch_sample_bytes(
 
         proxies = {"http": proxy, "https": proxy} if proxy else None
         resp = network_get(url, headers=req_headers, proxies=proxies, timeout=timeout, stream=True)
-        resp.raise_for_status()
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in resp.iter_content(chunk_size=65536):
-            if not chunk:
-                continue
-            chunks.append(chunk)
-            total += len(chunk)
-            if total >= max_bytes:
-                break
-        resp.close()
-        return b"".join(chunks)[:max_bytes]
+        try:
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= max_bytes:
+                    break
+            return b"".join(chunks)[:max_bytes]
+        finally:
+            resp.close()
     except Exception:
         if proxy:
             return b""

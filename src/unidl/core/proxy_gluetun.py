@@ -9,6 +9,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from .proxy import ProxyResolutionError
+from .redact import redact
 
 _COUNTRY_ALIASES: dict[str, tuple[str, ...]] = {
     "us": ("us", "usa", "united states", "united states of america"),
@@ -60,10 +61,13 @@ class GluetunClient:
                 raw_url = f"http://{raw_url}"
             parsed = urlsplit(raw_url)
             if not parsed.hostname:
-                raise ProxyResolutionError(f"Gluetun proxy URL has no hostname: {raw_url!r}")
+                raise ProxyResolutionError(f"Gluetun proxy URL has no hostname: {redact(raw_url)!r}")
             return raw_url
         host = str(self.spec.get("host") or "127.0.0.1").strip()
-        port = int(self.spec.get("port") or 8888)
+        try:
+            port = int(self.spec.get("port") or 8888)
+        except (TypeError, ValueError) as exc:
+            raise ProxyResolutionError(f"Invalid Gluetun proxy port: {self.spec.get('port')!r}") from exc
         scheme = str(self.spec.get("scheme") or "http").strip().lower() or "http"
         user = str(self.spec.get("username") or "").strip()
         pwd = str(self.spec.get("password") or "").strip()
@@ -78,7 +82,10 @@ class GluetunClient:
         if not host:
             parsed = urlsplit(self._base_proxy_uri())
             host = parsed.hostname or "127.0.0.1"
-        control_port = int(self.spec.get("control_port") or 8000)
+        try:
+            control_port = int(self.spec.get("control_port") or 8000)
+        except (TypeError, ValueError) as exc:
+            raise ProxyResolutionError(f"Invalid Gluetun control port: {self.spec.get('control_port')!r}") from exc
         return f"http://{host}:{control_port}"
 
     def public_ip_info(self, *, timeout: float = 10.0) -> dict[str, Any]:
@@ -93,7 +100,7 @@ class GluetunClient:
             resp.raise_for_status()
             data = resp.json()
         except requests.RequestException as exc:
-            raise ProxyResolutionError(f"Gluetun control server request failed: {exc}") from exc
+            raise ProxyResolutionError(redact(f"Gluetun control server request failed: {exc}")) from exc
         except ValueError as exc:
             raise ProxyResolutionError("Gluetun control server returned invalid JSON") from exc
         return dict(data) if isinstance(data, Mapping) else {}

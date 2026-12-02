@@ -115,24 +115,35 @@ def _hook_failure(message: str) -> str:
     return redact(redact_text(text)) if text else ""
 
 
+_PLACEHOLDER_RE = re.compile(r"\{([a-z0-9_]+)\}")
+
+
+def _strip_windows_quotes(token: str) -> str:
+    """Strip matching outer double quotes preserved by ``shlex.split(..., posix=False)``."""
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        return token[1:-1]
+    return token
+
+
 def _render_command_tokens(command_template: str, metadata: Mapping[str, str]) -> list[str]:
     """Parse ``command_template`` into argv tokens and expand ``{var}`` safely.
 
-    Tokenising *before* placeholder expansion ensures spaces or shell
-    metacharacters in filenames/titles never split arguments or inject shell
-    syntax (no ``shell=True`` is used).
+    Tokenising *before* single-pass placeholder expansion ensures spaces, shell
+    metacharacters, or literal ``{other_key}`` tokens inside filenames/titles
+    never split arguments, inject shell syntax, or double-expand.
     """
     raw = str(command_template or "").strip()
     if not raw:
         return []
-    tokens = shlex.split(raw, posix=(os.name != "nt"))
+    is_posix = os.name != "nt"
+    tokens = shlex.split(raw, posix=is_posix)
     expanded: list[str] = []
     for token in tokens:
-        rendered = token
-        for key, value in metadata.items():
-            placeholder = "{" + key + "}"
-            if placeholder in rendered:
-                rendered = rendered.replace(placeholder, value)
+        base = token if is_posix else _strip_windows_quotes(token)
+        rendered = _PLACEHOLDER_RE.sub(
+            lambda m: metadata.get(m.group(1), m.group(0)),
+            base,
+        )
         expanded.append(rendered)
     return expanded
 
@@ -250,12 +261,12 @@ def run_post_download_hook(
             log(f"post-download hook finished ({result.elapsed_seconds:.1f}s)")
             if result.stdout:
                 for line in result.stdout.splitlines()[:6]:
-                    log(f"  hook: {line}")
+                    log(f"  hook: {redact(redact_text(line))}")
         else:
-            log(f"warning: post-download hook failed: {result.error}")
+            log(f"warning: post-download hook failed: {redact(redact_text(result.error))}")
             if result.stderr:
                 for line in result.stderr.splitlines()[:4]:
-                    log(f"  hook stderr: {line}")
+                    log(f"  hook stderr: {redact(redact_text(line))}")
     return result
 
 

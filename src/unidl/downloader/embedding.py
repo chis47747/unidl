@@ -392,7 +392,12 @@ def proxy_scope(custom_proxy: str | None, use_system_proxy: bool = True):
     overrides = None
     if custom_proxy:
         overrides = dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), custom_proxy)
-        overrides.update({"NO_PROXY": "", "no_proxy": ""})
+        for key in ("NO_PROXY", "no_proxy"):
+            raw = str(os.environ.get(key) or "").strip()
+            if raw == "*":
+                overrides[key] = ""
+            elif key in os.environ:
+                overrides[key] = os.environ[key]
     elif not use_system_proxy:
         overrides = {"NO_PROXY": "*", "no_proxy": "*"}
     token = _proxy_environment.set(overrides)

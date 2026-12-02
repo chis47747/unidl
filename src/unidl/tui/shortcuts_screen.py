@@ -28,6 +28,7 @@ _KEY_DISPLAY = {
     "ctrl+t": "^t",
     "ctrl+x": "^x",
     "escape": "esc",
+    "minus": "-",
     "question_mark": "?",
     "slash": "/",
     "space": "space",

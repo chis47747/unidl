@@ -112,6 +112,14 @@ before returning to the previous page; this navigation rule does not remove
 cancellation, checkpoint cleanup or live-recording finalization.
 See [cancelling.md](cancelling.md) for those lifecycle rules.
 
+**Minimize** (`-` / `ctrl+d` on `DownloadScreen`) is distinct from Back: it
+detaches an active delivery session into the floating background mini-window
+without stopping the transfer, unwinds to the launching page (service home for
+a normal service session, or the import screen for portable imports), and lets
+you browse or launch additional concurrent sessions. When restored later, Back
+returns cleanly from the restored delivery screen without hijacking any newly
+opened service flow.
+
 An intermediate batch title's success or failure does not create a navigation
 event: continue according to the existing batch policy. After the final title
 or an explicit batch stop, return to the active page that owns the batch/delivery,

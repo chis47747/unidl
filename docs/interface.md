@@ -140,6 +140,30 @@ typed progress events instead of ANSI frames or one printed line per update, so
 the log is left holding what it is for: messages, selected tracks, output paths
 and errors.
 
+### Minimizing downloads to the background
+
+While a delivery is running, paused, or waiting in a batch queue on
+`DownloadScreen`, click **`⌄ Minimize`** in the top-left bar (or press `-` /
+`ctrl+d`) to move it into the background without interrupting the transfer. The
+UI unwinds back to the previous page so you can keep browsing or start another
+service download concurrently.
+
+Active background downloads appear in a floating bottom-right mini-window
+whenever the terminal is at least `90×24`:
+
+- Shows the active title, progress bar, speed/ETA, and batch counter.
+- Supports in-place pause/resume (`‖` / `▶`), double-click `[✕]` stop
+  confirmation, `[⤢]` restore to the full delivery screen, and `[—]` fold into
+  a compact corner pill.
+- When multiple tasks run concurrently (including in-app scheduled downloads
+  marked with `◷`), `‹ 1/N ›` switches between them.
+- Below `90×24`, the mini-window collapses automatically into a single-line
+  bottom status strip.
+
+You can also restore any minimized download from the `ctrl+p` command palette.
+Quitting while background downloads are still active prompts for confirmation
+before stopping them.
+
 ### Jump to the bottom
 
 Scrollable track pickers, selected-track details, batch queues and logs show a
@@ -156,6 +180,7 @@ the base of the stack:
 | Position | Action | Key | Also |
 |----------|--------|-----|------|
 | top left | Back one level | `ctrl+b` | `b` |
+| top left | Minimize active download (`DownloadScreen`) | `-` | `ctrl+d` |
 | top left | Quit | `esc` | `ctrl+q` |
 | top right | Search | `ctrl+f` | `/` |
 | top right | Settings | `ctrl+s` | `s` |

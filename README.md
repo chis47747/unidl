@@ -18,11 +18,12 @@ The codebase keeps three layers strictly separated:
 - **Classic grid or search-first Beta Home**: browse services by A–Z, country, or media type, jump straight back via the **Recently used** bar, or enable **Beta interface** for unified search across services, exports, local vault keys, settings, JustWatch, URLs, and slash commands (`/schedule`, `/radar`, `/vault`, `/exports`, `/settings`).
 - **Live appearance customization**: 7 built-in themes (`Dark`, `Light`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Gruvbox`, `High Contrast`), 9 system accent presets, 12 Home banner color gradients, 3 layout densities (`Auto`, `Comfortable`, `Compact`), and a colorblind-friendly status palette (Okabe–Ito) — all with real-time preview before saving.
 - **12 interface languages**: English, Simplified Chinese, Traditional Chinese, Spanish, French, Portuguese, Italian, Japanese, Korean, Russian, German (`Deutsch`), and right-to-left Arabic, switchable live without dropping an active session.
+- **Background PiP downloads**: minimize active downloads (`-` / `ctrl+d`) into a floating bottom-right mini-window with multi-task switching (`‹ 1/N ›`), live progress, in-place pause/resume, double-click stop guard, and automatic narrow-terminal collapsing — shared with running scheduled downloads so you can keep browsing or start concurrent sessions.
 - **Everyday ergonomics**: `?` shortcuts reference modal, `ctrl+p` searchable command palette, `m` modified-only filter in Settings, unsaved-change protection in text editors, and optional completion alerts (desktop notification or terminal bell).
 
 ### Scheduled Downloads & Upcoming Radar
 
-- Schedule any registered service at a future time by **direct URL / ID** or **in-service search** (with conservative title/year disambiguation that flags ambiguous matches as `needs_review` instead of guessing).
+- Schedule any registered service at a future time by **direct URL / ID** (prefilled from JustWatch / TVMaze watch links when available and editable) or **in-service search** (with conservative title/year disambiguation that flags ambiguous matches as `needs_review` instead of guessing).
 - Automatic movie, multi-episode range (`S01E01-E05`, `all`), and **Watch ongoing** new-episode tracking with a persistent `completed_episodes` ledger and configurable release-window retries (`6–48h`) when episodes publish late.
 - **Dry-run preflight** tests lookup and episode matching before the scheduled time without downloading media.
 - **4-source Upcoming Radar**: combine or single-select **JustWatch**, **TVMaze**, **AniList**, and optional **TMDB** (prompts for a privately stored v3 API key or v4 token) to browse upcoming releases by date and schedule titles in one press.

@@ -13,6 +13,7 @@ from urllib.parse import quote
 import requests
 
 from .proxy import ProxyResolutionError
+from .redact import redact
 
 _LOGICALS_URL = "https://api.protonvpn.ch/vpn/logicals"
 _HEADERS = {
@@ -67,7 +68,7 @@ class ProtonVPNClient:
             resp.raise_for_status()
             payload = resp.json()
         except requests.RequestException as exc:
-            raise ProxyResolutionError(f"Proton VPN server lookup failed: {exc}") from exc
+            raise ProxyResolutionError(redact(f"Proton VPN server lookup failed: {exc}")) from exc
         except ValueError as exc:
             raise ProxyResolutionError("Proton VPN returned invalid server JSON") from exc
         logicals = payload.get("LogicalServers", []) if isinstance(payload, Mapping) else payload
@@ -76,7 +77,10 @@ class ProtonVPNClient:
     def proxy(self, query: str) -> str | None:
         username, password = self._credentials()
         scheme = str(self.spec.get("scheme") or "https").strip().lower() or "https"
-        port = int(self.spec.get("port") or (443 if scheme == "https" else 1080))
+        try:
+            port = int(self.spec.get("port") or (443 if scheme == "https" else 1080))
+        except (TypeError, ValueError) as exc:
+            raise ProxyResolutionError(f"Invalid Proton VPN port: {self.spec.get('port')!r}") from exc
         region, sep, city = str(query or "").strip().lower().partition(":")
         city = city if sep else ""
         if not region:

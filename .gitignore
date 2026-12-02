@@ -63,6 +63,11 @@ keys.db-wal
 semantic-review/
 settings.json
 settings.json.bak
+schedules.json
+schedules.json.tmp
+schedules.lock
+scheduler-host.cmd
+service_repos/
 
 # JVM crash reports may contain local paths and runtime details.
 hs_err_pid*.log

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import re
 import shlex
 import subprocess
 import sys
@@ -100,6 +101,33 @@ def build_launchd_plist(
     }
 
 
+def _systemd_escape_value(value: str) -> str:
+    """Quote a value for systemd unit files, rejecting newlines and escaping ``%``."""
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError("Systemd unit values must not contain newline or NUL characters.")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def _windows_launcher_path(config: Config) -> Path:
+    return Path(config.paths.home) / "bin" / "unidl-scheduler.cmd"
+
+
+def _build_windows_launcher_script(config: Config, argv: list[str]) -> str:
+    home_str = str(config.paths.home)
+    if any(ch in home_str for ch in ("\n", "\r", "\x00")):
+        raise ValueError("UNIDL_HOME must not contain newline or NUL characters.")
+    escaped_home = home_str.replace("%", "%%")
+    cmd_line = subprocess.list2cmdline(argv)
+    return (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f'set "UNIDL_HOME={escaped_home}"\r\n'
+        f"{cmd_line}\r\n"
+    )
+
+
 def build_systemd_units(
     config: Config,
     *,
@@ -108,13 +136,14 @@ def build_systemd_units(
 ) -> tuple[str, str]:
     minutes = max(1, min(1440, int(interval_minutes)))
     argv = build_schedule_run_argv(config, python_executable=python_executable)
-    exec_start = " ".join(shlex.quote(part) for part in argv)
+    exec_start = " ".join(_systemd_escape_value(part) for part in argv)
+    env_home = _systemd_escape_value(f"UNIDL_HOME={config.paths.home}")
     service = (
         "[Unit]\n"
         "Description=UniDL Scheduled Downloads Runner\n\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"Environment=UNIDL_HOME={shlex.quote(str(config.paths.home))}\n"
+        f"Environment={env_home}\n"
         f"ExecStart={exec_start}\n"
     )
     timer = (
@@ -219,11 +248,18 @@ def get_host_status(
 
     if plat == "win32":
         installed = False
+        interval = DEFAULT_HOST_INTERVAL_MINUTES
         detail = "not installed"
         if probe_runtime:
             try:
-                proc = runner(["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME])
+                proc = runner(["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST", "/V"])
                 installed = proc.returncode == 0
+                if installed:
+                    match = re.search(r"Every:\s*0*hours?,\s*(\d+)\s*minute", proc.stdout or "", re.I)
+                    if not match:
+                        match = re.search(r"Repeat:\s*Every:\s*(\d+)\s*Minute", proc.stdout or "", re.I)
+                    if match:
+                        interval = max(1, int(match.group(1)))
                 detail = "registered in Task Scheduler" if installed else "not installed"
             except (OSError, subprocess.SubprocessError) as exc:
                 detail = str(exc)
@@ -233,7 +269,7 @@ def get_host_status(
             supported=True,
             installed=installed,
             active=installed,
-            interval_minutes=DEFAULT_HOST_INTERVAL_MINUTES,
+            interval_minutes=interval,
             target_path=WINDOWS_TASK_NAME,
             command=cmd_str,
             detail=detail,
@@ -354,7 +390,23 @@ def install_host_scheduler(
 
     if plat == "win32":
         argv = build_schedule_run_argv(config)
-        tr_cmd = subprocess.list2cmdline(argv)
+        launcher = _windows_launcher_path(config)
+        try:
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(launcher, _build_windows_launcher_script(config, argv), mode=0o600)
+            tr_cmd = subprocess.list2cmdline([str(launcher)])
+        except (OSError, ValueError) as exc:
+            return HostScheduleStatus(
+                platform="win32",
+                backend="schtasks",
+                supported=True,
+                installed=False,
+                active=False,
+                interval_minutes=minutes,
+                target_path=WINDOWS_TASK_NAME,
+                command=subprocess.list2cmdline(argv),
+                detail=str(exc),
+            )
         active = True
         detail = "installed"
         if register_runtime:
@@ -475,6 +527,10 @@ def uninstall_host_scheduler(
                 runner(["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME])
             except (OSError, subprocess.SubprocessError) as exc:
                 detail = str(exc)
+        try:
+            _windows_launcher_path(config).unlink(missing_ok=True)
+        except OSError:
+            pass
         return HostScheduleStatus(
             platform="win32",
             backend="schtasks",
