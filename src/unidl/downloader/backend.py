@@ -671,6 +671,8 @@ class NativeDownloaderBackend:
             "dash_full_base_url_mode",
             "media_sequence",
             "target_duration",
+            "apple_hls_append_asset_ids",
+            "apple_hls_feature_asset_id",
         ):
             if key in stream.extra:
                 record[key] = stream.extra[key]

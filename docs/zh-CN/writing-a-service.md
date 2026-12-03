@@ -594,6 +594,12 @@ Core 会在该钩子之前打开下载进度框架，并将每条已选 API 字�
 
 ## 播放与并发会话
 
+TUI 和计划任务中的 `release_playback(playback, log)` 可调用
+`unidl.core.network.current_playback_outcome()` 获取结束原因：
+下载完成为 `playedToEnd`，取消、跳过或导出为 `user`，失败为 `error`。
+可选的 `detail` 仅用于诊断，不应原样发给服务商。即使没有结束状态（返回 `None`），
+钩子也必须完成清理。
+
 在移植任何服务端的播放、观看、并发控制、心跳或辅助会话逻辑前，先在源脚本的 WV 与 PR 变体中追踪其实际调用点。响应里出现某个字段，或源码中存在未调用的方法，都不是旧流程确实使用过该生命周期的证据。
 
 当确认旧流程确实使用过它时，请将传输逻辑保留在服务本地，并把停止/释放调用放进包裹同步 `yield ctx.emit(playback)` 的外层 `finally` 块中（如果旧脚本是在服务自管的多 PSSH 密钥循环期间开启的，则放在整个密钥循环的外层 `finally` 中）。这样即可涵盖 manifest 失败、许可失败、取消以及返回/退出等所有场景。当前的审计矩阵、易混淆的非会话伪装项以及详细核查清单，请参阅 [playback-lifecycle.md](playback-lifecycle.md)。

@@ -58,7 +58,7 @@ from ..core.flow import (
     run_flow,
 )
 from ..core.i18n import tr
-from ..core.network import NetworkCancellation, network_checkpoint, playback_cleanup_scope
+from ..core.network import NetworkCancellation, network_checkpoint, playback_cleanup_scope, playback_outcome_scope
 from ..core.partner import (
     PartnerAuthorization,
     PartnerAuthorizationError,
@@ -1760,6 +1760,17 @@ class SessionController:
         self.stop_recording_event = threading.Event()
         self._recording_back_requested = False
 
+    @staticmethod
+    def _release_outcome(state: str, note: str) -> tuple[str, str]:
+        """Map a finished TUI job state to its playback release cause and detail."""
+        if state == DONE:
+            if note in {"command saved", "exported", "tracks listed"}:
+                return "user", note
+            return "playedToEnd", note
+        if state in {CANCELLED, SKIPPED}:
+            return "user", note or state.lower()
+        return "error", note or state.lower()
+
     def _release_playback(self, playback: Playback) -> None:
         """Release service-owned playback state on every exit path."""
         release = getattr(self.service, "release_playback", None)
@@ -2860,14 +2871,17 @@ class SessionController:
 
         try:
             job = self._start_job(playback)
-        except BaseException:
+        except BaseException as exc:
             # A playback is authorized before it reaches this method. If the
             # queue row cannot be mounted, it still owns a service-side lease.
-            self._release_playback(playback)
+            cause = "user" if isinstance(exc, (Back, Quit)) or self.cancel_requested else "error"
+            with playback_outcome_scope(cause, str(exc) or type(exc).__name__):
+                self._release_playback(playback)
             raise
         if job.user_skipped:
             note = tr("job.skipped_by_user")
-            self._release_playback(playback)
+            with playback_outcome_scope("user", note):
+                self._release_playback(playback)
             self._finish_job(job, SKIPPED, note)
             self.post_log(f"{note}: {playback.save_name}", "warning")
             self._on_ui(self._after_job)
@@ -2878,7 +2892,8 @@ class SessionController:
             # indistinguishable from a download that silently did nothing.
             state = SKIPPED if self.batch_declined else CANCELLED
             note = "batch declined" if self.batch_declined else "cancelled"
-            self._release_playback(playback)
+            with playback_outcome_scope("user", note):
+                self._release_playback(playback)
             self._finish_job(job, state, note)
             self.post_log(f"{note}: {playback.save_name}", "warning")
             self._on_ui(self._after_job)
@@ -2966,26 +2981,34 @@ class SessionController:
         self.clear_errors()
         self.post_frame([])
         state, note = FAILED, "stopped unexpectedly"
+        cause, detail = "error", note
         try:
             with network.activate():
                 if self.aborted or self.cancel_requested:
                     network.cancel()
                 network_checkpoint()
                 state, note = self._process(playback, presenter, ctx)
-        except (Back, Quit):
+                cause, detail = self._release_outcome(state, note)
+        except (Back, Quit) as exc:
+            cause, detail = "user", type(exc).__name__.lower()
             raise
         except Exception as exc:
             # One malformed manifest, failed key probe or provider hook must not
             # tear down a batch's generator and strand its remaining titles.
             if self.cancel_requested:
                 state, note = CANCELLED, "cancelled"
+                cause, detail = "user", note
             else:
                 note = f"{type(exc).__name__}: {exc}"
+                cause, detail = "error", note
                 self.post_error(f"Could not process {playback.save_name}", note)
         finally:
             self._transfer_active = False
             self._snapshot_job(playback)
-            self._release_playback(playback)
+            if self.cancel_requested and cause == "error":
+                cause, detail = "user", "cancelled"
+            with playback_outcome_scope(cause, detail):
+                self._release_playback(playback)
             with self._batch_condition:
                 if self.cancel_requested and state in (FAILED, SKIPPED):
                     state, note = CANCELLED, "cancelled"

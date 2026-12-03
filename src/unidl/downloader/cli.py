@@ -10772,6 +10772,23 @@ def _apply_detected_stream_key_ids(
             segment.encryption_scheme = stream.encryption_scheme
 
 
+def _apple_hls_append_asset_ids(stream) -> set[str]:
+    """Return localized post-roll asset IDs opted into for a video track."""
+    if str(getattr(stream, "media_type", "") or "").lower() != "video":
+        return set()
+    extra = getattr(stream, "extra", None)
+    if not isinstance(extra, dict):
+        return set()
+    values = extra.get("apple_hls_append_asset_ids")
+    if not isinstance(values, (list, tuple)):
+        return set()
+    return {
+        text
+        for value in values
+        if (text := str(value or "").strip()) and re.fullmatch(r"[0-9]+", text)
+    }
+
+
 def _filter_hls_segments_for_requested_asset(stream) -> None:
     if stream.manifest_type != "hls" or stream.is_live or not stream.segments:
         return
@@ -10780,6 +10797,13 @@ def _filter_hls_segments_for_requested_asset(stream) -> None:
     # share the requested A (playback asset). Prefer that identity consistently
     # across video, audio and subtitles; query/prefill hints are not media IDs.
     apple_asset_id = _requested_apple_hls_asset_id(stream.original_url)
+    if not apple_asset_id:
+        extra = getattr(stream, "extra", None)
+        hint = str((extra or {}).get("apple_hls_feature_asset_id") or "").strip() if isinstance(extra, dict) else ""
+        if re.fullmatch(r"[0-9]+", hint):
+            apple_asset_id = hint
+    if not apple_asset_id and not asset_id:
+        apple_asset_id = _requested_apple_hls_asset_id(stream.url)
     if apple_asset_id and not any(_apple_hls_segment_asset_id(segment) for segment in stream.segments):
         apple_asset_id = None
     if not asset_id and not apple_asset_id:
@@ -10793,6 +10817,9 @@ def _filter_hls_segments_for_requested_asset(stream) -> None:
     if apple_asset_id and any(matches(segment) for segment in stream.segments):
         stream.extra["asset_filter_adam_id"] = apple_asset_id
 
+    append_ids = _apple_hls_append_asset_ids(stream) if apple_asset_id else set()
+    append_ids.discard(apple_asset_id or "")
+
     # Plain WebVTT has no MAP; fragmented subtitles must retain the complete
     # matching initialization group, just like audio/video.
     if _is_subtitle_stream(stream) and not any(segment.index == -1 for segment in stream.segments):
@@ -10803,8 +10830,25 @@ def _filter_hls_segments_for_requested_asset(stream) -> None:
         stream.extra["asset_filter_removed_segments"] = removed
     else:
         groups = _segment_init_groups(stream.segments)
-        matching = [group for group in groups if any(matches(segment) for segment in group)]
-        if not matching or len(matching) == len(groups):
+        main_indices = [
+            index for index, group in enumerate(groups)
+            if any(matches(segment) for segment in group)
+        ]
+        if not main_indices:
+            return
+        first_main_index = main_indices[0]
+        main_index_set = set(main_indices)
+        matching = [
+            group
+            for index, group in enumerate(groups)
+            if index in main_index_set
+            or (
+                append_ids
+                and index > first_main_index
+                and any(_apple_hls_segment_asset_id(segment) in append_ids for segment in group)
+            )
+        ]
+        if len(matching) == len(groups):
             return
         matching_segments = [segment for group in matching for segment in group]
         stream.extra["asset_filter_removed_sections"] = len(groups) - len(matching)

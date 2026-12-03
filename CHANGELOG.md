@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.8.2] - 2026-12-04
+
+### HLS downloads and JSON manifests
+
+- Resolved the main asset from a child HLS playlist or a manifest hint when the original URL did not identify it.
+- Kept explicitly selected post-roll segments on video tracks without changing audio or subtitle selection.
+- Preserved HLS asset hints when exporting and re-importing JSON manifests.
+
+### Playback cleanup
+
+- Made terminal and scheduled delivery report completion, cancellation, or failure to service cleanup hooks.
+- Treated a canceled transfer as a cancellation in the scheduler, even when the scheduler itself did not request the stop.
+
 ## [2.8.1] - 2026-12-03
 
 ### Downloads and playback

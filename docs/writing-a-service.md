@@ -1078,6 +1078,13 @@ use it for a native service yet.
 
 ## Playback and concurrency sessions
 
+During TUI and scheduled delivery, `release_playback(playback, log)` can call
+`unidl.core.network.current_playback_outcome()` to check why delivery ended.
+Its `cause` is `playedToEnd` for a completed download, `user` for a cancellation,
+skip, or export, and `error` for a failure. The optional `detail` is diagnostic
+text; do not send it verbatim to a provider. A hook must still clean up when
+the outcome is unavailable (`None`).
+
 Before porting any server-side playback, watch, concurrency, heartbeat or helper
 session, trace the source script's call sites in both WV and PR variants. A response
 field or unused method is not proof that the old flow used that lifecycle.

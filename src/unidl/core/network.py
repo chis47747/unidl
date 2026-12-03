@@ -7,12 +7,24 @@ import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 import requests
 from requests.adapters import HTTPAdapter, TimeoutSauce
 
 _active: ContextVar[tuple[NetworkCancellation, ...]] = ContextVar("unidl_network_cancellation", default=())
 _cleanup_deadline: ContextVar[float | None] = ContextVar("unidl_cleanup_deadline", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class PlaybackOutcome:
+    """Exit reason passed from delivery callers to service release hooks."""
+
+    cause: str
+    detail: str = ""
+
+
+_playback_outcome: ContextVar[PlaybackOutcome | None] = ContextVar("unidl_playback_outcome", default=None)
 
 
 class NetworkStopped(OSError):
@@ -90,6 +102,21 @@ def playback_cleanup_scope(*, timeout: float = 2.0):
         cleanup.cancel()
         _active.reset(scopes)
         _cleanup_deadline.reset(deadline)
+
+
+@contextmanager
+def playback_outcome_scope(cause: str, detail: str = ""):
+    """Expose why a playback is ending to service release_playback hooks."""
+    token = _playback_outcome.set(PlaybackOutcome(cause=str(cause or "user"), detail=str(detail or "")))
+    try:
+        yield
+    finally:
+        _playback_outcome.reset(token)
+
+
+def current_playback_outcome() -> PlaybackOutcome | None:
+    """Return the active release outcome when inside playback_outcome_scope()."""
+    return _playback_outcome.get()
 
 
 def _cleanup_timeout(timeout, remaining: float):

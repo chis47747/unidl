@@ -304,7 +304,7 @@ def _apply_track_metadata(stream, record):
         "default", "autoselect", "channels_raw", "forced", "sdh", "cc",
         "closed_captions", "characteristics", "actual_bitrate", "dash_full_base_url_mode",
         "hls_instream_id", "hls_caption_source", "closed_caption_ids",
-        "video_layout",
+        "video_layout", "apple_hls_append_asset_ids", "apple_hls_feature_asset_id",
     ):
         if field in record:
             stream.extra[field] = record[field]
@@ -1384,6 +1384,8 @@ def _extra(title_meta: dict[str, Any], item: dict[str, Any], *, dvr_sequence: di
         "dash_full_base_url_mode",
         "media_sequence",
         "target_duration",
+        "apple_hls_append_asset_ids",
+        "apple_hls_feature_asset_id",
     ):
         if item.get(key) is not None:
             extra[key] = item[key]

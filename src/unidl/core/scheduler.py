@@ -46,7 +46,7 @@ from .flow import (
     TextAsk,
     run_flow,
 )
-from .network import playback_cleanup_scope
+from .network import playback_cleanup_scope, playback_outcome_scope
 from .redact import redact
 from .secureio import FILE_MODE, atomic_write_text, locked_path, private_file, set_fd_mode
 from .service import Service
@@ -1504,6 +1504,7 @@ def _deliver_playback(
                 pass
         _check_cancel(cancel)
 
+    outcome_cause, outcome_detail = "error", "stopped unexpectedly"
     try:
         _stage("tracks")
         tracks = engine.load_tracks(playback, settings, service=service)
@@ -1536,6 +1537,7 @@ def _deliver_playback(
             next_export_path = written
             artifacts.append(str(written))
             log(f"exported: {written}")
+            outcome_cause, outcome_detail = "user", "exported"
         elif action == "command":
             _stage("exporting")
             written = engine.export_command(
@@ -1547,6 +1549,7 @@ def _deliver_playback(
             )
             artifacts.append(str(written))
             log(f"command saved: {written}")
+            outcome_cause, outcome_detail = "user", "command saved"
         else:
             _stage("sidecars")
             prepare_sidecars = getattr(engine, "prepare_download_sidecars", None)
@@ -1574,7 +1577,7 @@ def _deliver_playback(
                 service=service,
             )
             if not result.ok:
-                if cancel is not None and cancel.is_set():
+                if getattr(result, "cancelled", False) or (cancel is not None and cancel.is_set()):
                     raise ScheduleCancelled("Stopped by user.")
                 raise ScheduleError(result.failure or f"Download failed (exit {result.exit_code}).")
             if result.artifacts:
@@ -1582,11 +1585,22 @@ def _deliver_playback(
             else:
                 artifacts.append(str(result.output_dir / playback.save_name))
             log(f"downloaded: {playback.save_name}")
+            outcome_cause, outcome_detail = "playedToEnd", ""
+    except (ScheduleCancelled, Back) as exc:
+        outcome_cause, outcome_detail = "user", str(exc) or "cancelled"
+        raise
+    except Exception as exc:
+        if cancel is not None and cancel.is_set():
+            outcome_cause, outcome_detail = "user", "cancelled"
+        else:
+            outcome_cause, outcome_detail = "error", str(exc) or type(exc).__name__
+        raise
     finally:
         if on_frame is not None:
             engine.frame = prev_frame
             engine.frame_columns = prev_cols
-        _release_scheduled(service, playback, log)
+        with playback_outcome_scope(outcome_cause, outcome_detail):
+            _release_scheduled(service, playback, log)
     return artifacts, next_export_path
 
 
@@ -1744,7 +1758,8 @@ def execute_scheduled_job(
 
         def _emitted(pb):
             if dry_run:
-                _release_scheduled(service, pb, sink.log)
+                with playback_outcome_scope("user", "dry run"):
+                    _release_scheduled(service, pb, sink.log)
             else:
                 pending_release[id(pb)] = pb
             _check_cancel(cancel)
@@ -1859,8 +1874,10 @@ def execute_scheduled_job(
             summary = f"{type(exc).__name__}: {exc}"
             sink.log(summary, "error")
     finally:
-        for pb in pending_release.values():
-            _release_scheduled(service, pb, sink.log)
+        pending_cause = "user" if status in {"done", "dry_run", "paused", "waiting_release"} else "error"
+        with playback_outcome_scope(pending_cause, summary):
+            for pb in pending_release.values():
+                _release_scheduled(service, pb, sink.log)
         if owns_vault:
             try:
                 vault_collection.close()

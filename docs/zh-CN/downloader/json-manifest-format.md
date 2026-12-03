@@ -183,6 +183,12 @@
 
 早期 UniDL 原生的 **all media manifests** 导出使用私有根标记 `_unidl_media_manifest: 1` 以及逐轨 `manifest_type` 字段，以还原精确的 HLS、DASH 或 ISM 分片语义。其他 JSON manifest 无需该标记，继续沿用上述通用 JSON/直链行为。
 
+对于 Apple 托管的 HLS 点播，如果原始 URL 未标识主资源，可在轨道上通过
+`apple_hls_feature_asset_id` 指定主资源 ID（数字字符串）。视频轨道还可通过
+`apple_hls_append_asset_ids` 指定要保留的片尾分组（数字 ID 字符串数组）。
+这里匹配的是媒体分片中的资源 ID，而不是节目 ID。音频、字幕和直播均不使用片尾列表。
+原生 JSON manifest 导出会保留这两个字段。
+
 ### 旧版紧凑分片表
 
 已有的 format-2 原生导出可能将轨道的 `segments` 表示为对象而非列表。这只是存储形态的变化：解析器会在下载前完整还原每个原始分片，既不会重新拉取主 manifest，也不会合并字节范围。例如，来自同一 URL 的三个相邻字节范围可存储为：

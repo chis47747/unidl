@@ -189,6 +189,14 @@ Older UniDL native **all media manifests** exports used the private
 restore the exact HLS, DASH or ISM segment semantics. Other JSON manifests do not
 need this marker and retain the generic JSON/direct behavior described above.
 
+For on-demand Apple-hosted HLS, a track can provide
+`apple_hls_feature_asset_id` (a numeric ID string) when the original URL does
+not identify the main asset. A video track may also opt in to keeping
+post-roll groups by setting `apple_hls_append_asset_ids` to an array of numeric
+ID strings. These IDs match asset IDs in the media segments, not programme IDs.
+Audio, subtitles, and live streams do not use the post-roll list. Both fields
+are preserved in native JSON manifest exports.
+
 ### Legacy compact segment tables
 
 Existing format-2 native exports may represent a track's `segments` as an object rather
