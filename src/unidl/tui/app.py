@@ -961,6 +961,15 @@ class UnidlApp(App):
         """Send an active DownloadScreen to the floating MiniDownloadDock."""
         if self._screen_has_active_prompt(download_screen) or not getattr(controller, "can_minimize", False):
             return False
+        if getattr(self, "_dock_transition", False):
+            return False
+        self._park_download(controller, download_screen)
+        self.notify(tr("mini_dock.notify.minimized", default="Minimized to background — click the mini-window to restore."),
+                    timeout=3)
+        return True
+
+    def _park_download(self, controller, download_screen, *, restore=None) -> None:
+        self._dock_transition = True
         capture = getattr(controller, "capture_delivery_view", None)
         if callable(capture):
             capture(download_screen)
@@ -976,18 +985,15 @@ class UnidlApp(App):
         service_screen = getattr(controller, "root", None)
         controller._detached_from_root = True
         controller.root = None
-        self.run_worker(
-            self._unwind_minimized_screens(controller, download_screen, flow_screen, service_screen),
-            exit_on_error=False,
-        )
-        self.notify(
-            tr(
-                "mini_dock.notify.minimized",
-                default="Minimized to background — click the mini-window to restore.",
-            ),
-            timeout=3,
-        )
-        return True
+        async def transition():
+            try:
+                await self._unwind_minimized_screens(controller, download_screen, flow_screen, service_screen)
+                if restore is not None and restore in self._minimized_sessions:
+                    self._show_docked_download(restore)
+            finally:
+                self._dock_transition = False
+
+        self.run_worker(transition(), exit_on_error=False)
 
     async def _unwind_minimized_screens(
         self,
@@ -1021,7 +1027,7 @@ class UnidlApp(App):
 
         from .download_screen import DownloadScreen
 
-        if isinstance(self.screen, ModalScreen):
+        if isinstance(self.screen, ModalScreen) or getattr(self, "_dock_transition", False):
             return False
         if isinstance(self.screen, DownloadScreen) and self.screen.controller is controller:
             return True
@@ -1042,14 +1048,8 @@ class UnidlApp(App):
                 )
                 return False
             if self.can_minimize_download_screen(self.screen):
-                capture = getattr(other, "capture_delivery_view", None)
-                if callable(capture):
-                    capture(self.screen)
-                other.minimized = True
-                if other not in self._minimized_sessions:
-                    self._minimized_sessions.append(other)
-                if len(self.screen_stack) > 1:
-                    self.pop_screen()
+                self._park_download(other, self.screen, restore=controller)
+                return True
             elif getattr(other, "is_actively_working", False):
                 self.notify(
                     tr(
@@ -1063,6 +1063,12 @@ class UnidlApp(App):
             elif len(self.screen_stack) > 1:
                 self.pop_screen()
 
+        self._show_docked_download(controller)
+        return True
+
+    def _show_docked_download(self, controller) -> None:
+        from .download_screen import DownloadScreen
+
         self._minimized_sessions = [c for c in self._minimized_sessions if c is not controller]
         if self._minimized_sessions:
             self._mini_dock_index = min(self._mini_dock_index, len(self._minimized_sessions) - 1)
@@ -1073,7 +1079,6 @@ class UnidlApp(App):
         controller.delivery = screen
         self.push_screen(screen)
         self.call_after_refresh(self.sync_mini_dock)
-        return True
 
     def action_restore_minimized_download(self) -> None:
         """Command-palette helper to restore or open the active dock item."""

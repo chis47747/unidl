@@ -524,9 +524,14 @@ def uninstall_host_scheduler(
         detail = "uninstalled"
         if unregister_runtime:
             try:
-                runner(["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME])
-            except (OSError, subprocess.SubprocessError) as exc:
-                detail = str(exc)
+                proc = runner(["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME])
+                if proc.returncode:
+                    raise RuntimeError((proc.stderr or proc.stdout or f"schtasks exit {proc.returncode}").strip())
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                # Do not break a registered task when deletion is refused or uncertain.
+                return HostScheduleStatus(platform=plat, backend="schtasks", supported=True, installed=True,
+                                          active=False, interval_minutes=DEFAULT_HOST_INTERVAL_MINUTES,
+                                          target_path=WINDOWS_TASK_NAME, detail=f"Uninstall not confirmed: {exc}")
         try:
             _windows_launcher_path(config).unlink(missing_ok=True)
         except OSError:

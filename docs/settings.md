@@ -376,6 +376,16 @@ diagnostics**.
 The rows below them in the table above are persisted compatibility keys and are
 not duplicated on the top-level menu.
 
+### Firefox import and interrupted downloads
+
+Firefox import uses the selected Firefox profile's ordinary (unpartitioned)
+session only. Cookies and local storage from containers and partitioned sites
+are not merged into the service account.
+
+For native HTTP transfers an interrupted part can be appended only if the new
+range response confirms the original strong ETag. Legacy partials and responses
+with missing, weak or changed validators restart that part from zero.
+
 ### Post-download hooks
 
 Under **Settings → Download behavior**, set **Post-download hook command**

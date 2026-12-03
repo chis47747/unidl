@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from pathlib import Path
 
 def strong_digest(etag: str | None) -> str:
     value = etag.strip() if isinstance(etag, str) else ""
-    if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+    if not re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value):
         return ""
     return hashlib.sha256(value.encode()).hexdigest()
 

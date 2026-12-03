@@ -3089,6 +3089,7 @@ class Engine:
                     log=self.log,
                 )
             except Exception as exc:
+                network_checkpoint()
                 self.log(f"HDR metadata probe skipped: {exc}")
         result = self.auto_select_result(
             [

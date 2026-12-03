@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 _PUBLIC_INPUTS = (
-    "src/unidl", "docs", "pyproject.toml", "MANIFEST.in", "LICENSE",
+    "src/unidl", "docs", "pyproject.toml", "MANIFEST.in", "LICENSE", "_release_build.py", "setup.py",
     "README.md", "README.zh-CN.md", "CHANGELOG.md", "requirements.txt",
     "requirements-dev.txt",
     "rust/unidl_crypto/.cargo/config.toml", "rust/unidl_crypto/Cargo.toml",
@@ -36,7 +36,8 @@ def _forbidden(path: PurePosixPath) -> bool:
         or bool(parts & _PRIVATE_DIRS)
         or name == "agents.md"
         or (name == "unidl.yaml" and path.as_posix() not in _BUNDLED_DEFAULTS)
-        or name == "conftest.py" or name.startswith(("test_", ".env"))
+        or name in {"conftest.py", "test.py", "tests.py"}
+        or name.startswith(("test_", ".env")) or name.endswith("_test.py")
         or path.suffix.lower() in _PRIVATE_EXTENSIONS
     )
 

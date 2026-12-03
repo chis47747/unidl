@@ -7,6 +7,8 @@ recursive-include rust *.toml *.rs *.lock
 include rust/unidl_crypto/.cargo/config.toml
 prune rust/unidl_crypto/target
 exclude AGENTS.md
+include _release_build.py setup.py
+global-exclude test_*.py *_test.py conftest.py test.py tests.py
 exclude unidl.yaml
 prune test
 prune tests

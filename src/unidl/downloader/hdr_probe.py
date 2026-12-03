@@ -12,8 +12,8 @@ from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.request import Request, urlopen
 
+from ..core.network import NetworkStopped, network_checkpoint, network_get
 from .embedding import current_download_runtime, managed_run
 from .utils import WINDOWS_INTERMEDIATE_PATH_LIMIT, bounded_path
 
@@ -299,8 +299,7 @@ def _fetch_sample_bytes(
     if not any(k.lower() == "range" for k in req_headers):
         req_headers["Range"] = f"bytes=0-{max(4096, max_bytes) - 1}"
     try:
-        from ..core.network import get as network_get
-
+        network_checkpoint()
         proxies = {"http": proxy, "https": proxy} if proxy else None
         resp = network_get(url, headers=req_headers, proxies=proxies, timeout=timeout, stream=True)
         try:
@@ -308,6 +307,7 @@ def _fetch_sample_bytes(
             chunks: list[bytes] = []
             total = 0
             for chunk in resp.iter_content(chunk_size=65536):
+                network_checkpoint()
                 if not chunk:
                     continue
                 chunks.append(chunk)
@@ -317,15 +317,11 @@ def _fetch_sample_bytes(
             return b"".join(chunks)[:max_bytes]
         finally:
             resp.close()
+    except NetworkStopped:
+        raise
     except Exception:
-        if proxy:
-            return b""
-        try:
-            req = Request(url, headers=req_headers)
-            with urlopen(req, timeout=timeout) as fh:  # noqa: S310
-                return fh.read(max_bytes)
-        except Exception:
-            return b""
+        network_checkpoint()
+        return b""
 
 
 def probe_tracks_hdr_metadata(

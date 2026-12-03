@@ -47,7 +47,7 @@ from .loader import DEFAULT_USER_AGENT
 from .models import SegmentInfo, StreamInfo
 from .muxed import is_demux_stream, projection_source
 from .postprocess import copy_gzip_mp4_init, split_fragmented_mp4_init_media
-from .resume_versions import VersionIndex, observing_media, strong_digest
+from .resume_versions import VersionIndex, observe_media_response, observing_media, strong_digest
 from .sabr_ump import (
     SabrUmpError,
     download_sabr_ump_dvr_stream,
@@ -3248,8 +3248,21 @@ def _stream_part_to_file(
     base_headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*", "Accept-Encoding": "identity"}
     base_headers.update(headers or {})
 
+    proof = tmp_out.with_suffix(tmp_out.suffix + ".version")
+    resource = hashlib.sha256(repr((segment.url, segment.byte_range)).encode()).hexdigest()
+
+    def read_proof() -> str:
+        try:
+            data = proof.read_text("ascii").split()
+            if len(data) == 2 and data[0] == resource and re.fullmatch(r"[0-9a-f]{64}", data[1]):
+                return data[1]
+        except (OSError, UnicodeError):
+            pass
+        return ""
+
     last_error: Exception | None = None
     if prefer_curl:
+        proof.unlink(missing_ok=True)
         permit = host_limiter.acquire(segment.url) if host_limiter else None
         try:
             request_headers = _segment_request_headers(segment, base_headers)
@@ -3273,76 +3286,31 @@ def _stream_part_to_file(
                 pass
 
     plain_query_fallback = False
-    # ``resume_supported`` records whether the origin accepted the latest range
-    # probe for an ordinary direct file.  A missing/unsupported partial is
-    # always restarted from byte zero; it is never appended blindly.
-    resume_supported: bool | None = None
-    resume_total: int | None = None
     partial_seeded = 0
-    # A pre-existing direct-file prefix may need one extra attempt: the first
-    # request can discover that a redirect target does not honour Range, after
-    # which we deliberately retry once from byte zero.
-    attempt_count = max(1, retries) + (
-        1 if segment.allow_range_status_200 or (not segment.byte_range and tmp_out.exists()) else 0
-    )
-    for attempt in range(attempt_count):
+    # The query-range compatibility fallback has its own attempt; a rejected
+    # validator gets at most one additional full restart after the normal retries.
+    attempt_count = max(1, retries) + int(segment.allow_range_status_200)
+    restart_after_version_change = False
+    for attempt in range(attempt_count + 1):
+        if attempt == attempt_count and not restart_after_version_change:
+            break
+        restart_after_version_change = False
         if claimed and claimed():
             raise DownloadError("download superseded by another attempt", url=segment.url)
-        if plain_query_fallback:
+        existing_size = tmp_out.stat().st_size if tmp_out.is_file() else 0
+        expected_tag = read_proof() if existing_size and not plain_query_fallback else ""
+        expected_range_size = _segment_range_size(segment)
+        if not expected_tag or (expected_range_size is not None and existing_size >= expected_range_size):
             existing_size = 0
-        elif segment.byte_range:
-            existing_size = _partial_range_size(tmp_out, segment)
-        elif not segment.byte_range:
-            existing_size, resume_total, resume_supported = _partial_remote_resume_size(
-                tmp_out,
-                segment,
-                headers=base_headers,
-                request_timeout=request_timeout,
-            )
-            if not existing_size:
-                # Keep a stale/unsupported partial only until the probe has had
-                # a chance to make the decision.  Never append to an origin
-                # which ignored the Range capability check.
-                resume_supported = False
-                try:
-                    tmp_out.unlink()
-                except OSError:
-                    pass
-                if partial_seeded and progress_bytes:
-                    progress_bytes.remove_cached(partial_seeded)
-                partial_seeded = 0
+            expected_tag = ""
+            proof.unlink(missing_ok=True)
+            if partial_seeded and progress_bytes:
+                progress_bytes.remove_cached(partial_seeded)
+            partial_seeded = 0
         if existing_size > partial_seeded and progress_bytes:
             progress_bytes.add_cached(existing_size - partial_seeded)
             partial_seeded = existing_size
-        expected_range_size = _segment_range_size(segment)
-        if (
-            not segment.byte_range
-            and existing_size > 0
-            and resume_total is not None
-            and existing_size >= resume_total
-            and _cached_part_is_complete(tmp_out, existing_size, segment)
-        ):
-            tmp_out.replace(out)
-            if progress_bytes:
-                progress_bytes.complete_part(part_id)
-            return existing_size
         if plain_query_fallback:
-            if progress_bytes:
-                progress_bytes.discard_part(part_id)
-                if partial_seeded:
-                    progress_bytes.remove_cached(partial_seeded)
-            partial_seeded = 0
-            try:
-                tmp_out.unlink()
-            except OSError:
-                pass
-        if expected_range_size is not None and existing_size >= expected_range_size:
-            if _cached_part_is_complete(tmp_out, existing_size, segment):
-                tmp_out.replace(out)
-                if progress_bytes:
-                    progress_bytes.complete_part(part_id)
-                return existing_size
-            existing_size = 0
             if progress_bytes:
                 progress_bytes.discard_part(part_id)
                 if partial_seeded:
@@ -3358,9 +3326,17 @@ def _stream_part_to_file(
             else _segment_request_headers(segment, base_headers, resume_offset=existing_size)
         )
         mode = "ab" if existing_size else "wb"
+        response_etag = None
+
+        def check_etag(tag, expected=expected_tag):
+            nonlocal response_etag
+            if expected and strong_digest(tag) != expected:
+                raise HttpClientError("Range request was not honored: object version changed.")
+            response_etag = tag
+
         permit = host_limiter.acquire(segment.url) if host_limiter else None
         try:
-            with tmp_out.open(mode, buffering=_STREAM_COPY_CHUNK_SIZE) as file:
+            with observing_media(segment.url, check_etag), tmp_out.open(mode, buffering=_STREAM_COPY_CHUNK_SIZE) as file:
                 low_speed_limit, low_speed_time, low_speed_min_bytes = _native_low_speed_policy(segment)
                 progress_callback = (
                     (lambda chunk_size: progress_bytes.add(chunk_size, part_id=part_id))
@@ -3394,7 +3370,7 @@ def _stream_part_to_file(
                         low_speed_time=low_speed_time,
                         low_speed_min_bytes=low_speed_min_bytes,
                         should_stop=claimed,
-                        allow_range_status_200=segment.allow_range_status_200 and segment.byte_range is not None,
+                        allow_range_status_200=segment.allow_range_status_200 and segment.byte_range is not None and not existing_size,
                     )
             if plain_query_fallback and expected_range_size is not None:
                 received_size = tmp_out.stat().st_size if tmp_out.exists() else size
@@ -3418,6 +3394,10 @@ def _stream_part_to_file(
             total_size = tmp_out.stat().st_size if tmp_out.exists() else existing_size + size
             if not _cached_part_is_complete(tmp_out, total_size, segment):
                 raise DownloadError(f"Incomplete segment {_segment_label(segment)}: got {total_size} bytes.", url=segment.url)
+            if existing_size and response_etag is None:
+                raise HttpClientError("Range request was not honored: missing object version.")
+            observe_media_response(segment.url, response_etag)
+            proof.unlink(missing_ok=True)
             tmp_out.replace(out)
             if progress_bytes:
                 progress_bytes.complete_part(part_id)
@@ -3450,15 +3430,14 @@ def _stream_part_to_file(
                     pass
                 continue
             if (
-                resume_supported
-                and existing_size > 0
-                and not segment.byte_range
+                existing_size > 0
                 and (_is_range_not_honored_error(exc) or _is_range_not_satisfiable_error(exc))
             ):
                 # The probe succeeded but this request was redirected to an
                 # origin which did not honour Range.  Drop the prefix and retry
                 # once from zero rather than risking duplicated media bytes.
-                resume_supported = False
+                restart_after_version_change = True
+                proof.unlink(missing_ok=True)
                 if progress_bytes:
                     progress_bytes.discard_part(part_id)
                     if partial_seeded:
@@ -3494,6 +3473,13 @@ def _stream_part_to_file(
             if permit:
                 permit.failure(False)
             raise
+        finally:
+            # Persist only on interruption, never on the normal completed-part path.
+            if response_etag and tmp_out.is_file() and (digest := strong_digest(response_etag)):
+                try:
+                    atomic_write_text(proof, f"{resource} {digest}")
+                except OSError:
+                    pass
     if _should_try_curl_fallback(segment, last_error):
         try:
             if progress_bytes:
@@ -3617,56 +3603,6 @@ def _segment_range_size(segment: SegmentInfo) -> int | None:
     if end < start:
         return None
     return end - start + 1
-
-
-def _partial_range_size(path: Path, segment: SegmentInfo) -> int:
-    expected_size = _segment_range_size(segment)
-    if expected_size is None:
-        return 0
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return 0
-    if size <= 0:
-        return 0
-    if size > expected_size:
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        return 0
-    return size
-
-
-def _partial_remote_resume_size(
-    path: Path,
-    segment: SegmentInfo,
-    *,
-    headers: dict[str, str] | None,
-    request_timeout: int,
-) -> tuple[int, int | None, bool]:
-    """Return a safe resume offset for a non-range segment.
-
-    Direct media URLs are often represented as one segment.  They used to lose
-    their ``.tmp`` file on cancellation and consequently restarted at byte 0.
-    Probe the origin only when a partial file exists; appending is enabled only
-    after a real ``206`` response is observed by the probe.  The total size is
-    returned when the server supplied it so a complete temporary file can be
-    promoted without another full request.
-    """
-
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return 0, None, False
-    if size <= 0 or not is_url(segment.url):
-        return 0, None, False
-    probe = _probe_range_support(segment.url, headers=headers, timeout=request_timeout)
-    if not probe.supported:
-        return 0, probe.size, False
-    if probe.size is not None and size > probe.size:
-        return 0, probe.size, False
-    return size, probe.size, True
 
 
 def _keep_partial_range_tmp(path: Path, segment: SegmentInfo, *, allow_non_range: bool = False) -> bool:

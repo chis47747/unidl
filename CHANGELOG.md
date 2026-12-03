@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.8.1] - 2026-12-03
+
+### Downloads and playback
+
+- Required a matching strong ETag before appending to an interrupted native HTTP transfer.
+- Stopped HDR sample requests when a download was canceled.
+- Fixed background download switching so the active view is parked before another task is restored.
+
+### Setup and reliability
+
+- Kept Firefox container and partitioned sessions out of ordinary cookie and local storage imports.
+- Preserved the Windows scheduler launcher when Task Scheduler did not confirm deletion of the registered task.
+- Added wheel and source archive checks that reject bundled test files.
+
 ## [2.8.0] - 2026-12-02
 
 ### Background downloads and scheduling

@@ -171,9 +171,9 @@ def extract_firefox_cookies(
         snap = _snapshot_sqlite(db_path, Path(tmp))
         conn = _open_snapshot_sqlite(snap)
         try:
-            rows = conn.execute(
-                "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies"
-            ).fetchall()
+            columns = {row[1].lower() for row in conn.execute("PRAGMA table_info(moz_cookies)")}
+            ordinary = " WHERE COALESCE(originAttributes, '') = ''" if "originattributes" in columns else ""
+            rows = conn.execute("SELECT host, path, isSecure, expiry, name, value FROM moz_cookies" + ordinary).fetchall()
         except sqlite3.Error as exc:
             raise CookieError(f"Could not read Firefox cookies: {exc}") from exc
         finally:
@@ -292,10 +292,12 @@ def extract_firefox_localstorage(
             snap = _snapshot_sqlite(legacy_db, tmp_path)
             conn = _open_snapshot_sqlite(snap)
             try:
-                rows = conn.execute(
-                    "SELECT originKey, key, value FROM webappsstore2"
-                ).fetchall()
+                columns = {row[1].lower() for row in conn.execute("PRAGMA table_info(webappsstore2)")}
+                ordinary = " WHERE COALESCE(originAttributes, '') = ''" if "originattributes" in columns else ""
+                rows = conn.execute("SELECT originKey, key, value FROM webappsstore2" + ordinary).fetchall()
                 for origin_key, key, value in rows:
+                    if "^" in str(origin_key):
+                        continue
                     origin = _decode_webappsstore_origin(str(origin_key or ""))
                     if not _origin_matches(origin, origins):
                         continue
@@ -309,7 +311,7 @@ def extract_firefox_localstorage(
         ls_root = profile_dir / "storage" / "default"
         if ls_root.is_dir():
             for idx, entry in enumerate(sorted(ls_root.iterdir(), key=lambda p: p.name)):
-                if not entry.is_dir():
+                if "^" in entry.name or not entry.is_dir():
                     continue
                 data_db = entry / "ls" / "data.sqlite"
                 if not data_db.is_file():

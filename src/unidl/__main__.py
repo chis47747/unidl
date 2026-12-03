@@ -217,6 +217,8 @@ def _schedule(config, args) -> int:
             print(f"target: {status.target_path}")
         if status.detail:
             print(f"detail: {status.detail}")
+        if host_action == "uninstall" and status.installed:
+            return 1
         return 0 if status.supported else 1
 
     store = scheduler.ScheduleStore(scheduler.schedule_store_path(config.paths.home))
