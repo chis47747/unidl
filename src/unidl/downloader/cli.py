@@ -474,7 +474,7 @@ def _build_parser(
     g_live.add_argument("--live-dvr-end-at", "--live-dvr-end-offset", help="Stop DVR recording at an offset from the current DVR window beginning. Requires --live-dvr-start-at.")
     g_live.add_argument("--live-real-time-merge", action=argparse.BooleanOptionalAction, default=False, help="Append live segments to output while recording.")
     g_live.add_argument("--live-keep-segments", action=argparse.BooleanOptionalAction, default=True, help="Keep temporary live segment files.")
-    g_live.add_argument("--live-pipe-mux", action=argparse.BooleanOptionalAction, default=False, help="Mux live audio/video after recording; subtitle tracks are kept as sidecar files for TS pipe compatibility.")
+    g_live.add_argument("--live-pipe-mux", action=argparse.BooleanOptionalAction, default=False, help="Mux live audio/video while recording. MP4 is finalized on stop; subtitles stay as sidecar files.")
     g_live.add_argument("--live-keep-track-files", action=argparse.BooleanOptionalAction, default=False, help="Keep per-track audio/video files when live pipe mux also writes a final output. Default: false.")
     g_live.add_argument("--live-record-limit", metavar="HH:mm:ss", help="Recording duration limit for live mode, e.g. 01:30:00, 300, 1h20m.")
     g_live.add_argument("--live-wait-time", type=int, help="Manually set live playlist refresh interval in seconds.")
@@ -1177,7 +1177,7 @@ def _download_impl(args: argparse.Namespace) -> int:
             )
             mux_output = _stage_artifact_path(task_workspace, mux_destination)
             args._unidown_commit_targets[mux_output] = mux_destination
-            explicit_mux = getattr(args, "mux", False) or bool(mux_imports_for_output)
+            explicit_mux = getattr(args, "mux", False) or bool(mux_imports_for_output) or bool(getattr(args, "mux_format", None))
             if live_mux_tracks and (len(live_mux_tracks) > 1 or explicit_mux):
                 task_line = _TaskStatusLine(
                     mux_output,
@@ -1204,7 +1204,13 @@ def _download_impl(args: argparse.Namespace) -> int:
                 task_line.update("Muxed ✓", done=True)
                 _log_line(args, f"Muxed: {muxed}")
                 _log_line(args, f"Elapsed: {format_time(max(0.0, time.monotonic() - task_started_at)) or '0s'}")
-                protected_paths = [muxed, *[track.path for track in downloaded_tracks if _is_subtitle_stream(track.stream)]]
+                protected_paths = [muxed]
+                if getattr(args, "subtitle_output", "muxed") != "none":
+                    muxed_track_ids = {id(track) for track in live_mux_tracks}
+                    protected_paths.extend(
+                        track.path for track in downloaded_tracks
+                        if _is_subtitle_stream(track.stream) and id(track) not in muxed_track_ids
+                    )
             elif mux_imports_for_output:
                 task_line = _TaskStatusLine(
                     mux_output,
@@ -1224,9 +1230,7 @@ def _download_impl(args: argparse.Namespace) -> int:
                 task_line.update("Muxed ✓", done=True)
                 _log_line(args, f"Muxed: {muxed}")
                 _log_line(args, f"Elapsed: {format_time(max(0.0, time.monotonic() - task_started_at)) or '0s'}")
-            protected_paths = [muxed]
-            if getattr(args, "subtitle_output", "muxed") == "external":
-                protected_paths.extend(track.path for track in downloaded_tracks if _is_subtitle_stream(track.stream))
+                protected_paths = [muxed, *[track.path for track in downloaded_tracks if _is_subtitle_stream(track.stream)]]
             if _has_subtitle_tracks(downloaded_tracks) and len(live_mux_tracks) != len(downloaded_tracks):
                 print(paint("Live subtitles kept as sidecar files.", Palette.yellow, colors))
         if pipe_session and getattr(args, "live_keep_track_files", False):
@@ -3798,7 +3802,7 @@ def _ensure_hls_segment_crypto_ready(streams, hls_crypto: HlsCrypto | None) -> N
 
 
 def _start_live_pipe_mux_session(live_streams, output: Path, save_name: str | None, default_save_base: str | None, args, keys, colors, hls_crypto=None, temp_dir: Path | None = None):
-    if not getattr(args, "live_pipe_mux", False):
+    if not getattr(args, "live_pipe_mux", False) or getattr(args, "no_mux", False):
         return None
     _ensure_live_json_init_segments(live_streams)
     pipe_streams = [stream for stream in live_streams if not _is_subtitle_stream(stream)]
@@ -3838,6 +3842,10 @@ def _start_live_pipe_mux_session(live_streams, output: Path, save_name: str | No
         return None
     output_path = _live_pipe_output_path(output, save_name, default_save_base, streams=pipe_streams, mux_format=getattr(args, "mux_format", None))
     notes = []
+    if getattr(args, "mux_format", None) == "mp4":
+        notes.append("Live pipe writes MKV during recording and remuxes to MP4 on normal stop.")
+    elif getattr(args, "mux_format", None) == "ts" and output_path.suffix.lower() == ".mkv":
+        notes.append("WebM live pipe uses MKV instead of TS to preserve the selected tracks.")
     if output_path.suffix.lower() == ".mkv" and not getattr(args, "mux_format", None):
         notes.append("HEVC/DV/WebM live pipe mux uses MKV to avoid TS bitstream filter errors.")
     if (
@@ -3895,7 +3903,9 @@ def _live_pipe_output_path(output: Path, save_name: str | None, default_save_bas
         target_format = "mkv"
     else:
         target_format = "ts"
-    if target_format == "mp4":
+    if target_format == "mp4" or (
+        target_format == "ts" and any(_stream_uses_webm_container(stream) for stream in streams or [])
+    ):
         target_format = "mkv"
     target = _mux_output_path(output, save_name, default_save_base, target_format)
     expected_suffix = f".{target_format}"
@@ -4293,6 +4303,13 @@ class _LivePipeMuxSession:
         if cancelled:
             return
         if not should_finalize_live_pipe_matroska_output(getattr(self, "streams", []), getattr(self, "output_container", None)):
+            if (
+                getattr(getattr(self, "args", None), "mux_format", None) == "mp4"
+                and getattr(self, "output_container", None) == "matroska"
+                and self.writer_error is None
+                and (self.process is None or self.process.returncode == 0)
+            ):
+                self._finalize_requested_mp4()
             return
         self.finalize_succeeded = False
         try:
@@ -4309,6 +4326,34 @@ class _LivePipeMuxSession:
                 + f" live pipe output finalization failed; keeping raw output: {exc}",
                 file=sys.stderr,
             )
+
+    def _finalize_requested_mp4(self) -> None:
+        """Publish MP4 only after remuxing succeeds; keep the live MKV on failure."""
+        source = self.output_path
+        if not source.is_file() or source.stat().st_size <= 0:
+            return
+        destination = bounded_path(source.with_suffix(".mp4"), max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT)
+        work_root = safe_temp_root(source.parent, max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT)
+        try:
+            work_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="unidl_live_mp4_", dir=work_root) as directory:
+                staged = mux_files(
+                    [source], Path(directory) / "recording.mp4", muxer="ffmpeg",
+                    chapters_file=getattr(self.args, "chapters_file", None),
+                    force_vvc_mp4=False,
+                )
+                self._ensure_live_pipe_finalize_output(staged, "ffmpeg produced an empty finalized MP4")
+                self.output_path = _move_staged_artifact(staged, destination)
+                self.args._unidown_live_pipe_path = self.output_path
+        except DownloadCancelled:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"Could not finalize live MP4; MKV recording kept at {source}: {exc}") from exc
+        if getattr(self.args, "del_after_done", True) and not getattr(self.args, "keep_temp", False):
+            try:
+                source.unlink()
+            except OSError:
+                pass  # The MP4 was already published; the source is safe to leave behind.
 
     def _nonzero_ffmpeg_exit_is_finalized_output(self) -> bool:
         if not should_finalize_live_pipe_matroska_output(getattr(self, "streams", []), getattr(self, "output_container", None)):
@@ -4705,7 +4750,9 @@ class _LivePipeMuxSession:
         if self.output_container == "mpegts":
             args.extend(["-f", "mpegts", "-mpegts_flags", "+resend_headers"])
         else:
-            args.extend(live_pipe_matroska_options(self.streams, self.output_container))
+            args.extend(live_pipe_matroska_options(
+                self.streams, self.output_container, input_formats=self.pipe_input_formats,
+            ))
             args.extend(["-f", self.output_container])
         args.append(str(self.output_path))
         # Keep Ctrl-C with the recorder. FFmpeg must see FIFO EOF so it can
@@ -9838,7 +9885,10 @@ def _muxer_for_tracks(
         for stream in streams
     ):
         return "mkvmerge"
-    return getattr(args, "muxer", "auto")
+    muxer = getattr(args, "muxer", "auto")
+    if live and muxer == "mkvmerge" and _selected_mux_format(args, live=True) != "mkv":
+        return "ffmpeg"  # mkvmerge cannot produce the selected live TS/MP4.
+    return muxer
 
 
 def _mux_format_for_tracks(
@@ -9936,7 +9986,7 @@ def _with_audio_vivid_companions(
 def _live_mux_tracks(tracks: list[_DownloadedTrack], args: argparse.Namespace) -> list[_DownloadedTrack]:
     mux_format = _selected_mux_format(args, live=True).lower()
     if (
-        mux_format == "ts"
+        mux_format in {"ts", "m2ts"}
         or getattr(args, "live_pipe_mux", False)
         or getattr(args, "live_real_time_merge", False)
         or getattr(args, "subtitle_output", "muxed") == "external"

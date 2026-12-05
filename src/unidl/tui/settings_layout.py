@@ -205,6 +205,7 @@ _MANAGER_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "name_template_episode",
         "episode_folder_template",
         "name_template_movie",
+        "name_template_extra",
         "name_template_sports",
         "sports_folder_template",
         "name_template_live",

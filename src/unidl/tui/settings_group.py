@@ -29,7 +29,7 @@ SETTINGS_GROUPS = {
             "probe_hdr_metadata", "generate_dv_from_hdr10p", "normalize_vui",
             "write_media_nfo", "save_media_artwork", "disk_warn_gb",
             "post_download_hook", "post_download_hook_on_failure",
-            "live_real_time_merge", "live_keep_segments", "live_pipe_mux",
+            "live_real_time_merge", "live_keep_segments", "live_pipe_mux", "live_mux_format",
         ),
     ),
     "interface": (

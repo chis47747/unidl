@@ -131,6 +131,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `post_download_hook_on_failure` | 开 / 关 | **关** | 由 **下载行为** 控制。下载失败时也运行 `post_download_hook`（用户主动取消时不触发）。 |
 | `download_dir` | 路径 | 空 | 由 **文件与命名 → 输出位置** 控制的兼容键。下载文件与直播录制的保存位置。留空时使用已配置目录或默认目录，并按服务分子目录存放。无需编辑 YAML；支持展开 `~`，目录不存在会自动创建。 |
 | `episode_folder_template` | 相对路径模板 | 空 | 由 **文件与命名 → 命名模板** 控制的兼容键。仅对剧集类标题在 `downloads/<service>/` 下增加可选子目录，留空则保持扁平目录结构。可用占位符包括 `{series}`、`{season}`、`{season_number}`、`{year}`、`{season_episode}` 和 `{service}`，常见写法为 `{series}/{season}`。在剧集目录模板中，`{year}` 优先采用服务提供的剧集首播/发行年份，缺失时回退到单集年份。电影、直播和纯音频仍直接保存在服务目录中。 |
+| `name_template_extra` | 模板 | `{title}.{season_episode?}.{episode_name?}` | 由 **文件与命名 → 命名模板** 控制的兼容键。花絮、特辑与片段（`TitleKind.EXTRA` / `CLIP`）的文件名前缀模板，正数季花絮保留 `S04` 季号，按标点边界自动去重母片前缀；无子标题/季号/日期时回退为电影年份命名。 |
 | `name_template_sports` | 模板 | `{league?}.{date?}.{title}.{session?}` | 由 **文件与命名 → 命名模板** 控制的兼容键。体育/赛事点播（`TitleKind.EVENT`）的文件名前缀模板，可用 `{league}`、`{date}`、`{year}`、`{title}`、`{session}`、`{round}`、`{season_episode}`、`{edition}` 和 `{service}`，自动避免重复拼接联赛/日期/年份。 |
 | `sports_folder_template` | 相对路径模板 | 空 | 由 **文件与命名 → 命名模板** 控制的兼容键。仅对体育/赛事点播（`TitleKind.EVENT`）在 `downloads/<service>/` 下增加可选子目录，留空保持平铺结构（示例：`{league}/{year}`）。可用占位符：`{league}`、`{year}`、`{date}`、`{title}`、`{season}` 和 `{service}`。 |
 | `name_template_live` | 模板 | `{channel?}.{title?}.{date}.{time}` | 由 **文件与命名 → 命名模板** 控制的兼容键。直播频道、节目与电台录制（`CHANNEL` / `PROGRAM` / `STATION`）的文件名前缀模板，可用 `{channel}`、`{title}`、`{date}`、`{time}`、`{time_sec}`、`{datetime}`、`{mode}`（`LIVE`/`DVR`）和 `{service}`，频道名与标题相同时自动去重。 |
@@ -157,6 +158,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `live_real_time_merge` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。直播录制期间实时追加合并分片。 |
 | `live_keep_segments` | 开 / 关 | 关 | 由 **下载行为** 控制的兼容键。保留直播录制的单个分片文件。 |
 | `live_pipe_mux` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。直播录制期间将兼容的音视频通过管道实时混流到下载目录中一个可见、持续增长的文件。不可用或关闭时，会在录制正常结束后再执行混流。启用音频转码可能会导致管道混流被禁用。 |
+| `live_mux_format` | `ts` / `mkv` / `mp4` | `ts` | **下载行为 → 直播录制容器**。TS 和 MKV 可边录边写。选择 MP4 并启用直播管道混流时，录制期间写入持续增长的 MKV，正常停止后无损转封装为 MP4；若收尾失败，保留原录制。点播和以点播模式下载的 DVR 仍使用 `mux_format`。TS 不内嵌章节。 |
 | `fetch_chapters` | 开 / 关 | 开 | 未显式配置章节策略的服务所使用的旧版全局默认值。请在 **服务 → 按服务设置章节元数据** 或对应服务自身的设置中按服务编辑。获取章节元数据与 **将章节写入最终文件** 相互独立。 |
 | `justwatch_search_region` | 单个 ISO 国家代码 | 首个内置地区 | 由 **JustWatch 搜索 → 标题目录** 控制的兼容键。JustWatch 搜索界面与即将上映雷达都会使用该地区。 |
 | `justwatch_regions` | 逗号分隔的 ISO 国家代码 | 内置地区列表 | 上架查询的地区顺序。每个地区对应一次独立请求；可在设置或地区选择器中修改。请参阅 [availability.md](availability.md)。 |
@@ -202,7 +204,7 @@ Firefox 只导入所选配置中的普通会话。容器和分区站点的 Cooki
 全局设置列表中只显示一行 **文件与命名**，而不再平铺六个分散的路径与模板行。它包含三个标签页：
 
 - **输出位置** — 包含 `download_dir` 以及 `paths.subtitles`、`paths.commands` 和 `paths.exports`。保存路径时会创建目标目录，但绝不会移动已有文件。重置某一项会移除覆盖并恢复为已配置或默认位置。
-- **命名模板** — 包含 `name_template_episode`、`episode_folder_template`、`name_template_movie`、`name_template_sports`、`sports_folder_template`、`name_template_live`、`live_release_suffix`、`release_template` 和 `release_tag`，并在高亮不同条目时动态切换剧集、电影、体育赛事与直播录制实时预览。这些仍然是普通的 `settings.json` 键，管理器只是它们的统一界面。`episode_folder_template` 与 `sports_folder_template` 分别仅作用于剧集和体育/赛事（`TitleKind.EVENT`）子目录；它们不会改动文件名，也不会移动已下载文件。体育/赛事点播默认使用 `{league?}.{date?}.{title}.{session?}` 并附加发布后缀；直播录制默认使用 `{channel?}.{title?}.{date}.{time}`，开启 `live_release_suffix` 时可选附加以 `LIVE`/`DVR` 为来源的技术后缀。
+- **命名模板** — 包含 `name_template_episode`、`episode_folder_template`、`name_template_movie`、`name_template_extra`、`name_template_sports`、`sports_folder_template`、`name_template_live`、`live_release_suffix`、`release_template` 和 `release_tag`，并在高亮不同条目时动态切换剧集、电影、花絮、体育赛事与直播录制实时预览。这些仍然是普通的 `settings.json` 键，管理器只是它们的统一界面。`episode_folder_template` 与 `sports_folder_template` 分别仅作用于剧集和体育/赛事（`TitleKind.EVENT`）子目录；它们不会改动文件名，也不会移动已下载文件。体育/赛事点播默认使用 `{league?}.{date?}.{title}.{session?}` 并附加发布后缀；直播录制默认使用 `{channel?}.{title?}.{date}.{time}`，开启 `live_release_suffix` 时可选附加以 `LIVE`/`DVR` 为来源的技术后缀。
   上方的 **文件名格式** 是快速预设：**点分隔（scene 风格）** 保留传统的 `Real.Time.With.Bill.Maher.S24E29.720p...` 形式，**空格分隔** 使用 `Real Time With Bill Maher S24E29 720p...`，**分区连字符** 使用 `Real Time With Bill Maher-S24E29-720p...`。该选项只改变分隔符，具体包含哪些标题、画质、音频、视频和发布组字段仍由模板控制。
   同页还提供 **文件名保留 Unicode 字符**（`unicode_filenames`，默认开启；关闭则转写为 ASCII）、**附加 REPACK 发布标签**（`repack_tag`）以及 **多语言音轨标签**（`audio_lang_tag`：`off` / `auto` 自动标注 `DUAL`/`MULTI` / `multi_only`）。标题模板支持 `{air_date}`（规范化 `YYYY-MM-DD`，无季集号时作为日期型节目的自动回退）与 `{edition}`；发布模板支持 `fps`（从选中视频轨道提取，如 `50fps`/`60fps`）、`edition`、`repack`、`lang_tag`、`audio`、`audio_channels`、`audio_full`、`atmos` 和 `video`。当存在明确标识为立体 3D 的视频轨道时，`{three_d?}` 会追加 `3D`；默认位置在画质动态范围标签之后，例如 `H.265.DV.3D`。该标记独立于 DV/HDR，且仅依据最终选中的视频轨道判断；自定义模板可自行调整位置或省略。其余默认字段会生成类似 `AAC2.0`、`DDP5.1.Atmos`、`H.265` 的名称。所有这些值都仅在输出选择器确认后，根据用户最终保留勾选的轨道实时计算——而非依据初始自动勾选项或完整 manifest 清单。
 - **高级路径** — 展示当前运行实例的 **服务目录**、`home`、缓存/临时/日志目录、令牌（tokens）、Cookie、外部工具（helpers）、CDM 目录以及默认本地密钥库。这些路径保持只读：点击某行或按 Enter 可在系统文件管理器中打开对应文件夹（密钥库行打开的是其所在目录，而不是数据库文件本身）。绝不会移动已有文件，也不会改动任何路径设置。查看或打开路径不会创建新目录，目录不存在时仅做提示而不自动创建。若系统缺少桌面文件管理器，UniDL 会直接显示完整路径。

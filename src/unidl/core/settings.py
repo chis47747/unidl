@@ -1430,6 +1430,15 @@ GLOBAL_SETTINGS: list[Setting] = [
         visible=False,
     ),
     Setting(
+        "live_mux_format",
+        "Live recording container",
+        "choice",
+        options=[Option("ts", "TS"), Option("mkv", "MKV"), Option("mp4", "MP4 (finalized on stop)")],
+        default="ts",
+        help="Live recordings only. TS and MKV can be written directly. With live pipe mux, MP4 records to MKV first and remuxes without re-encoding when stopped.",
+        visible=False,
+    ),
+    Setting(
         "live_pipe_mux",
         "Live pipe mux",
         "bool",
@@ -1476,6 +1485,15 @@ GLOBAL_SETTINGS: list[Setting] = [
         default=naming.TITLE_TEMPLATES["movie"],
         help="The same fields, for something with no episode number: {title} {year} "
         "{episode_name}. A ? on a field drops it and one separator when it is empty.",
+        visible=False,
+    ),
+    Setting(
+        "name_template_extra",
+        "Extras / Clips file name",
+        "text",
+        default=naming.TITLE_TEMPLATES["extra"],
+        help="Template for extras, featurettes, and clips (TitleKind.EXTRA / CLIP). "
+        "Fields: {title}, {year}, {season}, {episode}, {season_episode}, {episode_name}, {air_date}, {edition}.",
         visible=False,
     ),
     Setting(
@@ -1869,7 +1887,7 @@ TRACK_SETTINGS: list[Setting] = [
         [("srt", "SRT"), ("vtt", "WebVTT"), ("ass", "ASS"), ("raw", "Original")], "srt",
         "ASS with MKV preserves common subtitle positions. SRT keeps top-alignment tags where supported; WebVTT retains cue settings and styles. MP4 may lose positioning.",
     ),
-    _choice("mux_format", "Container", [("mkv", "MKV"), ("mp4", "MP4")], "mkv"),
+    _choice("mux_format", "VOD container", [("mkv", "MKV"), ("mp4", "MP4")], "mkv"),
     Setting(
         "embed_chapters",
         "Embed chapters in the final file",

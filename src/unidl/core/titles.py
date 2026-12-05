@@ -6,6 +6,7 @@ same level as ``MOVIE`` and ``EPISODE``, not as a special case bolted on.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -123,11 +124,25 @@ class Title:
             return f"{head} {self.episode_name}" if self.episode_name else head
         if self.kind is TitleKind.PROGRAM:
             when = self.starts_at.strftime("%H:%M") if self.starts_at else ""
-            return f"{when} {self.name}".strip()
+            name = (self.name or "").strip()
+            ep = (self.episode_name or "").strip()
+            if name and ep:
+                if ep.casefold() == name.casefold() or (
+                    ep.casefold().startswith(name.casefold())
+                    and bool(re.match(r"^\s*[:.\-–—|·/\\]", ep[len(name):]))
+                ):
+                    title_part = ep
+                else:
+                    title_part = f"{name} · {ep}"
+            else:
+                title_part = ep or name
+            return f"{when} {title_part}".strip()
         if self.kind is TitleKind.EVENT:
             parts = [p for p in (self.league, self.name, self.episode_name) if p]
             if len(parts) >= 2 and self.league and self.name.casefold().startswith(self.league.casefold()):
                 parts = parts[1:]
+            if len(parts) >= 2 and self.episode_name and self.name and parts[-1].casefold() == self.name.casefold():
+                parts = parts[:-1]
             return " · ".join(parts) if parts else self.name
         if self.kind is TitleKind.MOVIE and self.year:
             return f"{self.name} ({self.year})"
@@ -137,6 +152,17 @@ class Title:
         """Label including the series name, for flat lists like the queue."""
         if self.kind is TitleKind.EPISODE:
             return f"{self.name} {self.label()}".strip()
+        if self.kind in (TitleKind.EXTRA, TitleKind.CLIP):
+            item_label = self.label()
+            if self.name and item_label:
+                if item_label.casefold() == self.name.casefold():
+                    return self.name
+                if item_label.casefold().startswith(self.name.casefold()) and bool(
+                    re.match(r"^\s*[:.\-–—|·/\\]", item_label[len(self.name):])
+                ):
+                    return item_label
+                return f"{self.name} - {item_label}"
+            return item_label or self.name
         if self.kind is TitleKind.PROGRAM and self.channel:
             return f"{self.channel} - {self.label()}"
         return self.label()

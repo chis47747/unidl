@@ -263,7 +263,11 @@ class Entry:
 
     def label(self) -> str:
         """What to call this entry on a screen."""
-        return self.save_name or (self.title.name if self.title is not None else "untitled")
+        if self.save_name:
+            return self.save_name
+        if self.title is not None:
+            return self.title.full_label() or self.title.name or "untitled"
+        return "untitled"
 
     def playback(self) -> Playback:
         """The playback this entry stands for, with its keys already in it.

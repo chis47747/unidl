@@ -291,7 +291,9 @@ def live_pipe_mux_disabled_reason(stream) -> str | None:
     return None
 
 
-def live_pipe_matroska_options(streams, output_container: str | None) -> list[str]:
+def live_pipe_matroska_options(
+    streams, output_container: str | None, *, input_formats: dict[int, str] | None = None,
+) -> list[str]:
     """Return Matroska live-pipe options for continuous recording.
 
     AAC in HLS TS or raw ADTS may expose its AudioSpecificConfig only in the
@@ -303,7 +305,12 @@ def live_pipe_matroska_options(streams, output_container: str | None) -> list[st
     if output_container != "matroska":
         return []
     options: list[str] = []
-    if not any(
+    # fMP4 sources can be remuxed into TS before they enter the pipe. Their
+    # AAC config then arrives in packets, just as it does for native HLS TS.
+    carries_packet_config = input_formats is not None and any(
+        fmt in {"mpegts", "aac"} for fmt in input_formats.values()
+    )
+    if not carries_packet_config and not any(
         _is_live_raw_audio_ts(stream) or _is_live_hls_ts_or_adts(stream)
         for stream in streams or []
     ):

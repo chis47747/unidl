@@ -32,6 +32,8 @@ def _is_episode(title: Any) -> bool:
     kind = getattr(getattr(title, "kind", None), "value", str(getattr(title, "kind", "") or "")).lower()
     if kind == "episode":
         return True
+    if kind in {"movie", "extra", "clip", "event", "channel", "program", "station", "track"}:
+        return False
     return getattr(title, "season", None) is not None or getattr(title, "episode", None) is not None
 
 
@@ -123,7 +125,13 @@ def build_nfo_xml(playback: Any, *, tracks: Any = None) -> tuple[str, str | None
         return _pretty_xml(root), _pretty_xml(tvshow)
 
     root = ET.Element("movie")
-    movie_name = str(getattr(title, "name", "") or getattr(playback, "save_name", "")).strip()
+    kind_value = str(getattr(getattr(title, "kind", None), "value", getattr(title, "kind", "")) or "").lower()
+    if kind_value in {"extra", "clip", "event"} and title is not None and callable(getattr(title, "full_label", None)):
+        movie_name = str(title.full_label() or "").strip()
+    else:
+        movie_name = str(getattr(title, "name", "") or "").strip()
+    if not movie_name:
+        movie_name = str(getattr(playback, "save_name", "")).strip()
     _sub(root, "title", movie_name)
     _sub(root, "originaltitle", movie_name)
     _sub(root, "year", year)

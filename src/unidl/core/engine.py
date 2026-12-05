@@ -3931,11 +3931,6 @@ class Engine:
             if audio_format
             else None
         )
-        chapters_sidecar = (
-            self.write_chapters_sidecar(playback, tracks)
-            if self.embed_chapters(settings)
-            else None
-        )
         output_types = self.output_scope_types(
             settings,
             scope=playback.output_scope or None,
@@ -3943,10 +3938,11 @@ class Engine:
         )
         original_tracks = self.original_track_output(settings)
         separate_output = original_tracks or output_types != {"video", "audio", "subtitle"}
-        mux_format = (
-            None
-            if playback.audio_only or separate_output
-            else str(settings.get("mux_format", "mkv"))
+        mux_format = None if playback.audio_only or separate_output else self._configured_mux_format(playback, settings)
+        chapters_sidecar = (
+            self.write_chapters_sidecar(playback, tracks)
+            if mux_format not in {"ts", "m2ts"} and self.embed_chapters(settings)
+            else None
         )
         mux = False if separate_output or playback.audio_only else None
         drm = playback.drm
@@ -3965,7 +3961,7 @@ class Engine:
             live_keep_segments = overrides.live_keep_segments
         if overrides.live_pipe_mux is not None:
             live_pipe_mux = overrides.live_pipe_mux
-        if original_tracks:
+        if separate_output or playback.audio_only:
             live_pipe_mux = False
 
         live_perform_as_vod = overrides.live_perform_as_vod
@@ -4188,6 +4184,18 @@ class Engine:
             imported.forced = "forced" in str(imported.kind).casefold()
             imported.default = match is getattr(choice, "stream", None)
 
+    @staticmethod
+    def _configured_mux_format(playback: Playback, settings: Settings) -> str:
+        """A finite DVR download follows VOD settings, even if its source is live."""
+        as_vod = playback.live_window is not None and playback.live_window.mode == "vod"
+        as_vod = as_vod or any(
+            arg in {"--live-perform-as-vod", "--live-dvr-as-vod"} for arg in playback.extra_args
+        )
+        if playback.is_live and not as_vod:
+            selected = str(settings.get("live_mux_format", "ts") or "ts").strip().lower()
+            return selected if selected in {"ts", "mkv", "mp4"} else "ts"
+        return str(settings.get("mux_format", "mkv") or "mkv")
+
     def default_subtitle_choice(self, playback: Playback, settings: Settings, tracks: TrackSet):
         """Preview the default subtitle among the final selected tracks."""
         if self.original_track_output(settings):
@@ -4202,7 +4210,7 @@ class Engine:
             tracks.selected,
             self.default_subtitle_preference(playback, settings),
         )
-        if str(settings.get("mux_format", "mkv")).lower() in {"ts", "m2ts"}:
+        if self._configured_mux_format(playback, settings).lower() in {"ts", "m2ts"}:
             return replace(choice, supported=False)
         return choice
 
@@ -4219,7 +4227,7 @@ class Engine:
             stream.media_type == "video" and looks_like_h266(stream.codecs, stream.url, stream.name)
             for stream in tracks.selected
         )
-        if str(settings.get("mux_format", "mkv")).lower() in {"ts", "m2ts"} and not vvc_mp4:
+        if self._configured_mux_format(playback, settings).lower() in {"ts", "m2ts"} and not vvc_mp4:
             return replace(choice, supported=False)
         return choice
 
@@ -4251,7 +4259,7 @@ class Engine:
         )
         original_tracks = self.original_track_output(settings)
         separate_output = original_tracks or output_types != {"video", "audio", "subtitle"}
-        mux_format = None if playback.audio_only or separate_output else str(settings.get("mux_format", "mkv"))
+        mux_format = None if playback.audio_only or separate_output else self._configured_mux_format(playback, settings)
         muxer = str(settings.get("muxer", "auto") or "auto")
         if muxer not in {"auto", "ffmpeg", "mkvmerge", "mp4box", "none"}:
             muxer = "auto"
@@ -4351,7 +4359,7 @@ class Engine:
         ]
         chapters_sidecar = (
             self.write_chapters_sidecar(playback)
-            if self.embed_chapters(settings)
+            if mux_format not in {"ts", "m2ts"} and self.embed_chapters(settings)
             else None
         )
         if chapters_sidecar is not None:
@@ -4382,7 +4390,8 @@ class Engine:
             # piping is pointless for a single audio track anyway
             options.live_pipe_mux = (
                 bool(settings.get("live_pipe_mux", True))
-                and not original_tracks
+                and not separate_output
+                and not playback.audio_only
                 and not audio_format
                 and _live_pipe_mux_supported()
             )

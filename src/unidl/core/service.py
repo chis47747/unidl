@@ -1305,6 +1305,7 @@ class Service:
         return {
             "episode": str(read("name_template_episode", "") or ""),
             "movie": str(read("name_template_movie", "") or ""),
+            "extra": str(read("name_template_extra", "") or ""),
             "sports": str(read("name_template_sports", "") or ""),
             "live": str(read("name_template_live", "") or ""),
             "style": str(read("filename_style", naming.DEFAULT_NAME_STYLE) or naming.DEFAULT_NAME_STYLE),

@@ -301,6 +301,7 @@ heartbeat interval is part of the shared settings contract.
 | `post_download_hook_on_failure` | on / off | **off** | Controlled by **Download behavior**. Also runs `post_download_hook` when a download fails (never on cancel). |
 | `download_dir` | a path | empty | Compatibility key controlled by **Files & naming → Output locations**. Where downloads and live recordings land. Empty uses the configured or default folder, grouped by service. No YAML editing is required; `~` is expanded and the folder is created if it does not exist. |
 | `episode_folder_template` | relative template | empty | Compatibility key controlled by **Files & naming → Naming templates**. Adds optional folders below `downloads/<service>/` for episode titles only. Empty preserves the flat layout. Use `{series}`, `{season}`, `{season_number}`, `{year}`, `{season_episode}` and `{service}`; `{series}/{season}` is a typical choice. In episode folders, `{year}` prefers the service-supplied series premiere/release year and falls back to the episode year. Movies, live titles and audio remain in the service folder. |
+| `name_template_extra` | template | `{title}.{season_episode?}.{episode_name?}` | Compatibility key controlled by **Files & naming → Naming templates**. Filename prefix for extras, featurettes and clips (`TitleKind.EXTRA`, `TitleKind.CLIP`). Preserves positive season numbers (`S04` for season extras without an episode number), deduplicates parent-title prefixes on punctuation boundaries, and falls back to film/year naming when no extra subtitle or season/date detail is present. |
 | `name_template_sports` | template | `{league?}.{date?}.{title}.{session?}` | Compatibility key controlled by **Files & naming → Naming templates**. Filename prefix for sports and event VODs (`TitleKind.EVENT`). Available fields: `{league}`, `{date}`, `{year}`, `{title}`, `{session}`, `{round}`, `{season_episode}`, `{edition}` and `{service}`. Deduplicates repeated league/date/year tokens automatically. |
 | `sports_folder_template` | relative template | empty | Compatibility key controlled by **Files & naming → Naming templates**. Optional subfolders below `downloads/<service>/` for sports events (`TitleKind.EVENT`) only. Empty preserves the flat layout; examples: `{league}/{year}`. Available fields: `{league}`, `{year}`, `{date}`, `{title}`, `{season}` and `{service}`. |
 | `name_template_live` | template | `{channel?}.{title?}.{date}.{time}` | Compatibility key controlled by **Files & naming → Naming templates**. Filename prefix for live channels, programs and stations (`CHANNEL`, `PROGRAM`, `STATION`). Available fields: `{channel}`, `{title}`, `{date}`, `{time}`, `{time_sec}`, `{datetime}`, `{mode}` (`LIVE`/`DVR`) and `{service}`. Deduplicates identical channel and title values. |
@@ -327,6 +328,7 @@ heartbeat interval is part of the shared settings contract.
 | `live_real_time_merge` | on / off | on | Compatibility key controlled by **Download behavior**. Append live segments while recording. |
 | `live_keep_segments` | on / off | off | Compatibility key controlled by **Download behavior**. Keep per-segment live files. |
 | `live_pipe_mux` | on / off | on | Compatibility key controlled by **Download behavior**. Mux compatible live audio/video while recording into a visible, growing file in the download directory. When unavailable/disabled, tracks are muxed after recording stops normally. Audio conversion may disable pipe mux. |
+| `live_mux_format` | `ts` / `mkv` / `mp4` | `ts` | **Download behavior → Live recording container**. TS and MKV can be written directly during recording. With MP4 selected, live pipe mux writes a growing MKV, then remuxes it to MP4 without re-encoding on a normal stop; if finalization fails, the recording is kept. VOD and DVR downloaded as VOD still use `mux_format`. TS does not embed chapters. |
 | `fetch_chapters` | on / off | on | Legacy global default for services without an explicit chapter policy. Edit each service under **Services → Chapter metadata by service**, or in its own settings. Acquisition and **Embed chapters in the final file** are independent. |
 | `justwatch_search_region` | one ISO country code | first built-in region | Compatibility key controlled by **JustWatch search → Title catalogue**. The JustWatch search screen and Upcoming Radar also use it. |
 | `justwatch_regions` | comma-separated ISO country codes | built-in region list | Availability lookup order. Each region is a separate request; edit it from Settings or the region picker. See [availability.md](availability.md). |
@@ -422,10 +424,10 @@ separate path/template rows. Its tabs are:
   never moves existing files. Resetting one removes that override and returns to
   the configured/default location.
 - **Naming templates** — `name_template_episode`, `name_template_movie`,
-  `episode_folder_template`, `name_template_sports`, `sports_folder_template`,
-  `name_template_live`, `live_release_suffix`, `release_template` and
-  `release_tag`, with context-aware episode, film, sports, live and folder
-  previews that update as you move across rows. These remain ordinary
+  `name_template_extra`, `episode_folder_template`, `name_template_sports`,
+  `sports_folder_template`, `name_template_live`, `live_release_suffix`,
+  `release_template` and `release_tag`, with context-aware episode, film,
+  extras, sports, live and folder previews that update as you move across rows. These remain ordinary
   `settings.json` keys; the manager is only their coherent UI.
   `episode_folder_template` and `sports_folder_template` are edited in the same
   tab and control optional episode or sports (`TitleKind.EVENT`) folders below

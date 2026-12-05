@@ -265,6 +265,7 @@ def format_title(
 #: known - and the two halves are appended, not rendered together.
 TITLE_TEMPLATES = {
     "episode": "{title}.{season_episode}.{episode_name?}",
+    "extra": "{title}.{season_episode?}.{episode_name?}",
     "movie": "{title}.{year?}",
     "sports": "{league?}.{date?}.{title}.{session?}",
     "live": "{channel?}.{title?}.{date}.{time}",
@@ -382,6 +383,29 @@ def title_fields(
         "edition": _styled_part(edition, separator, unicode_filenames=unicode_filenames) if edition else "",
         "episode_name": _styled_part(title.episode_name, separator, unicode_filenames=unicode_filenames) if title.episode_name else "",
     }
+
+
+def extra_fields(
+    title: Title,
+    *,
+    separator: str = ".",
+    unicode_filenames: bool = True,
+) -> dict[str, str]:
+    """Structured fields for ``TitleKind.EXTRA`` / ``TitleKind.CLIP``."""
+    fields = title_fields(title, separator=separator, unicode_filenames=unicode_filenames)
+    if not fields["season_episode"] and title.season is not None and int(title.season) > 0:
+        fields["season_episode"] = f"S{int(title.season):02d}"
+    raw_base = str(title.name or "").strip()
+    raw_ep = str(title.episode_name or "").strip()
+    if raw_base and raw_ep:
+        if raw_ep.casefold() == raw_base.casefold():
+            fields["episode_name"] = ""
+        elif raw_ep.casefold().startswith(raw_base.casefold()):
+            tail = raw_ep[len(raw_base):]
+            stripped = re.sub(r"^\s*[:.\-–—|·/\\]+\s*", "", tail)
+            if stripped != tail:
+                fields["episode_name"] = _styled_part(stripped, separator, unicode_filenames=unicode_filenames)
+    return fields
 
 
 def sports_fields(
@@ -545,6 +569,33 @@ def save_name_for(
             year=title.year,
             episode_name=title.episode_name,
             air_date=getattr(title, "air_date", None),
+            separator=section_separator,
+            unicode_filenames=unicode_filenames,
+        )
+
+    if title.kind in (TitleKind.EXTRA, TitleKind.CLIP):
+        extra = extra_fields(title, separator=word_separator, unicode_filenames=unicode_filenames)
+        has_extra_detail = bool(extra["episode_name"] or extra["season_episode"])
+        wanted_extra = str(tpl.get("extra") or "").strip()
+        if wanted_extra and (has_extra_detail or wanted_extra != TITLE_TEMPLATES["extra"]):
+            rendered = template.render(_styled_template(wanted_extra, section_separator), extra)
+            if rendered:
+                return rendered
+        if has_extra_detail:
+            rendered = template.render(
+                _styled_template(TITLE_TEMPLATES["extra"], section_separator),
+                extra,
+            )
+            if rendered:
+                return rendered
+        wanted_movie = str(tpl.get("movie") or "").strip()
+        if wanted_movie:
+            rendered = template.render(_styled_template(wanted_movie, section_separator), extra)
+            if rendered:
+                return rendered
+        return format_title(
+            title.name,
+            year=title.year,
             separator=section_separator,
             unicode_filenames=unicode_filenames,
         )

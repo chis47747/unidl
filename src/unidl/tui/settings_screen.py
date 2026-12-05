@@ -1027,6 +1027,7 @@ class _TitleDelayEditor(_Editor):
 TEMPLATE_FIELDS = {
     "name_template_episode": naming.TITLE_FIELDS,
     "name_template_movie": naming.TITLE_FIELDS,
+    "name_template_extra": naming.TITLE_FIELDS,
     "name_template_sports": naming.SPORTS_FIELDS,
     "name_template_live": naming.LIVE_FIELDS,
     "release_template": naming.RELEASE_FIELDS,

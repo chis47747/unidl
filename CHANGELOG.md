@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.8.4] - 2026-12-05
+
+### Live recording
+
+- Added a live recording container setting for TS, MKV, or MP4, independent of the VOD container setting.
+- Finalized live MP4 without re-encoding on a normal stop and preserved the intermediate MKV if finalization failed.
+- Kept compatible subtitles as sidecar files when the live container could not embed them, and respected separate-track output when starting live pipe mux.
+
+### Naming and metadata
+
+- Added a dedicated naming template and preview for extras and clips, preserving season information and avoiding repeated title prefixes.
+- Kept episode and extra details in import labels and used the full extra or event title in NFO metadata.
+
 ## [2.8.3] - 2026-12-05
 
 ### Transfers and notifications

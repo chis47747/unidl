@@ -107,6 +107,12 @@ _NAMING_ROWS = (
         "Fields: title, year and episode_name.",
     ),
     StorageRow(
+        "name_template_extra",
+        "Extras / Clips file name",
+        "template",
+        "Fields: title, year, season, episode, season_episode, episode_name, air_date and edition.",
+    ),
+    StorageRow(
         "name_template_sports",
         "Sports / Event file name",
         "template",
@@ -180,6 +186,7 @@ _ADVANCED_ROWS = (
 _TEMPLATE_FIELDS = {
     "name_template_episode": naming.TITLE_FIELDS,
     "name_template_movie": naming.TITLE_FIELDS,
+    "name_template_extra": naming.TITLE_FIELDS,
     "name_template_sports": naming.SPORTS_FIELDS,
     "name_template_live": naming.LIVE_FIELDS,
     "release_template": naming.RELEASE_FIELDS,
@@ -826,6 +833,7 @@ class StorageManagerScreen(Screen[None]):
             for key in (
                 "name_template_episode",
                 "name_template_movie",
+                "name_template_extra",
                 "name_template_sports",
                 "sports_folder_template",
                 "name_template_live",
@@ -849,6 +857,7 @@ class StorageManagerScreen(Screen[None]):
         templates = {
             "episode": values["name_template_episode"],
             "movie": values["name_template_movie"],
+            "extra": values["name_template_extra"],
             "sports": values["name_template_sports"],
             "live": values["name_template_live"],
             "style": values["filename_style"],
@@ -904,6 +913,35 @@ class StorageManagerScreen(Screen[None]):
         episode_line = f"[$dim]{tr('storage.preview.episode')}[/]  {visual_markup(episode + suffix)}"
         film_line = f"[$dim]{tr('storage.preview.film')}[/]     {visual_markup(movie + suffix)}"
         folder_line = f"[$dim]{tr('storage.preview.folder')}[/]  {visual_markup(folder)}"
+        if focus_key == "name_template_extra":
+            movie_extra = naming.save_name_for(
+                Title(
+                    "example-extra-movie",
+                    TitleKind.EXTRA,
+                    "Example Movie",
+                    year="2026",
+                    episode_name="Behind the Scenes",
+                ),
+                templates,
+            )
+            season_extra = naming.save_name_for(
+                Title(
+                    "example-extra-season",
+                    TitleKind.EXTRA,
+                    "Example Show",
+                    year="2026",
+                    season=2,
+                    episode_name="Deleted Scenes",
+                ),
+                templates,
+            )
+            extra_movie_line = (
+                f"[$dim]{tr('storage.preview.extra_movie', default='Extra')}[/]    {visual_markup(movie_extra)}"
+            )
+            extra_season_line = (
+                f"[$dim]{tr('storage.preview.extra_season', default='Season')}[/]   {visual_markup(season_extra)}"
+            )
+            return f"{extra_movie_line}\n{extra_season_line}\n{film_line}"
         if focus_key in {"name_template_sports", "sports_folder_template"}:
             sports_title = Title(
                 "example-event",
