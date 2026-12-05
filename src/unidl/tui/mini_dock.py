@@ -217,7 +217,7 @@ class MiniDownloadDock(Vertical):
         with Horizontal(id="mini-dock-head"):
             yield Static("", id="mini-dock-title")
             yield _DockButton("‹", "prev", id="mini-dock-prev", classes="mini-dock-nav")
-            yield Static("", id="mini-dock-count")
+            yield _DockButton("", "overview", id="mini-dock-count")
             yield _DockButton("›", "next", id="mini-dock-next", classes="mini-dock-nav")
             yield _DockButton("—", "fold", id="mini-dock-fold")
             yield _DockButton("↗", "restore", id="mini-dock-restore")
@@ -280,6 +280,11 @@ class MiniDownloadDock(Vertical):
             self.app._mini_dock_index = (idx + 1) % len(items)
             self._stop_armed = None
             self.refresh_dock(force=True)
+            return
+        if action == "overview":
+            opener = getattr(self.app, "action_open_transfers", None)
+            if callable(opener):
+                opener(initial_tab="tab-active")
             return
         if action == "fold":
             self.app._mini_dock_collapsed = not bool(getattr(self.app, "_mini_dock_collapsed", False))

@@ -17,7 +17,6 @@ Radar, JustWatch search & availability):
 
 from __future__ import annotations
 
-import hashlib
 import os
 import threading
 import time
@@ -36,6 +35,7 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from ..core.i18n import cell_width, tr
+from ..core.poster_cache import POSTER_DISK_TTL_SECONDS, poster_disk_path, read_cached_poster
 from ..core.secureio import FILE_MODE, atomic_write_bytes, private_directory
 from .audio import (
     _contain_dimensions,
@@ -67,7 +67,6 @@ POSTER_DEBOUNCE_SECONDS = 0.15
 POSTER_RAM_CACHE_LIMIT = 32
 POSTER_DISK_CACHE_LIMIT = 200
 POSTER_DISK_CACHE_MAX_BYTES = 25 * 1024 * 1024
-POSTER_DISK_TTL_SECONDS = 7 * 24 * 3600
 
 
 def normalize_poster_preview(value: object) -> str:
@@ -233,10 +232,6 @@ class PosterCache:
         with self._lock:
             self._disk_dir = Path(cache_dir) if cache_dir is not None else None
 
-    @staticmethod
-    def _key(url: str) -> str:
-        return hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
-
     def get_ram(self, url: str) -> Image.Image | None:
         url = str(url or "").strip()
         if not url:
@@ -259,20 +254,12 @@ class PosterCache:
             base = self._disk_dir
         if base is None:
             return None
-        return base / f"{self._key(url)}.img"
+        return poster_disk_path(base, url)
 
     def get_disk_bytes(self, url: str) -> bytes | None:
-        path = self._disk_path(url)
-        if path is None or not path.is_file():
-            return None
-        try:
-            stat = path.stat()
-            if (time.time() - stat.st_mtime) > POSTER_DISK_TTL_SECONDS:
-                path.unlink(missing_ok=True)
-                return None
-            return path.read_bytes()
-        except OSError:
-            return None
+        with self._lock:
+            base = self._disk_dir
+        return read_cached_poster(base, url) if base is not None else None
 
     def put_disk_bytes(self, url: str, data: bytes) -> None:
         path = self._disk_path(url)

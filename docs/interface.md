@@ -242,21 +242,39 @@ internally, `False` means pop. Service flows do not need to know any of this -
 | `enter` | confirm |
 | `space` | toggle, in a multi-select |
 | `a` / `n` / `i` | select all / clear / invert selection |
+| `[` / `]` | jump to previous / next media group in the track picker (Video / Audio / Subtitle) |
 | `Tab` | focus the filter bar in a multi-select (supports text or expressions like `S02`, `S01E05-S02E03`, `3-8,-5`, `13-`, `all`) |
 | digits | jump to that number |
 | `home` / `end` | first / last |
+| `ctrl+e` | on Home or Beta Home, pin / unpin the highlighted service (`★ Pinned` section at top) |
+| `ctrl+j` | restore a single background download or open **Transfers & history** |
+| `P` | inside a service or on the download screen, open **Track presets** |
+| `L` | on an active download, cycle live speed limit (`Unlimited` / `20` / `10` / `5` / `2 MB/s`) |
+| `o` / `c` / `m` | after a download finishes, open folder / copy path / inspect `ffprobe` **Media info** |
 | `ctrl+r` | on Home with Debug enabled, reload the explicitly selected service code |
 
 Multi-selects arrive with the automatic choice already ticked, so `enter`
 accepts it. That is how the track picker starts on whatever the track settings
-resolved to. The top-right hint shows both the selected count and compact spans
-(for example `Selected 2 / 27  #2, #4`).
+resolved to. The top-right hint shows both the selected count, compact spans,
+and estimated total size (for example `Selected 1 video · 1 audio · 2 sub (≈ 4.2 GB) / 27`),
+while key track specs (`Dolby Vision`, `HDR10+`, `Atmos`, `FLAC`, `Forced`, `SDH`)
+are semantically highlighted.
 
 ## Command palette and shortcuts reference
 
 - `ctrl+p` opens a searchable command palette covering global actions
-  (including **Scheduled downloads**, **Add keys**, **Settings**, **Theme**,
-  and **Shortcuts**) and every registered service.
+  (including **Transfers & history**, **Remote notifications**, **Scheduled
+  downloads**, **Add keys**, **Settings**, **Theme**, and **Shortcuts**) and
+  every registered service.
+- `ctrl+j` (or the Home `tasks` chip, Beta Home `/tasks` & `/history`, or
+  clicking `1/N` on the floating PiP dock) opens **Transfers & history**, with
+  live **Active** background downloads and persistent **History**
+  (`transfers.json`) offering search, **Open folder** (`o`), **Copy path** (`c`),
+  and `ffprobe` **Media info** (`m`).
+- Error cards automatically surface up to two high-confidence **quick-fix**
+  buttons (such as **Extract Firefox cookies**, **Install tools**, **Proxy & IP
+  check**, **Choose CDM**, or **Disk & cache cleanup**) directly below the error
+  summary.
 - `?` opens the keyboard shortcuts reference modal scoped to the current
   context.
 - On Settings screens, `m` toggles the **Modified only** filter to inspect

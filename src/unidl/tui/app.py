@@ -323,6 +323,7 @@ class UnidlApp(App):
             "Settings",
             show=False,
         ),
+        Binding("ctrl+j", "open_transfers_quick", "Transfers", show=False),
         Binding("question_mark", "show_shortcuts", "Shortcuts", show=False),
         Binding("f1", "show_shortcuts_force", "Shortcuts", show=False),
     ]
@@ -342,6 +343,11 @@ class UnidlApp(App):
         self.vaults = vaults.build(self.config, local=self.vault)
         self.schedule_store = scheduler.ScheduleStore(
             scheduler.schedule_store_path(self.config.paths.home)
+        )
+        from ..core import transfer_history
+
+        self.transfer_store = transfer_history.TransferHistoryStore(
+            transfer_history.transfer_history_path(self.config.paths.home)
         )
         self._scheduler_running = False
         self._scheduler_active_job_id: str | None = None
@@ -704,6 +710,39 @@ class UnidlApp(App):
             return
         self.settings_store.put(service_catalog.GLOBAL_SCOPE, RECENT_SERVICES_KEY, updated)
         self.settings_store.save()
+
+    def pinned_service_ids(self) -> tuple[str, ...]:
+        """User-pinned favorite service IDs, in pinned order."""
+        raw = self.settings_store.values_for(service_catalog.GLOBAL_SCOPE).get("pinned_services")
+        if not isinstance(raw, list):
+            return ()
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            sid = str(item or "").strip().lower()
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append(sid)
+        return tuple(out)
+
+    def is_service_pinned(self, service_id: str) -> bool:
+        return str(service_id or "").strip().lower() in set(self.pinned_service_ids())
+
+    def toggle_pin_service(self, service_or_id: object) -> bool:
+        """Toggle pin state for a service; returns True if now pinned, False if unpinned."""
+        sid = str(getattr(service_or_id, "ID", service_or_id) or "").strip().lower()
+        if not sid:
+            return False
+        existing = list(self.pinned_service_ids())
+        if sid in existing:
+            updated = [item for item in existing if item != sid]
+            pinned = False
+        else:
+            updated = [*existing, sid]
+            pinned = True
+        self.settings_store.put(service_catalog.GLOBAL_SCOPE, "pinned_services", updated)
+        self.settings_store.save()
+        return pinned
 
     def _sync_registry_state(self) -> None:
         """Keep headless/test registry replacements usable without persistence churn.
@@ -1330,6 +1369,13 @@ class UnidlApp(App):
                 dock.display = False
             return
 
+        from .transfers_screen import TransfersScreen
+
+        if isinstance(current, TransfersScreen):
+            for dock in list(current.query("#mini-download-dock")):
+                dock.display = False
+            return
+
         existing = list(current.query("#mini-download-dock"))
         if existing:
             existing[0].refresh_dock(force=True)
@@ -1414,6 +1460,47 @@ class UnidlApp(App):
             return
         self.push_screen(ScheduleManagerScreen(initial_tab=initial_tab, focus_job_id=focus_job_id))
         self.call_after_refresh(self.sync_mini_dock)
+
+    def action_open_transfers(self, *, initial_tab: str = "tab-active") -> None:
+        """Open the unified Transfers & History screen."""
+        from .transfers_screen import TransfersScreen
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        if isinstance(self.screen, TransfersScreen):
+            self.screen.action_switch_tab(initial_tab)
+            return
+        if any(isinstance(screen, TransfersScreen) for screen in self.screen_stack):
+            return
+        self.push_screen(TransfersScreen(initial_tab=initial_tab))
+        self.call_after_refresh(self.sync_mini_dock)
+
+    def action_open_notifications(self) -> None:
+        """Open the Remote Notifications settings screen."""
+        from .notification_manager import NotificationManagerScreen
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        if isinstance(self.screen, NotificationManagerScreen):
+            return
+        self.push_screen(NotificationManagerScreen(self.globals))
+
+    def action_open_transfers_quick(self) -> None:
+        """Global ``ctrl+j`` shortcut: jump straight to the single background task, or open Transfers."""
+        from .download_screen import DownloadScreen
+        from .mini_dock import ScheduledDockItem
+
+        if isinstance(self.screen, ModalScreen):
+            return
+        items = self.dock_items
+        if len(items) == 1 and not isinstance(self.screen, DownloadScreen):
+            only = items[0]
+            if isinstance(only, ScheduledDockItem):
+                self.open_scheduled_dock_item(only)
+            else:
+                self.restore_minimized_session(only)
+            return
+        self.action_open_transfers(initial_tab="tab-active" if items else "tab-history")
 
     def open_schedule_editor(
         self,

@@ -15,6 +15,7 @@ from typing import Any
 class TitleKind(str, Enum):
     MOVIE = "movie"
     EPISODE = "episode"
+    EVENT = "event"
     EXTRA = "extra"
     CLIP = "clip"
     CHANNEL = "channel"
@@ -52,6 +53,8 @@ class Title:
     season: int | None = None
     episode: int | None = None
     episode_name: str | None = None
+    #: Optional sports league / competition / event series name (e.g. ``"F1"``, ``"NBA"``).
+    league: str | None = None
     #: ISO broadcast/air date (e.g. ``"2026-11-26"``) for daily, news, or
     #: sports episodes that have no season/episode numbering.
     air_date: str | None = None
@@ -121,6 +124,11 @@ class Title:
         if self.kind is TitleKind.PROGRAM:
             when = self.starts_at.strftime("%H:%M") if self.starts_at else ""
             return f"{when} {self.name}".strip()
+        if self.kind is TitleKind.EVENT:
+            parts = [p for p in (self.league, self.name, self.episode_name) if p]
+            if len(parts) >= 2 and self.league and self.name.casefold().startswith(self.league.casefold()):
+                parts = parts[1:]
+            return " · ".join(parts) if parts else self.name
         if self.kind is TitleKind.MOVIE and self.year:
             return f"{self.name} ({self.year})"
         return self.episode_name or self.name

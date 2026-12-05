@@ -1569,6 +1569,7 @@ def _deliver_playback(
             _stage("downloading")
             if cancel is not None and cancel.is_set():
                 raise ScheduleCancelled("Stopped by user.")
+            engine._transfer_source = "scheduled"
             result = engine.run(
                 playback,
                 settings,
@@ -2004,6 +2005,37 @@ def execute_scheduled_job(
     )
     if store is not None and not dry_run:
         store.append_history(record)
+
+    if not dry_run and status in {"done", "failed", "needs_auth", "waiting_release"}:
+        try:
+            from .notifications import NotificationEvent, send_notification
+            from .settings import SettingsStore
+
+            notif_store = SettingsStore(config.paths.home / "settings.json")
+            title_prefix = {
+                "done": "Scheduled download complete",
+                "failed": "Scheduled download failed",
+                "needs_auth": "Sign-in required (scheduled job)",
+                "waiting_release": "Waiting for release",
+            }.get(status, "Scheduled job update")
+            send_notification(
+                notif_store,
+                NotificationEvent(
+                    kind=status,
+                    title=f"{title_prefix}: {job.name or job.target}",
+                    message=record.summary,
+                    service=job.service_id,
+                    status=status,
+                    details={
+                        "Service": job.service_id,
+                        "Job": job.name or job.id,
+                        "Status": status,
+                    },
+                ),
+                async_dispatch=True,
+            )
+        except Exception:
+            pass
 
     return JobExecutionResult(
         job=job,

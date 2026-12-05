@@ -160,7 +160,8 @@ unidl schedule host uninstall
 |---|---|---|
 | `<paths.home>/schedules.json` | 保存定时任务、追更台账与执行历史（原子写入）。 | `0600` |
 | `<paths.home>/schedules.lock` | 跨进程执行锁，防止任务重叠运行。 | 私有 |
-| `<paths.home>/settings.json` | 持久化保存 `upcoming_sources`、`tmdb_api_key`、`poster_preview` 与地区设置。 | `0600` |
+| `<paths.home>/transfers.json` | 与手动下载共享的持久化传输历史记录（`ctrl+j`）。 | `0600` |
+| `<paths.home>/settings.json` | 持久化保存 `upcoming_sources`、`tmdb_api_key`、`poster_preview`、远程通知通道与地区设置。 | `0600` |
 | `<paths.cache>/posters/` | 海报预览的有界缩略图缓存（保留 7 天 / 上限 25 MB）。 | `0600` |
 
-存入执行历史及通过 `ctrl+y` 复制的日志会自动脱敏，避免 Bearer Token、Cookie 和 API 密钥写入磁盘或剪贴板。
+在 **设置 → 远程推送通知** 配置通道后，定时任务的完成、失败、`needs_auth` 与 `waiting_release` 均可自动发送远程推送（Telegram、Discord、Bark、ntfy 或 HTTPS Webhook）。存入执行历史及通过 `ctrl+y` 复制的日志会自动脱敏，避免 Bearer Token、Cookie 和 API 密钥写入磁盘或剪贴板。

@@ -27,6 +27,7 @@ SETTINGS_GROUPS = {
             "check_segments_count", "verify_content_keys", "keep_temp",
             "keep_failed_intermediates", "delete_temp_after_done", "auto_subtitle_fix",
             "probe_hdr_metadata", "generate_dv_from_hdr10p", "normalize_vui",
+            "write_media_nfo", "save_media_artwork", "disk_warn_gb",
             "post_download_hook", "post_download_hook_on_failure",
             "live_real_time_merge", "live_keep_segments", "live_pipe_mux",
         ),
@@ -113,14 +114,16 @@ class SettingsGroupScreen(Screen[None]):
         self._fit_help()
 
     def _fit_help(self) -> None:
-        """Reserve enough rows for wrapped setting help at the current size."""
+        """Keep the help banner compact and balanced so short descriptions never leave a wide void."""
 
         found = self.query("#settings-group-help")
         if not found:
             return
-        # Keep at least one row for the list; the list itself remains scrollable
-        # when a narrow terminal needs more room for prose.
-        found.first(Static).styles.max_height = max(2, min(12, self.app.size.height - 5))
+        # Cap to 3 rows (2 lines of prose + 1 clean bottom gap) on normal
+        # windows and 2 rows on short terminals; overflow-y: auto lets rare
+        # longer help text scroll without pushing the option list halfway down.
+        height = self.size.height or self.app.size.height
+        found.first(Static).styles.max_height = 2 if height < 22 else 3
 
     def relocalize(self) -> None:
         for chrome in self.query(Chrome):
@@ -221,13 +224,13 @@ class SettingsGroupScreen(Screen[None]):
         text = setting_help(spec) or fallback
         if spec.key == "poster_preview" and self._poster_cap_line:
             return (
-                f"[$muted]{escape_markup(text)}[/]\n"
-                f"[$accent]{escape_markup(self._poster_cap_line)}[/]"
+                f"[$accent]{escape_markup(self._poster_cap_line)}[/]\n"
+                f"[$muted]{escape_markup(text)}[/]"
             )
         if spec.key == "decrypter" and self._rust_crypto_cap_line:
             return (
-                f"[$muted]{escape_markup(text)}[/]\n"
-                f"[$accent]{escape_markup(self._rust_crypto_cap_line)}[/]"
+                f"[$accent]{escape_markup(self._rust_crypto_cap_line)}[/]\n"
+                f"[$muted]{escape_markup(text)}[/]"
             )
         return f"[$muted]{escape_markup(text)}[/]"
 

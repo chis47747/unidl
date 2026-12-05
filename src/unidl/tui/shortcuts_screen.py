@@ -19,6 +19,7 @@ _KEY_DISPLAY = {
     "ctrl+d": "^d",
     "ctrl+e": "^e",
     "ctrl+f": "^f",
+    "ctrl+j": "^j",
     "ctrl+l": "^l",
     "ctrl+n": "^n",
     "ctrl+p": "^p",
@@ -42,7 +43,7 @@ _KEY_DISPLAY = {
     "right": "→",
 }
 
-_GLOBAL_KEYS = frozenset({"^p", "^f", "^s", "^b", "^t", "^q", "esc", "?", "f1"})
+_GLOBAL_KEYS = frozenset({"^p", "^f", "^s", "^b", "^j", "^t", "^q", "esc", "?", "f1"})
 
 
 def _format_binding_key(raw: str) -> str:
@@ -114,6 +115,7 @@ def _global_shortcuts() -> list[tuple[str, str]]:
         ("^f", tr("shortcuts.global.search")),
         ("^s", tr("shortcuts.global.settings")),
         ("^b", tr("shortcuts.global.back")),
+        ("^j", tr("shortcuts.global.transfers", default="Background downloads / Transfers")),
         ("^t", tr("shortcuts.global.theme")),
         ("? / F1", tr("shortcuts.global.help")),
         ("esc / ^q", tr("shortcuts.global.quit")),
@@ -132,6 +134,7 @@ def _slash_commands() -> list[tuple[str, str]]:
         ("/addkeys", tr("beta.mode.add_keys")),
         ("/settings", tr("beta.mode.settings")),
         ("/schedule", tr("schedule.title", default="Scheduled downloads")),
+        ("/tasks", tr("transfers.title", default="Transfers & history")),
         ("/catalog", tr("beta.mode.catalog")),
     ]
 

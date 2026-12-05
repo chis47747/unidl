@@ -30,12 +30,24 @@ class UnidlCommands(Provider):
                 ("schedule", "timer", "upcoming", "radar", "cron", "launchd"),
             ),
             (
+                tr("palette.transfers", default="Transfers & history"),
+                tr("palette.transfers_help", default="View active background downloads, transfer history, and media info"),
+                app.action_open_transfers,
+                ("tasks", "transfers", "history", "downloads", "active", "ctrl+j"),
+            ),
+            (
                 tr("palette.add_keys"),
                 tr("palette.add_keys_help"),
                 app.action_add_keys,
                 (),
             ),
             (tr("palette.settings"), tr("palette.settings_help"), app.action_global_settings, ()),
+            (
+                tr("notifications.title", default="Remote notifications"),
+                tr("notifications.palette_help", default="Configure Telegram, Discord, Bark, ntfy, and webhook alerts"),
+                app.action_open_notifications,
+                ("notify", "notifications", "telegram", "discord", "bark", "ntfy", "webhook"),
+            ),
             (
                 tr("palette.shortcuts"),
                 tr("palette.shortcuts_help"),

@@ -123,6 +123,7 @@ def _title_document(title: Title) -> dict[str, Any]:
         "series_year",
         "season",
         "episode",
+        "league",
         "episode_name",
         "air_date",
         "edition",
@@ -164,6 +165,7 @@ def _title_from(document: Any) -> Title:
     for name in (
         "year",
         "series_year",
+        "league",
         "episode_name",
         "air_date",
         "edition",

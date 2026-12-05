@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from textual.app import ComposeResult
@@ -24,7 +25,13 @@ from textual.widgets.option_list import Option
 
 from ..core import naming, service_catalog, template
 from ..core.i18n import cell_width, phrase, tr
-from ..core.output_paths import finished_download_root, render_episode_folder, validate_episode_folder_template
+from ..core.output_paths import (
+    finished_download_root,
+    render_episode_folder,
+    render_sports_folder,
+    validate_episode_folder_template,
+    validate_sports_folder_template,
+)
 from ..core.settings import Settings
 from ..core.terminal_cells import fit_middle
 from .bidi import escape_markup, visual_markup
@@ -100,10 +107,35 @@ _NAMING_ROWS = (
         "Fields: title, year and episode_name.",
     ),
     StorageRow(
+        "name_template_sports",
+        "Sports / Event file name",
+        "template",
+        "Fields: league, date, year, title, session, round, season_episode, edition and service.",
+    ),
+    StorageRow(
+        "sports_folder_template",
+        "Sports folder layout",
+        "folder-template",
+        "Empty keeps the flat layout. Examples: {league}/{year}. "
+        "Fields: league, year, date, title, season and service.",
+    ),
+    StorageRow(
+        "name_template_live",
+        "Live recording file name",
+        "template",
+        "Fields: channel, title, date, time, time_sec, datetime, mode and service.",
+    ),
+    StorageRow(
+        "live_release_suffix",
+        "Live technical suffix",
+        "bool",
+        "Append quality, fps, audio, and video release tags to live recordings using LIVE or DVR as source.",
+    ),
+    StorageRow(
         "release_template",
         "Release suffix",
         "template",
-        "Fields: quality, platform, source, audio/audio_full, atmos, video, range and tag.",
+        "Fields: quality, fps, platform, source, audio/audio_full, atmos, video, range and tag.",
     ),
     StorageRow(
         "release_tag",
@@ -148,10 +180,44 @@ _ADVANCED_ROWS = (
 _TEMPLATE_FIELDS = {
     "name_template_episode": naming.TITLE_FIELDS,
     "name_template_movie": naming.TITLE_FIELDS,
+    "name_template_sports": naming.SPORTS_FIELDS,
+    "name_template_live": naming.LIVE_FIELDS,
     "release_template": naming.RELEASE_FIELDS,
 }
 
-STORAGE_TABS = {"output": _OUTPUT_ROWS, "naming": _NAMING_ROWS, "advanced": _ADVANCED_ROWS}
+_DISK_ROWS = (
+    StorageRow(
+        "disk_downloads",
+        "Downloads disk space",
+        "disk-info",
+        "Live free and used space on the filesystem backing your downloads folder.",
+    ),
+    StorageRow(
+        "disk_temp",
+        "Temporary disk space",
+        "disk-info",
+        "Live free and used space on the filesystem backing segment scratch files.",
+    ),
+    StorageRow(
+        "clean_temp",
+        "Clean stale temp files",
+        "disk-action",
+        "Remove leftover resume/segment scratch files in temp (skips active downloads).",
+    ),
+    StorageRow(
+        "clean_posters",
+        "Clear poster cache",
+        "disk-action",
+        "Remove cached poster thumbnails under cache/posters.",
+    ),
+)
+
+STORAGE_TABS = {
+    "output": _OUTPUT_ROWS,
+    "naming": _NAMING_ROWS,
+    "advanced": _ADVANCED_ROWS,
+    "disk": _DISK_ROWS,
+}
 
 
 class _StorageEditor(ModalScreen[str | None]):
@@ -283,10 +349,10 @@ class StorageManagerScreen(Screen[None]):
         Binding("r", "reset", "Use default", show=True),
     ]
 
-    def __init__(self, globals_scope: Settings) -> None:
+    def __init__(self, globals_scope: Settings, *, initial_tab: str = "output") -> None:
         super().__init__()
         self.globals = globals_scope
-        self._tab = "output"
+        self._tab = initial_tab if initial_tab in STORAGE_TABS else "output"
         self._rows: list[StorageRow | None] = []
 
     def compose(self) -> ComposeResult:
@@ -296,6 +362,7 @@ class StorageManagerScreen(Screen[None]):
             Tab(tr("storage.tab.output"), id="storage-tab-output"),
             Tab(tr("storage.tab.naming"), id="storage-tab-naming"),
             Tab(tr("storage.tab.advanced"), id="storage-tab-advanced"),
+            Tab(tr("storage.tab.disk", default="Disk & cache"), id="storage-tab-disk"),
             id="storage-tabs",
         )
         yield Static("", id="storage-manager-help")
@@ -307,6 +374,7 @@ class StorageManagerScreen(Screen[None]):
         yield KeyBar(("enter", "edit"), ("r", "use default"), ("^b", "back"), ("esc", "quit"))
 
     def on_mount(self) -> None:
+        self.query_one("#storage-tabs", Tabs).active = f"storage-tab-{self._tab}"
         self.rebuild()
         self.call_after_refresh(self.rebuild)
         self.query_one("#storage-list", OptionList).focus()
@@ -326,6 +394,8 @@ class StorageManagerScreen(Screen[None]):
                     index for index, row in enumerate(self._rows) if row.key == key
                 )
                 self.query_one("#storage-list", OptionList).scroll_to_highlight()
+                if tab == "naming":
+                    self.query_one("#storage-preview", Static).update(self._name_preview(focus_key=key))
                 return
 
     def relocalize(self) -> None:
@@ -334,6 +404,7 @@ class StorageManagerScreen(Screen[None]):
         self.query_one("#storage-tab-output", Tab).label = tr("storage.tab.output")
         self.query_one("#storage-tab-naming", Tab).label = tr("storage.tab.naming")
         self.query_one("#storage-tab-advanced", Tab).label = tr("storage.tab.advanced")
+        self.query_one("#storage-tab-disk", Tab).label = tr("storage.tab.disk", default="Disk & cache")
         self.rebuild()
 
     def _tab_rows(self) -> tuple[StorageRow, ...]:
@@ -351,6 +422,7 @@ class StorageManagerScreen(Screen[None]):
             "output": f"[$muted]{tr('storage.help.output')}[/]",
             "naming": f"[$muted]{tr('storage.help.naming')}[/]",
             "advanced": f"[$muted]{tr('storage.help.advanced')}[/]",
+            "disk": f"[$muted]{tr('storage.help.disk', default='Inspect free disk space and safely clear stale temp or poster cache files.')}[/]",
         }
         self.query_one("#storage-manager-help", Static).update(
             stable_help(help_by_tab.get(self._tab, help_by_tab["output"]), help_by_tab.values())
@@ -359,20 +431,22 @@ class StorageManagerScreen(Screen[None]):
             "output": tr("storage.tab.output"),
             "naming": tr("storage.tab.naming"),
             "advanced": tr("storage.tab.advanced"),
+            "disk": tr("storage.tab.disk", default="Disk & cache"),
         }[self._tab]
         self.query_one("#crumbs-pill", Static).update(
             f"[$dim]{tr('storage.entries', tab=tab_label, count=len(rows))}[/]"
         )
 
-        preview = self.query_one("#storage-preview", Static)
-        preview.display = self._tab == "naming"
-        if preview.display:
-            preview.update(self._name_preview())
-
         for row in rows:
             option_list.add_option(Option(self._row_markup(row)))
         target = next((index for index, row in enumerate(rows) if row.key == wanted), 0)
         option_list.highlighted = target
+
+        preview = self.query_one("#storage-preview", Static)
+        preview.display = self._tab == "naming"
+        if preview.display:
+            focus_key = rows[target].key if rows else ""
+            preview.update(self._name_preview(focus_key=focus_key))
         self.query_one(KeyBar).render_pairs(
             *([("enter", "open the folder")] if self._tab == "advanced"
               else [("enter", "edit"), ("r", "use default")]),
@@ -450,7 +524,40 @@ class StorageManagerScreen(Screen[None]):
         if row.kind in {"template", "folder-template", "tag"}:
             value = str(self.globals.get(row.key) or "")
             return value or tr("value.none"), tr("storage.source.settings")
+        if row.kind == "disk-info":
+            from ..core.disk_guard import inspect_disk_space
+
+            warn_gb = float(self.globals.get("disk_warn_gb") or 5)
+            target = (
+                Path(str(self.globals.get("download_dir") or "").strip()).expanduser()
+                if row.key == "disk_downloads" and str(self.globals.get("download_dir") or "").strip()
+                else (self.app.config.paths.downloads if row.key == "disk_downloads" else self.app.config.paths.temp)
+            )
+            status = inspect_disk_space(target, warn_gb=warn_gb)
+            if status is None:
+                return tr("value.none"), tr("storage.read_only")
+            tag = tr("storage.disk.low", default="low") if status.low else tr("storage.disk.ok", default="ok")
+            return status.summary(), tag
+        if row.kind == "disk-action":
+            from ..core.disk_guard import scan_poster_cache, scan_stale_temp
+            from ..core.transfer_history import format_size_bytes
+
+            if row.key == "clean_temp":
+                entries = scan_stale_temp(self.app.config.paths.temp, active_paths=self._active_temp_paths())
+                total = sum(e.size_bytes for e in entries)
+                size_str = format_size_bytes(total) or "0 B"
+                return f"{len(entries)} item(s) · {size_str}", tr("storage.disk.action", default="Enter to clean")
+            count, total = scan_poster_cache(self.app.config.paths.cache)
+            size_str = format_size_bytes(total) or "0 B"
+            return f"{count} file(s) · {size_str}", tr("storage.disk.action", default="Enter to clean")
         return str(self._advanced_path(row)), tr("storage.read_only")
+
+    def _active_temp_paths(self) -> list[Path]:
+        active: list[Path] = []
+        if getattr(self.app, "has_active_session", lambda: False)() or getattr(self.app, "dock_items", ()):
+            # Protect entire temp folder while any download session is live so we never race a running transfer.
+            active.append(Path(self.app.config.paths.temp))
+        return active
 
     def _advanced_path(self, row: StorageRow) -> Path:
         if row.key == "services":
@@ -486,6 +593,17 @@ class StorageManagerScreen(Screen[None]):
         self._tab = str(event.tab.id or "storage-tab-output").removeprefix("storage-tab-")
         self.rebuild()
 
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        event.stop()
+        if self._tab != "naming":
+            return
+        index = event.option_index
+        if index is None or index < 0 or index >= len(self._rows):
+            return
+        row = self._rows[index]
+        if row is not None:
+            self.query_one("#storage-preview", Static).update(self._name_preview(focus_key=row.key))
+
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
         self.action_activate()
@@ -493,6 +611,48 @@ class StorageManagerScreen(Screen[None]):
     def action_activate(self) -> None:
         row = self._selected()
         if row is None:
+            return
+        if row.kind == "disk-info":
+            target = (
+                Path(str(self.globals.get("download_dir") or "").strip()).expanduser()
+                if row.key == "disk_downloads" and str(self.globals.get("download_dir") or "").strip()
+                else (self.app.config.paths.downloads if row.key == "disk_downloads" else self.app.config.paths.temp)
+            )
+            if target.is_dir():
+                self.app.open_path(target)
+            return
+        if row.kind == "disk-action":
+            from ..core.disk_guard import (
+                clean_stale_entries,
+                clear_poster_cache,
+                scan_stale_temp,
+            )
+            from ..core.transfer_history import format_size_bytes
+
+            if row.key == "clean_temp":
+                active = self._active_temp_paths()
+                if active:
+                    self.notify(
+                        tr("storage.disk.busy", default="Active downloads are running; skipping temp cleanup."),
+                        severity="warning",
+                        timeout=4,
+                    )
+                    return
+                entries = scan_stale_temp(self.app.config.paths.temp)
+                removed, freed = clean_stale_entries(entries, root_dir=self.app.config.paths.temp)
+                freed_s = format_size_bytes(freed) or "0 B"
+                self.notify(
+                    tr("storage.disk.cleaned", count=removed, size=freed_s, default=f"Removed {removed} item(s), freed {freed_s}."),
+                    timeout=3,
+                )
+            elif row.key == "clean_posters":
+                removed, freed = clear_poster_cache(self.app.config.paths.cache)
+                freed_s = format_size_bytes(freed) or "0 B"
+                self.notify(
+                    tr("storage.disk.cleaned", count=removed, size=freed_s, default=f"Removed {removed} item(s), freed {freed_s}."),
+                    timeout=3,
+                )
+            self.rebuild()
             return
         if not row.editable:
             self._open_advanced(row)
@@ -523,12 +683,18 @@ class StorageManagerScreen(Screen[None]):
             finished,
         )
 
+    @staticmethod
+    def _validate_folder_template(row: StorageRow, text: str) -> list[str]:
+        if row.key == "sports_folder_template":
+            return validate_sports_folder_template(text)
+        return validate_episode_folder_template(text)
+
     def _validate_value(self, row: StorageRow, value: str) -> list[str]:
         text = str(value or "").strip()
         if row.kind == "template":
             return template.validate(text, _TEMPLATE_FIELDS[row.key])
         if row.kind == "folder-template":
-            return validate_episode_folder_template(text)
+            return self._validate_folder_template(row, text)
         if row.kind in {"setting-path", "config-path"} and text:
             try:
                 self._normalise_path(text)
@@ -582,7 +748,7 @@ class StorageManagerScreen(Screen[None]):
                 )
                 return False
         if row.kind == "folder-template":
-            problems = validate_episode_folder_template(text)
+            problems = self._validate_folder_template(row, text)
             if problems:
                 self.notify(
                     "  ·  ".join(problems),
@@ -649,29 +815,42 @@ class StorageManagerScreen(Screen[None]):
             if problems:
                 return f"[$warn]{visual_markup('  ·  '.join(problems))}[/]"
         if row.kind == "folder-template":
-            problems = validate_episode_folder_template(str(value or "").strip())
+            problems = self._validate_folder_template(row, str(value or "").strip())
             if problems:
                 return f"[$warn]{visual_markup('  ·  '.join(problems))}[/]"
         return self._name_preview({row.key: value}, focus_key=row.key)
 
-    def _name_preview(self, changes: dict[str, str] | None = None, *, focus_key: str = "") -> str:
+    def _name_preview(self, changes: dict[str, object] | None = None, *, focus_key: str = "") -> str:
         values = {
             key: str(self.globals.get(key) or "")
             for key in (
                 "name_template_episode",
                 "name_template_movie",
+                "name_template_sports",
+                "sports_folder_template",
+                "name_template_live",
                 "release_template",
                 "release_tag",
                 "filename_style",
                 "episode_folder_template",
             )
         }
-        values.update(changes or {})
+        change_map = changes or {}
+        for key, val in change_map.items():
+            if key in values:
+                values[key] = str(val or "")
+        live_suffix_on = bool(
+            change_map["live_release_suffix"]
+            if "live_release_suffix" in change_map
+            else self.globals.get("live_release_suffix")
+        )
         from ..core.titles import Title, TitleKind
 
         templates = {
             "episode": values["name_template_episode"],
             "movie": values["name_template_movie"],
+            "sports": values["name_template_sports"],
+            "live": values["name_template_live"],
             "style": values["filename_style"],
         }
         episode = naming.save_name_for(
@@ -710,6 +889,7 @@ class StorageManagerScreen(Screen[None]):
             folder = str(exc)
         suffix = naming.release_suffix(
             quality="1080p",
+            fps="50fps",
             platform="SERVICE",
             audio="DDP",
             audio_channels="5.1",
@@ -724,6 +904,98 @@ class StorageManagerScreen(Screen[None]):
         episode_line = f"[$dim]{tr('storage.preview.episode')}[/]  {visual_markup(episode + suffix)}"
         film_line = f"[$dim]{tr('storage.preview.film')}[/]     {visual_markup(movie + suffix)}"
         folder_line = f"[$dim]{tr('storage.preview.folder')}[/]  {visual_markup(folder)}"
+        if focus_key in {"name_template_sports", "sports_folder_template"}:
+            sports_title = Title(
+                "example-event",
+                TitleKind.EVENT,
+                "City Grand Prix",
+                league="Racing",
+                year="2026",
+                starts_at=datetime(2026, 5, 24, 15, 0),
+                episode_name="Race",
+                service="SERVICE",
+            )
+            sports_name = naming.save_name_for(sports_title, templates)
+            try:
+                sports_folder = "/".join(
+                    render_sports_folder(
+                        values["sports_folder_template"],
+                        sports_title,
+                        "example-service",
+                    )
+                ) or tr("storage.preview.flat")
+            except ValueError as exc:
+                sports_folder = str(exc)
+            sports_line = f"[$dim]{tr('storage.preview.sports', default='Sports')}[/]  {visual_markup(sports_name + suffix)}"
+            sports_folder_line = (
+                f"[$dim]{tr('storage.preview.sports_folder', default='Folder')}[/]  {visual_markup(sports_folder)}"
+            )
+            if focus_key == "sports_folder_template":
+                return f"{sports_folder_line}\n{sports_line}\n{episode_line}"
+            return f"{sports_line}\n{sports_folder_line}\n{episode_line}"
+        if focus_key in {"name_template_live", "live_release_suffix"}:
+            live_when = datetime(2026, 5, 24, 20, 30)
+            live_channel = Title(
+                "example-channel",
+                TitleKind.CHANNEL,
+                "Sports One",
+                channel="Sports One",
+                starts_at=live_when,
+                service="SERVICE",
+            )
+            live_program = Title(
+                "example-program",
+                TitleKind.PROGRAM,
+                "Evening News",
+                channel="News HD",
+                starts_at=live_when,
+                service="SERVICE",
+            )
+            ch_name = naming.save_name_for(live_channel, templates)
+            ev_name = naming.save_name_for(live_program, templates)
+            dvr_name = naming.save_name_for(live_program, {**templates, "live_mode": "dvr"})
+            live_sfx = (
+                naming.release_suffix(
+                    quality="1080p",
+                    fps="50fps",
+                    platform="SERVICE",
+                    source="LIVE",
+                    audio="DDP",
+                    audio_channels="5.1",
+                    audio_full="DDP5.1",
+                    atmos="Atmos",
+                    video="H.265",
+                    dynamic_range="DV",
+                    tag=values["release_tag"] or "YOURTAG",
+                    layout=values["release_template"],
+                    style=values["filename_style"],
+                )
+                if live_suffix_on
+                else ""
+            )
+            dvr_sfx = (
+                naming.release_suffix(
+                    quality="1080p",
+                    fps="50fps",
+                    platform="SERVICE",
+                    source="DVR",
+                    audio="DDP",
+                    audio_channels="5.1",
+                    audio_full="DDP5.1",
+                    atmos="Atmos",
+                    video="H.265",
+                    dynamic_range="DV",
+                    tag=values["release_tag"] or "YOURTAG",
+                    layout=values["release_template"],
+                    style=values["filename_style"],
+                )
+                if live_suffix_on
+                else ""
+            )
+            ch_line = f"[$dim]{tr('storage.preview.live_channel', default='Channel')}[/]  {visual_markup(ch_name + live_sfx)}"
+            ev_line = f"[$dim]{tr('storage.preview.live_event', default='Program')}[/]  {visual_markup(ev_name + live_sfx)}"
+            dvr_line = f"[$dim]{tr('storage.preview.live_dvr', default='Replay')}[/]   {visual_markup(dvr_name + dvr_sfx)}"
+            return f"{ch_line}\n{ev_line}\n{dvr_line}"
         if focus_key == "name_template_movie":
             return f"{film_line}\n{episode_line}\n{folder_line}"
         if focus_key == "episode_folder_template":

@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.8.3] - 2026-12-05
+
+### Transfers and notifications
+
+- Added Transfers & history with active downloads, persistent history, and actions to open the output folder, copy its path, or inspect media information.
+- Added configurable remote alerts for Telegram, Discord, Bark, ntfy, and HTTPS webhooks.
+- Added live speed controls for active downloads and quick actions for common errors.
+
+### Tracks, files, and storage
+
+- Added reusable track presets, estimated selection sizes, and keyboard jumps between video, audio, and subtitles.
+- Added configurable naming for sports events and live recordings, plus an optional frame-rate tag.
+- Added optional media-library NFO and artwork exports, a disk-space warning, and cleanup for idle download caches.
+
+### Home and appearance
+
+- Added service pinning and improved the layouts of transfer, settings, and notification screens.
+
 ## [2.8.2] - 2026-12-04
 
 ### HLS downloads and JSON manifests

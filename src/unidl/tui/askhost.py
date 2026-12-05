@@ -180,9 +180,9 @@ class AskHost(Screen):
         # Media metadata viewers: shared by FlowScreen and DownloadScreen; use
         # ``m`` (media attachments) rather than ``a`` so multi-pick lists keep
         # ``a`` for select-all without collision.
-        Binding("c", "show_chapters", "Chapters", show=False),
+        Binding("c", "chapter_shortcut", "Chapters", show=False),
         Binding("l", "show_lyrics", "Lyrics", show=False),
-        Binding("m", "show_attachments", "Attachments", show=False),
+        Binding("m", "attachment_shortcut", "Attachments", show=False),
         # A card can be taller than the area it sits in - ten commands is fifty
         # rows - and it takes no focus, so there is nothing else for these keys to
         # reach. A focused list is asked first, so they still move the list.
@@ -255,6 +255,7 @@ class AskHost(Screen):
             # a sibling of the content, not a child of it: inside #ask-area it
             # would compete with a height:1fr list and lose
             yield Static("", id="error-panel")
+            yield Horizontal(id="error-actions")
             yield from self.compose_content()
             with Vertical(id="log-pane", classes=self.LOG_CLASSES):
                 with Horizontal(id="log-bar"):
@@ -587,7 +588,73 @@ class AskHost(Screen):
         panel.update(body)
         panel.display = True
         self._error = panel
+        self._render_error_actions(headline, detail, hint)
         self._render_waiting()
+
+    def _render_error_actions(self, headline: str, detail: str, hint: str) -> None:
+        bars = self.query("#error-actions")
+        if not bars:
+            return
+        bar = bars.first(Horizontal)
+        for child in list(bar.children):
+            child.remove()
+        from textual.widgets import Button
+
+        from ..core.error_hints import suggest_error_actions
+
+        has_svc = getattr(self, "service", None) is not None
+        actions = suggest_error_actions(headline, detail, hint, has_service=has_svc)
+        if not actions:
+            bar.display = False
+            return
+        buttons = [
+            Button(
+                tr(act.label_key, default=act.default_label),
+                id=f"err-fix-{act.kind}",
+                classes="error-fix-btn",
+            )
+            for act in actions
+        ]
+        bar.mount_all(buttons)
+        bar.display = True
+
+    def on_button_pressed(self, event) -> None:
+        bid = str(getattr(getattr(event, "button", None), "id", "") or "")
+        if not bid.startswith("err-fix-"):
+            return
+        event.stop()
+        kind = bid.removeprefix("err-fix-")
+        if kind == "disk_cleanup":
+            from .storage_manager import StorageManagerScreen
+
+            self.app.push_screen(StorageManagerScreen(self.app.globals, initial_tab="disk"))
+        elif kind == "install_tools":
+            from .readiness_screen import _ToolSetupModal
+
+            self.app.push_screen(_ToolSetupModal())
+        elif kind == "proxy_manager":
+            from .proxy_manager import ProxyManagerScreen
+
+            self.app.push_screen(ProxyManagerScreen(self.app.globals))
+        elif kind == "pick_cdm":
+            from .cdm_screen import CdmScreen
+
+            current = self.app.config.device_name_for("")
+            system = str(self.app.globals.get("drm_system", ""))
+
+            def _chosen(name: str | None) -> None:
+                if name:
+                    self.app.set_device(name)
+
+            self.app.push_screen(CdmScreen(self.app.devices(), current, system), _chosen)
+        elif kind == "firefox_cookies":
+            from .cookie_extract_modal import FirefoxCookieExtractModal
+
+            svc = getattr(self, "service", None)
+            svc_id = str(getattr(svc, "ID", "") or "")
+            self.app.push_screen(FirefoxCookieExtractModal(fixed_service_id=svc_id))
+        elif kind == "service_settings":
+            self.app.action_global_settings()
 
     def clear_error(self) -> None:
         found = self.query("#error-panel")
@@ -595,6 +662,12 @@ class AskHost(Screen):
             panel = found.first(Static)
             panel.update("")
             panel.display = False
+        bars = self.query("#error-actions")
+        if bars:
+            bar = bars.first(Horizontal)
+            for child in list(bar.children):
+                child.remove()
+            bar.display = False
         self._error = None
 
     # --------------------------------------------------------------------- log
@@ -1124,6 +1197,12 @@ class AskHost(Screen):
         from .lyrics_screen import LyricsScreen
 
         self.app.push_screen(LyricsScreen(name, lyrics))
+
+    def action_chapter_shortcut(self) -> None:
+        self.action_show_chapters()
+
+    def action_attachment_shortcut(self) -> None:
+        self.action_show_attachments()
 
     def action_show_chapters(self) -> None:
         name, chapters = self.chapter_payload()

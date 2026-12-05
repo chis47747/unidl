@@ -72,7 +72,7 @@ from .delivery import (
 from .diagnostics import DebugRecorder, activate, safe_log_text
 from .manifest_sources import manifest_json, merge_source_metadata, subtitle_source_identity, with_subtitle_sources
 from .network import network_checkpoint, network_get
-from .output_paths import finished_download_root, render_episode_folder
+from .output_paths import finished_download_root, render_episode_folder, render_sports_folder
 from .playback import Playback, normalize_live_record_limit
 from .secureio import atomic_write_bytes, atomic_write_text, locked_path, private_directory, private_file, safe_filename
 from .settings import Settings, license_action, normalize_drop_video_pattern
@@ -3682,6 +3682,11 @@ class Engine:
         ).strip()
         if title is not None and folder_template:
             directory = directory.joinpath(*render_episode_folder(folder_template, title, service))
+        sports_folder = str(
+            (settings.get("sports_folder_template") if settings else "") or ""
+        ).strip()
+        if title is not None and sports_folder:
+            directory = directory.joinpath(*render_sports_folder(sports_folder, title, service))
         return directory
 
     def download_attachments(self, playback: Playback, settings: Settings, *, service: str = "") -> tuple[Path, ...]:
@@ -4878,6 +4883,7 @@ class Engine:
         *,
         service=None,
         stop_recording: threading.Event | None = None,
+        source: str | None = None,
     ) -> DownloadResult:
         """Execute the native download through structured host callbacks.
 
@@ -4889,6 +4895,20 @@ class Engine:
         ``stop_recording`` ends only live capture, allowing its normal mux and
         output commit to finish. It never stops VOD or shuts down the runtime.
         """
+        run_started_at = time.monotonic()
+        effective_source = source or str(getattr(self, "_transfer_source", "manual") or "manual")
+        where = self.save_dir(settings, playback.title.service, title=playback.title)
+        from .disk_guard import DEFAULT_DISK_WARN_GB, inspect_disk_space
+
+        read_warn = getattr(settings, "inherited", settings.get)
+        try:
+            warn_gb = float(read_warn("disk_warn_gb", DEFAULT_DISK_WARN_GB) or 0)
+        except (TypeError, ValueError):
+            warn_gb = DEFAULT_DISK_WARN_GB
+        if 0 < warn_gb < float("inf"):
+            disk_status = inspect_disk_space(where, warn_gb=warn_gb)
+            if disk_status is not None and disk_status.low:
+                self.log(f"low disk space warning: {disk_status.summary()} on {disk_status.path}")
         self.verify_selected_keys(playback, tracks, settings, service=service, cancel=cancel)
         command = self.command_for(playback, settings, tracks, service=service)
         debug_recorder = None
@@ -4921,11 +4941,6 @@ class Engine:
             # actual file still contains the lower-level downloader output and
             # sensitive request details; this line is only a pointer.
             self.log(f"debug log: {debug_path}")
-        where = self.save_dir(
-            settings,
-            playback.title.service,
-            title=playback.title,
-        )
         where.mkdir(parents=True, exist_ok=True)
 
         if cancel is not None and cancel.is_set():
@@ -5121,7 +5136,79 @@ class Engine:
             artifacts=artifacts,
             failure=failure,
         )
+        run_elapsed = max(0.0, time.monotonic() - run_started_at)
+        try:
+            from .transfer_history import (
+                TransferHistoryStore,
+                TransferRecord,
+                artifacts_size_bytes,
+                summarize_tracks,
+                transfer_history_path,
+            )
+
+            rec_status = "done" if download_result.ok else ("cancelled" if download_result.cancelled else "failed")
+            svc_id = str(getattr(playback.title, "service", "") or getattr(service, "ID", "") or "")
+            svc_name = str(getattr(service, "NAME", "") or svc_id)
+            TransferHistoryStore(transfer_history_path(self.config.paths.home)).add_record(
+                TransferRecord(
+                    source=effective_source,
+                    service_id=svc_id,
+                    service_name=svc_name,
+                    title=str(getattr(playback.title, "name", "") or playback.save_name),
+                    save_name=str(playback.save_name or ""),
+                    status=rec_status,
+                    output_dir=str(where) if where is not None else "",
+                    artifacts=[str(p) for p in (artifacts or ())],
+                    size_bytes=artifacts_size_bytes(artifacts or ()),
+                    elapsed_seconds=run_elapsed,
+                    quality_summary=summarize_tracks(tracks),
+                    error=failure or "",
+                )
+            )
+        except Exception:
+            pass
         scoped_read = getattr(settings, "inherited", None)
+        if download_result.ok:
+            want_nfo = bool(
+                scoped_read("write_media_nfo", False)
+                if callable(scoped_read)
+                else settings.get("write_media_nfo", False)
+            )
+            if want_nfo:
+                try:
+                    from .nfo import write_media_nfo
+
+                    for nfo_path in write_media_nfo(
+                        playback,
+                        artifacts or (),
+                        tracks=tracks,
+                        output_dir=where,
+                        episode_folder_template=str(settings.get("episode_folder_template") or ""),
+                        log=self.log,
+                    ):
+                        self.log(f"nfo -> {nfo_path}")
+                except Exception as exc:
+                    self.log(f"nfo export warning: {exc}")
+            want_art = bool(
+                scoped_read("save_media_artwork", False)
+                if callable(scoped_read)
+                else settings.get("save_media_artwork", False)
+            )
+            if want_art:
+                try:
+                    from .nfo import save_media_artwork
+
+                    for art_path in save_media_artwork(
+                        playback,
+                        artifacts or (),
+                        cache_dir=self.config.paths.cache,
+                        output_dir=where,
+                        episode_folder_template=str(settings.get("episode_folder_template") or ""),
+                        log=self.log,
+                    ):
+                        self.log(f"artwork -> {art_path}")
+                except Exception as exc:
+                    self.log(f"artwork export warning: {exc}")
         hook_cmd = str(
             (scoped_read("post_download_hook", "") if callable(scoped_read) else settings.get("post_download_hook", ""))
             or ""
@@ -5149,6 +5236,38 @@ class Engine:
                 hook_res = run_post_download_hook(hook_cmd, hook_meta, log=self.log)
                 if not hook_res.ok and hook_res.error:
                     self.log(f"post-download hook warning: {hook_res.error}")
+        if effective_source != "scheduled" and not download_result.cancelled:
+            try:
+                from .notifications import NotificationEvent, send_notification
+                from .transfer_history import artifacts_size_bytes, format_size_bytes, summarize_tracks
+
+                ev_kind = "done" if download_result.ok else "failed"
+                svc_label = str(getattr(service, "NAME", "") or getattr(playback.title, "service", "") or "")
+                size_str = format_size_bytes(artifacts_size_bytes(artifacts or ()))
+                qual_str = summarize_tracks(tracks)
+                details = {"Service": svc_label}
+                if qual_str:
+                    details["Quality"] = qual_str
+                if size_str:
+                    details["Size"] = size_str
+                send_notification(
+                    settings,
+                    NotificationEvent(
+                        kind=ev_kind,
+                        title=(
+                            f"Download complete: {playback.save_name}"
+                            if download_result.ok
+                            else f"Download failed: {playback.save_name}"
+                        ),
+                        message=str(where) if download_result.ok else (failure or "Download failed."),
+                        service=str(getattr(playback.title, "service", "") or ""),
+                        status=ev_kind,
+                        details=details,
+                    ),
+                    async_dispatch=True,
+                )
+            except Exception:
+                pass
         return download_result
 
 def _hls_variants(text: str, base_url: str, *, append_query: bool = False) -> list[str]:

@@ -301,6 +301,10 @@ heartbeat interval is part of the shared settings contract.
 | `post_download_hook_on_failure` | on / off | **off** | Controlled by **Download behavior**. Also runs `post_download_hook` when a download fails (never on cancel). |
 | `download_dir` | a path | empty | Compatibility key controlled by **Files & naming → Output locations**. Where downloads and live recordings land. Empty uses the configured or default folder, grouped by service. No YAML editing is required; `~` is expanded and the folder is created if it does not exist. |
 | `episode_folder_template` | relative template | empty | Compatibility key controlled by **Files & naming → Naming templates**. Adds optional folders below `downloads/<service>/` for episode titles only. Empty preserves the flat layout. Use `{series}`, `{season}`, `{season_number}`, `{year}`, `{season_episode}` and `{service}`; `{series}/{season}` is a typical choice. In episode folders, `{year}` prefers the service-supplied series premiere/release year and falls back to the episode year. Movies, live titles and audio remain in the service folder. |
+| `name_template_sports` | template | `{league?}.{date?}.{title}.{session?}` | Compatibility key controlled by **Files & naming → Naming templates**. Filename prefix for sports and event VODs (`TitleKind.EVENT`). Available fields: `{league}`, `{date}`, `{year}`, `{title}`, `{session}`, `{round}`, `{season_episode}`, `{edition}` and `{service}`. Deduplicates repeated league/date/year tokens automatically. |
+| `sports_folder_template` | relative template | empty | Compatibility key controlled by **Files & naming → Naming templates**. Optional subfolders below `downloads/<service>/` for sports events (`TitleKind.EVENT`) only. Empty preserves the flat layout; examples: `{league}/{year}`. Available fields: `{league}`, `{year}`, `{date}`, `{title}`, `{season}` and `{service}`. |
+| `name_template_live` | template | `{channel?}.{title?}.{date}.{time}` | Compatibility key controlled by **Files & naming → Naming templates**. Filename prefix for live channels, programs and stations (`CHANNEL`, `PROGRAM`, `STATION`). Available fields: `{channel}`, `{title}`, `{date}`, `{time}`, `{time_sec}`, `{datetime}`, `{mode}` (`LIVE`/`DVR`) and `{service}`. Deduplicates identical channel and title values. |
+| `live_release_suffix` | on / off | **off** | Controlled by **Files & naming → Naming templates**. When enabled, appends the configured `release_template` suffix to live recordings using `LIVE` (or `DVR` for replay/catchup windows) as `{source}`. |
 | `filename_style` | `dot` / `space` / `hyphen` | `dot` | Compatibility key controlled by **Files & naming → Naming templates**. Chooses separators for the final title and release name while preserving the selected template fields. |
 | `unicode_filenames` | on / off | **on** | Controlled by **Files & naming → Naming templates**. On preserves accents and non-ASCII scripts; off transliterates filenames to ASCII. |
 | `repack_tag` | on / off | **off** | Controlled by **Files & naming → Naming templates**. Appends `REPACK` to generated release suffixes for films and episodes. |
@@ -418,11 +422,19 @@ separate path/template rows. Its tabs are:
   never moves existing files. Resetting one removes that override and returns to
   the configured/default location.
 - **Naming templates** — `name_template_episode`, `name_template_movie`,
-  `release_template` and `release_tag`, with an episode and film preview. These
-  remain ordinary `settings.json` keys; the manager is only their coherent UI.
-  `episode_folder_template` is edited in the same tab and controls optional
-  episode folders below the service directory; it does not change the file
-  name or move existing downloads.
+  `episode_folder_template`, `name_template_sports`, `sports_folder_template`,
+  `name_template_live`, `live_release_suffix`, `release_template` and
+  `release_tag`, with context-aware episode, film, sports, live and folder
+  previews that update as you move across rows. These remain ordinary
+  `settings.json` keys; the manager is only their coherent UI.
+  `episode_folder_template` and `sports_folder_template` are edited in the same
+  tab and control optional episode or sports (`TitleKind.EVENT`) folders below
+  the service directory; they do not change the file name or move existing
+  downloads. Sports/event VODs (`TitleKind.EVENT`) use `name_template_sports`
+  (default `{league?}.{date?}.{title}.{session?}`) plus the standard release
+  suffix. Live channels, programs and stations use `name_template_live` (default
+  `{channel?}.{title?}.{date}.{time}`), and optionally append the release suffix
+  with `{source}` set to `LIVE` or `DVR` when `live_release_suffix` is enabled.
   **Filename format** is the quick preset above those templates: **Dots (scene)**
   keeps the traditional `Real.Time.With.Bill.Maher.S24E29.720p...` form,
   **Spaces** uses `Real Time With Bill Maher S24E29 720p...`, and
@@ -435,8 +447,9 @@ separate path/template rows. Its tabs are:
   (`audio_lang_tag`: `off`, `auto` for `DUAL`/`MULTI`, or `multi_only`).
   Title templates also support `{air_date}` (normalized `YYYY-MM-DD`, used
   automatically for dated episodes without season/episode numbers) and
-  `{edition}`; the release template supports `edition`, `repack`, `lang_tag`,
-  `audio`, `audio_channels`, `audio_full`, `atmos` and `video`. `{three_d?}`
+  `{edition}`; the release template supports `fps` (e.g. `50fps`, `60fps` from
+  the selected video track), `edition`, `repack`, `lang_tag`, `audio`,
+  `audio_channels`, `audio_full`, `atmos` and `video`. `{three_d?}`
   adds `3D` for an explicitly identified stereoscopic
   video track; the default places it after the picture-range tag, for example
   `H.265.DV.3D`. It is independent of DV/HDR and uses only the final selected
@@ -501,6 +514,36 @@ Providers are resolved only when selected and do not change the computer's
 system VPN/default route. Hola still requires an external process and is not a
 silent URI fallback. A service-level Proxy setting remains available and
 overrides the app-wide route when non-empty.
+
+### Remote notifications
+
+Open **Settings → Remote notifications** (or via `ctrl+p`) to configure remote
+push alerts for **Telegram Bot**, **Discord Webhook**, **Bark**, **ntfy**, or a
+**Generic HTTPS Webhook** (`https://` required for remote hosts; loopback
+`http://` permitted for local relays). You can toggle notifications independently
+for `done`, `failed`, `needs_auth`, and `waiting_release`, and verify channels
+immediately with **Send test** (`t`). Channel secrets are persisted inside
+`settings.json` (`0600`) and redacted from logs and error messages.
+
+### Media library metadata, Disk guard, and Track presets
+
+- **Download behavior** includes three opt-in/protective controls:
+  - `write_media_nfo` (default off): writes UTF-8 Kodi / Jellyfin / Emby / Plex
+    `.nfo` files beside completed videos. A folder layout containing `{series}`
+    also gets a `tvshow.nfo` in the series folder. Flat layouts never share show metadata.
+  - `save_media_artwork` (default off): saves `<filename>-poster.<ext>` and episode
+    thumbnails beside completed videos. Explicit series folders use `poster.<ext>`.
+    Artwork reuses the preview cache before making a credential-free request.
+  - `disk_warn_gb` (default `5 GB`): warns before a download starts when free
+    space on the output filesystem falls below the threshold.
+- **Files & naming → Disk & cache**: displays live free/used disk space for
+  downloads and temp filesystems. Cleanup skips active sessions and only removes recognized
+  VOD caches idle for at least 24 hours after acquiring their download lock. Live capture
+  data and unrelated files are left alone. A separate action clears the poster
+  cache.
+- **Track presets** (`P` inside a service or download screen): switch between
+  built-in profiles (`Archival 4K`, `Compact 1080p`, `Subtitles only`, `Audio
+  only (Best)`) or save/delete your own reusable track-rule presets.
 
 Two things happen on **every** run regardless of these settings:
 

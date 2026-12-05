@@ -18,6 +18,14 @@ EPISODE_FOLDER_PRESETS = {
     "{series}/{season}": "Series / Season",
 }
 
+SPORTS_FOLDER_FIELDS = frozenset({"league", "year", "date", "title", "season", "service"})
+DEFAULT_SPORTS_FOLDER_TEMPLATE = ""
+SPORTS_FOLDER_PRESETS = {
+    "": "Flat",
+    "{league}/{year}": "League / Year",
+    "{league}/{date} {title}": "League / Date Event",
+}
+
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 _INVALID_COMPONENT = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 _RESERVED_COMPONENT = re.compile(
@@ -72,8 +80,8 @@ def episode_folder_fields(title: Title, service: str = "") -> dict[str, str]:
     }
 
 
-def validate_episode_folder_template(value: str | None) -> list[str]:
-    """Validate a relative episode folder template for the storage manager."""
+def _validate_folder_template(value: str | None, allowed_fields: frozenset[str]) -> list[str]:
+    """Validate a relative folder template against ``allowed_fields``."""
 
     text = str(value or "").strip()
     if not text:
@@ -92,12 +100,12 @@ def validate_episode_folder_template(value: str | None) -> list[str]:
     unknown = [
         name
         for name in template.variables(text)
-        if name not in EPISODE_FOLDER_FIELDS
+        if name not in allowed_fields
     ]
     if unknown:
         problems.append(
             f"unknown folder field(s): {', '.join('{' + name + '}' for name in unknown)}; "
-            f"available: {', '.join(sorted(EPISODE_FOLDER_FIELDS))}"
+            f"available: {', '.join(sorted(allowed_fields))}"
         )
     if "{" in text or "}" in text:
         rendered_fields = set(template.variables(text))
@@ -105,6 +113,54 @@ def validate_episode_folder_template(value: str | None) -> list[str]:
         if unmatched:
             problems.append("folder fields must use {name} or {name?} syntax")
     return problems
+
+
+def validate_episode_folder_template(value: str | None) -> list[str]:
+    """Validate a relative episode folder template for the storage manager."""
+
+    return _validate_folder_template(value, EPISODE_FOLDER_FIELDS)
+
+
+def sports_folder_fields(title: Title, service: str = "") -> dict[str, str]:
+    """Return stable, human-readable variables for a sports/event directory."""
+
+    raw_date = str(getattr(title, "air_date", None) or "").strip()
+    date_match = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", raw_date)
+    if date_match:
+        y, m, d = date_match.groups()
+        clean_date = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+    elif title.starts_at is not None:
+        clean_date = title.starts_at.strftime("%Y-%m-%d")
+    else:
+        clean_date = ""
+    year_val = str(title.year or (clean_date[:4] if clean_date else "") or "").strip()
+    season_num = f"{int(title.season):02d}" if title.season is not None else ""
+    league_raw = str(getattr(title, "league", None) or "").strip() or (service.upper() if service else "")
+    return {
+        "league": safe_folder_component(league_raw, fallback="Sports"),
+        "year": safe_folder_component(year_val, fallback="") if year_val else "",
+        "date": safe_folder_component(clean_date, fallback="") if clean_date else "",
+        "title": safe_folder_component(title.name, fallback="Unknown Event"),
+        "season": safe_folder_component(f"Season {season_num}", fallback="") if season_num else "",
+        "service": safe_folder_component(service or title.service, fallback="unknown"),
+    }
+
+
+def validate_sports_folder_template(value: str | None) -> list[str]:
+    """Validate a relative sports/event folder template for the storage manager."""
+
+    return _validate_folder_template(value, SPORTS_FOLDER_FIELDS)
+
+
+def _render_safe_components(rendered: str) -> tuple[str, ...]:
+    components: list[str] = []
+    for raw in PurePosixPath(rendered.replace("\\", "/")).parts:
+        if raw in {"", "."}:
+            continue
+        if raw == "..":
+            raise ValueError("rendered folder template escaped the service directory")
+        components.append(safe_folder_component(raw))
+    return tuple(components)
 
 
 def render_episode_folder(
@@ -121,22 +177,39 @@ def render_episode_folder(
     if problems:
         raise ValueError("; ".join(problems))
     rendered = template.render(text, episode_folder_fields(title, service))
-    components: list[str] = []
-    for raw in PurePosixPath(rendered.replace("\\", "/")).parts:
-        if raw in {"", "."}:
-            continue
-        if raw == "..":
-            raise ValueError("rendered folder template escaped the service directory")
-        components.append(safe_folder_component(raw))
-    return tuple(components)
+    return _render_safe_components(rendered)
+
+
+def render_sports_folder(
+    folder_template: str | None,
+    title: Title,
+    service: str = "",
+) -> tuple[str, ...]:
+    """Render a validated sports/event folder template for ``TitleKind.EVENT``."""
+
+    text = str(folder_template or "").strip()
+    if title.kind != TitleKind.EVENT or not text:
+        return ()
+    problems = validate_sports_folder_template(text)
+    if problems:
+        raise ValueError("; ".join(problems))
+    rendered = template.render(text, sports_folder_fields(title, service))
+    return _render_safe_components(rendered)
 
 
 __all__ = [
     "DEFAULT_EPISODE_FOLDER_TEMPLATE",
+    "DEFAULT_SPORTS_FOLDER_TEMPLATE",
     "EPISODE_FOLDER_FIELDS",
     "EPISODE_FOLDER_PRESETS",
+    "SPORTS_FOLDER_FIELDS",
+    "SPORTS_FOLDER_PRESETS",
     "episode_folder_fields",
+    "finished_download_root",
     "render_episode_folder",
+    "render_sports_folder",
     "safe_folder_component",
+    "sports_folder_fields",
     "validate_episode_folder_template",
+    "validate_sports_folder_template",
 ]

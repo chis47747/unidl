@@ -78,6 +78,19 @@ class NativeDownloaderBackend:
     def __init__(self) -> None:
         self._runtime_lock = threading.RLock()
         self._active_runtimes: set[DownloadRuntime] = set()
+        self._live_speed_limit_bps: int | None = None
+
+    @property
+    def live_speed_limit_bps(self) -> int | None:
+        return self._live_speed_limit_bps or None
+
+    def set_live_speed_limit(self, bytes_per_second: int | None) -> None:
+        """Apply or clear a live speed cap across all active download runtimes."""
+        val = max(0, int(bytes_per_second or 0))
+        with self._runtime_lock:
+            self._live_speed_limit_bps = val
+            for runtime in self._active_runtimes:
+                runtime.set_speed_limit(val)
 
     def shutdown_active_download(self) -> None:
         """Signal a hard stop without blocking the caller on resource cleanup."""
@@ -826,6 +839,8 @@ class NativeDownloaderBackend:
 
         runtime = DownloadRuntime()
         with self._runtime_lock:
+            if self._live_speed_limit_bps is not None:
+                runtime.set_speed_limit(self._live_speed_limit_bps)
             self._active_runtimes.add(runtime)
         decryptor_close = getattr(options.hls_decryptor, "close", None)
         if callable(decryptor_close):

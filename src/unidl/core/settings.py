@@ -799,6 +799,43 @@ GLOBAL_SETTINGS: list[Setting] = [
         help="Also run the post-download hook command when a download fails (never on cancel).",
         visible=False,
     ),
+    Setting(
+        "write_media_nfo",
+        "Write media library .nfo metadata",
+        "bool",
+        default=False,
+        help=(
+            "Write Kodi / Jellyfin / Emby / Plex compatible UTF-8 .nfo metadata files "
+            "(movie or episode + tvshow.nfo) beside finished video downloads."
+        ),
+        visible=False,
+    ),
+    Setting(
+        "save_media_artwork",
+        "Save media library poster/thumb artwork",
+        "bool",
+        default=False,
+        help=(
+            "Save poster.jpg / episode thumb artwork beside finished video downloads when "
+            "metadata provides an artwork URL (credential-free fetch, reuses poster cache)."
+        ),
+        visible=False,
+    ),
+    _choice(
+        "disk_warn_gb",
+        "Low disk-space warning",
+        [
+            ("0", "Off"),
+            ("2", "Below 2 GB"),
+            ("5", "Below 5 GB"),
+            ("10", "Below 10 GB"),
+            ("20", "Below 20 GB"),
+            ("50", "Below 50 GB"),
+        ],
+        "5",
+        "Warn before starting a download when free space on the output filesystem falls below this threshold.",
+        visible=False,
+    ),
     _choice(
         "subtitle_output",
         "Subtitle output",
@@ -1191,6 +1228,17 @@ GLOBAL_SETTINGS: list[Setting] = [
         ),
     ),
     Setting(
+        "notifications_manager",
+        "Remote notifications",
+        "action",
+        default="",
+        picker="notifications_manager",
+        help=(
+            "Configure Telegram, Discord, Bark, ntfy, or generic HTTPS webhooks for "
+            "download completion, failures, and scheduled auth-expiry alerts."
+        ),
+    ),
+    Setting(
         "proxy",
         "Proxy",
         "text",
@@ -1431,14 +1479,52 @@ GLOBAL_SETTINGS: list[Setting] = [
         visible=False,
     ),
     Setting(
+        "name_template_sports",
+        "Sports / Event file name",
+        "text",
+        default=naming.TITLE_TEMPLATES["sports"],
+        help="Template for sports and live-event VOD titles (TitleKind.EVENT). "
+        "Fields: {league}, {date}, {year}, {title}, {session}, {round}, {season_episode}, {edition}, {service}.",
+        visible=False,
+    ),
+    Setting(
+        "sports_folder_template",
+        "Sports folder layout",
+        "text",
+        default="",
+        help=(
+            "Optional relative folders for sports/event downloads (TitleKind.EVENT). "
+            "Empty keeps the flat layout. Use {league}, {year}, {date}, {title}, {season} and {service}; "
+            "for example {league}/{year}."
+        ),
+        visible=False,
+    ),
+    Setting(
+        "name_template_live",
+        "Live recording file name",
+        "text",
+        default=naming.TITLE_TEMPLATES["live"],
+        help="Template for live channel, program, and radio recordings. "
+        "Fields: {channel}, {title}, {date}, {time}, {time_sec}, {datetime}, {mode}, {service}.",
+        visible=False,
+    ),
+    Setting(
+        "live_release_suffix",
+        "Live technical suffix",
+        "bool",
+        default=False,
+        help="Append quality, fps, audio, and video release tags to live recordings using LIVE or DVR as {source}.",
+        visible=False,
+    ),
+    Setting(
         "release_template",
         "What is added after the name",
         "text",
         default=naming.RELEASE_TEMPLATE,
-        help="{quality} {platform} {source} {audio} {audio_channels} {audio_full} "
+        help="{quality} {fps} {platform} {source} {audio} {audio_channels} {audio_full} "
         "{atmos} {video} {range} {three_d} {tag}. Audio and video fields come from the tracks "
         "finally selected for download: for example AAC2.0, DDP5.1.Atmos or H.265. This is where the order "
-        "lives; {source} is always WEB-DL. Only films and episodes get this half.",
+        "lives; {source} is WEB-DL (or LIVE/DVR for live recordings when enabled).",
         visible=False,
     ),
     Setting(
@@ -2067,6 +2153,11 @@ class Settings:
         self.spec_by_key = {spec.key: spec for spec in specs}
 
     # ------------------------------------------------------------------ read
+    @property
+    def store(self) -> SettingsStore:
+        """Backing store for app-wide configuration shared by service scopes."""
+        return self._store
+
     def get(self, key: str, fallback: Any = None) -> Any:
         if key == "license_action":
             spec = self.spec_by_key.get(key)

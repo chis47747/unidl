@@ -67,6 +67,9 @@ schedules.json
 schedules.json.tmp
 schedules.lock
 scheduler-host.cmd
+transfers.json
+transfers.json.bak
+transfers.json.tmp
 service_repos/
 
 # JVM crash reports may contain local paths and runtime details.

@@ -236,9 +236,12 @@ entry.
 |------|---------|-------------|
 | `<paths.home>/schedules.json` | Saved scheduled jobs, watch ledgers, and run history (atomic writes). | `0600` |
 | `<paths.home>/schedules.lock` | Cross-process runner lock preventing overlapping runs. | Private |
-| `<paths.home>/settings.json` | Persists `upcoming_sources`, `tmdb_api_key`, `poster_preview`, and regions. | `0600` |
+| `<paths.home>/transfers.json` | Persistent transfer history shared with manual downloads (`ctrl+j`). | `0600` |
+| `<paths.home>/settings.json` | Persists `upcoming_sources`, `tmdb_api_key`, `poster_preview`, remote notification channels, and regions. | `0600` |
 | `<paths.cache>/posters/` | Bounded 7-day / 25 MB thumbnail cache for poster previews. | `0600` |
 
-Execution logs stored in history and copied via `ctrl+y` are automatically
-redacted so bearer tokens, cookies, and API keys are never written to disk or
-clipboard.
+Completed, failed, `needs_auth`, and `waiting_release` scheduled outcomes can
+also trigger remote push alerts (Telegram, Discord, Bark, ntfy, or HTTPS
+webhooks) configured under **Settings → Remote notifications**. Execution logs
+stored in history and copied via `ctrl+y` are automatically redacted so bearer
+tokens, cookies, and API keys are never written to disk or clipboard.

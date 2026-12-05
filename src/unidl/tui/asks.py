@@ -55,13 +55,23 @@ class _ConfirmingSelectionList(SelectionList[int]):
         Binding("a", "toggle_all", "Toggle all", show=False),
         Binding("n", "clear_all", "Clear", show=False),
         Binding("i", "invert_selection", "Invert", show=False),
+        Binding("left_square_bracket", "jump_group(-1)", "Previous track group", show=False),
+        Binding("right_square_bracket", "jump_group(1)", "Next track group", show=False),
     ]
 
     class Confirmed(Message):
         pass
 
+    class JumpGroup(Message):
+        def __init__(self, delta: int) -> None:
+            super().__init__()
+            self.delta = delta
+
     def action_confirm(self) -> None:
         self.post_message(self.Confirmed())
+
+    def action_jump_group(self, delta: int) -> None:
+        self.post_message(self.JumpGroup(delta))
 
     def action_toggle_all(self) -> None:
         selections = [self.get_option_at_index(index) for index in range(self.option_count)]
@@ -183,6 +193,22 @@ def _highlight_choice_label(label: str, highlights: tuple[tuple[str, str], ...])
     return pattern.sub(replace, label)
 
 
+_TRACK_SPEC_HIGHLIGHTS: tuple[tuple[str, str], ...] = (
+    ("Dolby Vision", "accent"),
+    ("HDR10+", "accent"),
+    ("HDR Vivid", "accent"),
+    ("HDR10", "accent"),
+    ("HLG", "accent"),
+    ("DV", "accent"),
+    ("Atmos", "ok"),
+    ("FLAC", "ok"),
+    ("ALAC", "ok"),
+    ("DD+", "ok"),
+    ("Forced", "warn"),
+    ("SDH", "warn"),
+)
+
+
 def render_choice(choice, number: int | None = None, *, single_line: bool = False) -> str:
     """Markup for one choice row.
 
@@ -198,8 +224,18 @@ def render_choice(choice, number: int | None = None, *, single_line: bool = Fals
     rendered_label = visual_markup(choice.label)
     if choice.style:
         rendered_label = f"[${choice.style}]{rendered_label}[/]"
-    elif choice.highlights:
-        rendered_label = _highlight_choice_label(rendered_label, choice.highlights)
+    else:
+        highlights = tuple(choice.highlights or ())
+        if getattr(choice.value, "media_type", ""):
+            existing_terms = {term.casefold() for term, _role in highlights}
+            extra_hl = tuple(
+                (term, role)
+                for term, role in _TRACK_SPEC_HIGHLIGHTS
+                if term.casefold() not in existing_terms
+            )
+            highlights = highlights + extra_hl
+        if highlights:
+            rendered_label = _highlight_choice_label(rendered_label, highlights)
     label = f"{prefix}{rendered_label}"
     if choice.tags:
         tags = " ".join(visual_markup(tag) for tag in choice.tags)
@@ -602,7 +638,58 @@ class MultiPickWidget(_Filterable, _NumberJump):
             parts.append(f"{tr('ask.multi.summary_sub', count=len(subs))}{suffix}")
         if others:
             parts.append(tr("ask.multi.summary_other", count=others))
+        est = self._estimated_selected_bytes(values)
+        if est > 0:
+            from ..core.transfer_history import format_size_bytes
+
+            est_str = format_size_bytes(est)
+            if est_str:
+                parts.append(f"≈ {est_str}")
         return " · ".join(parts)
+
+    @staticmethod
+    def _estimated_selected_bytes(values: list[object]) -> int:
+        total = 0.0
+        for item in values:
+            explicit = getattr(item, "size_bytes", None)
+            if explicit and int(explicit) > 0:
+                total += float(explicit)
+                continue
+            bw = getattr(item, "bandwidth", None)
+            if not bw or float(bw) <= 0:
+                continue
+            dur = getattr(item, "duration", None)
+            if not dur or float(dur) <= 0:
+                segs = getattr(item, "segments", None) or ()
+                if segs and len(segs) <= 5000:
+                    dur = sum(float(getattr(seg, "duration", 0) or 0) for seg in segs)
+            if dur and float(dur) > 0:
+                total += (float(bw) / 8.0) * float(dur)
+        return int(total)
+
+    def on__confirming_selection_list_jump_group(self, event: _ConfirmingSelectionList.JumpGroup) -> None:
+        event.stop()
+        if not self._is_track_pick() or not self._visible:
+            return
+        starts: list[int] = []
+        seen_groups: set[str] = set()
+        for vis_idx, orig_idx in enumerate(self._visible):
+            kind = str(getattr(self.ask.choices[orig_idx].value, "media_type", "") or "").lower()
+            norm = "subtitle" if kind in {"subtitle", "subtitles", "text"} else (kind or "other")
+            if norm not in seen_groups:
+                seen_groups.add(norm)
+                starts.append(vis_idx)
+        if len(starts) <= 1:
+            return
+        widget = self._list()
+        cur = widget.highlighted if widget.highlighted is not None else 0
+        cur_group = 0
+        for g_idx, start_pos in enumerate(starts):
+            if cur >= start_pos:
+                cur_group = g_idx
+        target_group = (cur_group + event.delta) % len(starts)
+        widget.highlighted = starts[target_group]
+        widget.scroll_to_highlight()
 
     @staticmethod
     def _format_spans(indexes: list[int]) -> str:

@@ -3794,6 +3794,7 @@ class SessionController:
                 pause=self.pause_event,
                 service=self.service,
                 stop_recording=self.stop_recording_event,
+                source="import" if self.import_session else "manual",
             )
         finally:
             self._transfer_active = False
@@ -4107,6 +4108,8 @@ class SessionController:
                 playback.release_name_base = naming.release_base_name(before, platform=platform)
             elif not any(marker in before for marker in (".WEB-DL", " WEB-DL", "-WEB-DL")):
                 playback.release_name_base = before
+        live_mode = str(getattr(getattr(playback, "live_window", None), "mode", "") or "")
+        live_suffix = bool(self.settings.inherited("live_release_suffix", False))
         playback.save_name = naming.with_release(
             before,
             playback.title,
@@ -4119,6 +4122,8 @@ class SessionController:
             base_name=playback.release_name_base if refresh and playback.release_name_base else None,
             repack=bool(self.settings.inherited("repack_tag", False)),
             lang_tag_mode=str(self.settings.inherited("audio_lang_tag", "off") or "off"),
+            live_release_suffix=live_suffix,
+            live_mode=live_mode,
         )
         if playback.save_name == before:
             return

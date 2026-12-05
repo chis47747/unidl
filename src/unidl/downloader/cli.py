@@ -1052,9 +1052,17 @@ def _download_impl(args: argparse.Namespace) -> int:
     default_save_base = _default_save_base(args.input, hydrated) if not args.save_name else None
     task_temp_root = _task_temp_root(args, hydrated, default_save_base)
     stack = getattr(args, "_unidown_cache_stack", None)
-    if stack is not None and not any(stream.is_live and not args.live_perform_as_vod for stream in hydrated):
-        stack.enter_context(task_cache_lock(task_temp_root, lambda: _checkpoint_embedding(args)))
-    _migrate_legacy_task_temp_roots(args, hydrated, default_save_base, task_temp_root)
+    if any(stream.is_live and not args.live_perform_as_vod for stream in hydrated):
+        # Mark retained live media under the cleanup lock. Do not serialize
+        # independent live recordings for their entire capture duration.
+        with task_cache_lock(task_temp_root, lambda: _checkpoint_embedding(args)):
+            _migrate_legacy_task_temp_roots(args, hydrated, default_save_base, task_temp_root)
+            task_temp_root.mkdir(parents=True, exist_ok=True)
+            (task_temp_root / ".unidl-live-cache").touch()
+    else:
+        if stack is not None:
+            stack.enter_context(task_cache_lock(task_temp_root, lambda: _checkpoint_embedding(args)))
+        _migrate_legacy_task_temp_roots(args, hydrated, default_save_base, task_temp_root)
     args._unidown_task_temp_root = task_temp_root
     task_workspace = _task_workspace_root(args, task_temp_root, output_dir)
     args._unidown_task_workspace = task_workspace

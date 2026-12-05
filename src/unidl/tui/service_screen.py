@@ -17,14 +17,21 @@ screen's ``service``.
 from __future__ import annotations
 
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.widgets import Static
 
+from ..core.i18n import tr
 from . import banner
 from .askhost import AskHost
 
 
 class ServiceScreen(AskHost):
     """The service's top menu, and the owner of the flow worker."""
+
+    BINDINGS = [
+        *AskHost.BINDINGS,
+        Binding("P", "pick_track_preset", "Track preset", show=False),
+    ]
 
     WAITING_TEXT = "getting the service ready - its options will appear here"
     WAITING_TEXT_ID = "ask.waiting.service"
@@ -39,11 +46,30 @@ class ServiceScreen(AskHost):
         return [
             ("enter", "open"),
             ("↑↓", "move"),
+            ("P", tr("presets.hint", default="track preset")),
             ("^b", "back to platforms"),
             ("^f", "search this service's keys"),
             ("^s", "settings for this service"),
             ("^l", "log"),
         ]
+
+    def action_pick_track_preset(self) -> None:
+        from textual.widgets import Input, TextArea
+
+        if isinstance(self.focused, (Input, TextArea)):
+            return
+        from .preset_modal import TrackPresetModal
+
+        def applied(preset) -> None:
+            if preset is None:
+                return
+            self.refresh_banner()
+            self.app.notify(
+                tr("presets.applied", name=preset.name, default=f"Applied track preset: {preset.name}"),
+                timeout=2,
+            )
+
+        self.app.push_screen(TrackPresetModal(self.controller.settings), applied)
 
     def _on_host_mount(self) -> None:
         self.refresh_banner()

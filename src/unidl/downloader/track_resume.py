@@ -27,16 +27,18 @@ PHASES = ("downloaded", "decrypted", "repacked", "audio", "transcoded", "ready")
 
 
 @contextlib.contextmanager
-def task_cache_lock(root: Path, checkpoint):
+def task_cache_lock(root: Path, checkpoint, *, wait: bool = True):
     """Serialize a task's cache lifecycle, including mux/commit and cleanup.
 
     The lock lives beside the task, not inside the directory being cleaned.
     Nonblocking OS locks keep cancellation responsive while another invocation
     is using the same cache. Windows locks one byte; POSIX uses flock.
     """
-    root.parent.mkdir(parents=True, exist_ok=True)
+    if wait:
+        root.parent.mkdir(parents=True, exist_ok=True)
     lock = root.with_name("." + root.name + ".resume.lock")
-    with lock.open("a+b") as handle:
+    # A cleaner must never create a marker (or wait for a running task).
+    with lock.open("a+b" if wait else "r+b") as handle:
         if os.name == "nt":
             import msvcrt
 
@@ -66,14 +68,20 @@ def task_cache_lock(root: Path, checkpoint):
                 acquire()
                 break
             except (BlockingIOError, PermissionError):
+                if not wait:
+                    raise
                 time.sleep(0.1)
             except OSError as exc:
-                if os.name != "nt" or exc.errno not in {13, 36}:
+                if not wait or os.name != "nt" or exc.errno not in {13, 36}:
                     raise
                 time.sleep(0.1)
         try:
             yield
         finally:
+            if wait:
+                # Nested part writes need not change the top-level directory's mtime.
+                with contextlib.suppress(OSError):
+                    os.utime(lock, None)
             release()
 
 

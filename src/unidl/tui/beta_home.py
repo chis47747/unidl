@@ -513,6 +513,7 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         Binding("pageup", "page_result(-1)", show=False),
         Binding("pagedown", "page_result(1)", show=False),
         Binding("ctrl+r", "reload_service", show=False),
+        Binding("ctrl+e", "toggle_pin_service", "Pin / Unpin", show=False),
         Binding("ctrl+y", "copy_key", show=False),
     ]
 
@@ -773,6 +774,11 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                     self.query_one("#filter", _SearchInput).value = ""
                 self.app.action_open_schedule()
                 return
+            if value == "tasks":
+                if self.query_one("#filter", _SearchInput).value == "/":
+                    self.query_one("#filter", _SearchInput).value = ""
+                self.app.action_open_transfers()
+                return
             if value not in MODES:
                 self.focus_search()
                 return
@@ -786,6 +792,9 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         ]
         choices.append(
             ("schedule", tr("schedule.title", default="Scheduled downloads"), "/schedule")
+        )
+        choices.append(
+            ("tasks", tr("transfers.title", default="Transfers & history"), "/tasks")
         )
         self.app.push_screen(_ChoicePicker(tr("beta.commands"), choices), chosen)
 
@@ -1049,6 +1058,23 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         else:
             await super().action_reload_service()
 
+    def action_toggle_pin_service(self) -> None:
+        options = self.query_one("#beta-results", OptionList)
+        idx = options.highlighted
+        if idx is None or not (0 <= idx < len(self._results)):
+            return
+        row = self._results[idx]
+        if row.service is None:
+            return
+        pinned = self.app.toggle_pin_service(row.service)
+        self.rebuild(preserve_selection=True)
+        msg = (
+            tr("home.notify.pinned", name=row.service.NAME, default=f"Pinned {row.service.NAME}")
+            if pinned
+            else tr("home.notify.unpinned", name=row.service.NAME, default=f"Unpinned {row.service.NAME}")
+        )
+        self.notify(msg, timeout=2)
+
     def rebuild(self, *, preserve_selection: bool = True) -> None:
         found = self.query("#beta-results")
         if not found:
@@ -1095,10 +1121,27 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             elif mode == "settings":
                 rows = [self._setting_row(hit) for hit in self._setting_hits(query)]
             elif mode in {"auto", "services"}:
+                pinned_ids = self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
+                pinned_pos = {sid: pos for pos, sid in enumerate(pinned_ids)}
                 services = [service for service in self.app.home_services if service_rank(service, query) < 3
                             and (mode == "services" or self._auto_shows("services"))]
-                services.sort(key=lambda service: (service_rank(service, query), service.NAME.casefold()))
-                rows = [_Result("service", service.NAME, service.ID, service=service) for service in services]
+                services.sort(
+                    key=lambda service: (
+                        service_rank(service, query),
+                        0 if service.ID in pinned_pos else 1,
+                        pinned_pos.get(service.ID, 9999),
+                        service.NAME.casefold(),
+                    )
+                )
+                rows = [
+                    _Result(
+                        "service",
+                        f"★ {service.NAME}" if service.ID in pinned_pos else service.NAME,
+                        service.ID,
+                        service=service,
+                    )
+                    for service in services
+                ]
                 if mode == "auto" and not _looks_like_path(query):
                     scoped_searches = [
                         _Result("catalog", tr("beta.action.catalog_scoped", query=keywords, service=service.NAME),
@@ -1238,6 +1281,11 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                 tab = "tab-radar" if cmd in {"radar", "upcoming"} else "tab-jobs"
                 self.app.action_open_schedule(initial_tab=tab)
                 return
+            if cmd in {"tasks", "transfers", "downloads", "history"}:
+                self.query_one("#filter", _SearchInput).value = ""
+                tab = "tab-history" if cmd == "history" else "tab-active"
+                self.app.action_open_transfers(initial_tab=tab)
+                return
             mode = COMMANDS.get(cmd)
             if mode is not None:
                 self.query_one("#filter", _SearchInput).value = rest.lstrip()
@@ -1315,6 +1363,8 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             [
                 ("/schedule", tr("schedule.title", default="Scheduled downloads")),
                 ("/radar", tr("schedule.tab.radar", default="Upcoming radar")),
+                ("/tasks", tr("transfers.title", default="Transfers & history")),
+                ("/history", tr("transfers.tab.history", default="History")),
             ]
         )
         return [

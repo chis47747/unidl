@@ -536,7 +536,15 @@ def download_stream(
     total_bytes = _known_segments_total_bytes(urls)
     if total_bytes is None and len(urls) == 1 and stream.size_bytes:
         total_bytes = stream.size_bytes
-    limiter = RateLimiter(max_speed) if max_speed else None
+    runtime = current_download_runtime()
+    limiter = (
+        RateLimiter(
+            max_speed,
+            runtime_limit_getter=(lambda: runtime.speed_limit_bps) if runtime is not None else None,
+        )
+        if (max_speed or runtime is not None)
+        else None
+    )
     if downloader == "auto":
         downloader = "python"
     prefer_curl = _should_prefer_curl(stream)
@@ -2942,21 +2950,52 @@ def _retry_failed_parallel_part_serially(
 
 
 class RateLimiter:
-    def __init__(self, bytes_per_second: int):
-        self.bytes_per_second = max(1, bytes_per_second)
+    def __init__(
+        self,
+        bytes_per_second: int | None = None,
+        *,
+        runtime_limit_getter: Callable[[], int | None] | None = None,
+    ):
+        self.bytes_per_second = max(1, int(bytes_per_second)) if bytes_per_second else None
+        self._runtime_limit_getter = runtime_limit_getter
+        self._active_limit = self._effective_limit()
         self.started = time.monotonic()
         self.consumed = 0
         self.lock = threading.Lock()
+
+    def _effective_limit(self) -> int | None:
+        if self._runtime_limit_getter is not None:
+            dyn = self._runtime_limit_getter()
+            if dyn is not None:
+                return max(1, int(dyn)) if dyn > 0 else None
+        return self.bytes_per_second
 
     def consume(self, size: int) -> None:
         if size <= 0:
             return
         with self.lock:
+            limit = self._effective_limit()
+            if limit is None:
+                self._active_limit = None
+                self.consumed = 0
+                return
+            now = time.monotonic()
+            if limit != self._active_limit:
+                self._active_limit = limit
+                self.started = now
+                self.consumed = 0
             self.consumed += size
-            target_elapsed = self.consumed / self.bytes_per_second
-            sleep_for = self.started + target_elapsed - time.monotonic()
-        if sleep_for > 0:
-            _runtime_sleep(sleep_for)
+            target_elapsed = self.consumed / limit
+            deadline = self.started + target_elapsed
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self._runtime_limit_getter is None:
+                _runtime_sleep(remaining)
+                return
+            # Do not leave this chunk waiting for an obsolete cap after L
+            # switches to Unlimited. The next chunk starts the new budget.
+            if self._effective_limit() != limit:
+                return
+            _runtime_sleep(min(remaining, 0.25))
 
 
 class _HostAdaptiveLimiter:

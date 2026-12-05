@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import datetime
 
 from . import template
 from .titles import Title, TitleKind
@@ -36,7 +37,7 @@ SOURCE = "WEB-DL"
 #: The kinds that get a release half. A live capture is named for when it was
 #: taken and an audio track for its artist and album; neither is a scene release,
 #: and bolting the vocabulary onto them would only make the names longer.
-RELEASE_KINDS = (TitleKind.MOVIE, TitleKind.EPISODE)
+RELEASE_KINDS = (TitleKind.MOVIE, TitleKind.EPISODE, TitleKind.EVENT)
 
 #: How UniDL's normalised range names are written into a file name. SDR is
 #: deliberately absent: the convention is to say nothing when there is nothing
@@ -265,6 +266,8 @@ def format_title(
 TITLE_TEMPLATES = {
     "episode": "{title}.{season_episode}.{episode_name?}",
     "movie": "{title}.{year?}",
+    "sports": "{league?}.{date?}.{title}.{session?}",
+    "live": "{channel?}.{title?}.{date}.{time}",
 }
 #: ``.1080p.SERVICE.WEB-DL.DDP5.1.Atmos.H.265.DV-GROUP``. The order is unshackle's,
 #: and the whole reason this is a setting is that the order is a preference:
@@ -324,10 +327,17 @@ def _styled_part(value: object, separator: str, *, unicode_filenames: bool = Tru
 TITLE_FIELDS = frozenset(
     {"title", "year", "season", "episode", "season_episode", "episode_name", "air_date", "edition"}
 )
+SPORTS_FIELDS = frozenset(
+    {"league", "date", "year", "title", "session", "round", "season_episode", "edition", "service"}
+)
+LIVE_FIELDS = frozenset(
+    {"channel", "title", "date", "time", "time_sec", "datetime", "mode", "service"}
+)
 #: and what the release half may say
 RELEASE_FIELDS = frozenset(
     {
         "quality",
+        "fps",
         "platform",
         "source",
         "audio",
@@ -374,11 +384,115 @@ def title_fields(
     }
 
 
+def sports_fields(
+    title: Title,
+    *,
+    separator: str = ".",
+    unicode_filenames: bool = True,
+) -> dict[str, str]:
+    """Structured fields for ``TitleKind.EVENT`` (sports / live-event VOD)."""
+    season = int(title.season or 0)
+    episode = int(title.episode or 0)
+    raw_date = _clean_air_date(getattr(title, "air_date", None))
+    if not raw_date and title.starts_at is not None:
+        raw_date = title.starts_at.strftime("%Y-%m-%d")
+    styled_title = _styled_part(title.name, separator, unicode_filenames=unicode_filenames)
+    title_fold = styled_title.casefold()
+
+    raw_league = str(getattr(title, "league", None) or "").strip()
+    styled_league = _styled_part(raw_league, separator, unicode_filenames=unicode_filenames) if raw_league else ""
+    if styled_league and title_fold.startswith(styled_league.casefold()):
+        styled_league = ""
+
+    date_val = raw_date if (raw_date and raw_date not in title.name) else ""
+    raw_year = str(title.year or (raw_date[:4] if raw_date else "") or "").strip()
+    year_val = raw_year if (raw_year and raw_year not in title.name) else ""
+
+    raw_session = str(title.episode_name or "").strip()
+    styled_session = _styled_part(raw_session, separator, unicode_filenames=unicode_filenames) if raw_session else ""
+    if styled_session and styled_session.casefold() == title_fold:
+        styled_session = ""
+
+    if episode > 0:
+        se_tag = f"S{season:02d}E{episode:02d}" if title.season is not None else f"E{episode:02d}"
+        round_tag = f"R{episode:02d}"
+    elif raw_date:
+        se_tag = raw_date
+        round_tag = ""
+    else:
+        se_tag = ""
+        round_tag = ""
+
+    edition = getattr(title, "edition", None)
+    service = str(title.service or "").strip().upper()
+    return {
+        "league": styled_league,
+        "date": date_val,
+        "year": year_val,
+        "title": styled_title,
+        "session": styled_session,
+        "round": round_tag,
+        "season_episode": se_tag,
+        "edition": _styled_part(edition, separator, unicode_filenames=unicode_filenames) if edition else "",
+        "service": _styled_part(service, separator, unicode_filenames=unicode_filenames) if service else "",
+    }
+
+
+def live_fields(
+    title: Title,
+    *,
+    separator: str = ".",
+    unicode_filenames: bool = True,
+    now: datetime | None = None,
+    live_mode: str = "",
+) -> dict[str, str]:
+    """Structured fields for live channel / program / station recordings."""
+    raw_channel = str(title.channel or "").strip()
+    if not raw_channel and title.kind in (TitleKind.CHANNEL, TitleKind.STATION):
+        raw_channel = str(title.name or "").strip()
+    styled_channel = _styled_part(raw_channel, separator, unicode_filenames=unicode_filenames) if raw_channel else ""
+
+    raw_name = str(title.name or "").strip()
+    raw_ep = str(title.episode_name or "").strip()
+    styled_name = _styled_part(raw_name, separator, unicode_filenames=unicode_filenames) if raw_name else ""
+    styled_ep = _styled_part(raw_ep, separator, unicode_filenames=unicode_filenames) if raw_ep else ""
+    if styled_channel and styled_name.casefold() == styled_channel.casefold():
+        styled_name = ""
+    if styled_channel and styled_ep.casefold() == styled_channel.casefold():
+        styled_ep = ""
+    if styled_name and styled_ep:
+        if styled_ep.casefold() == styled_name.casefold():
+            styled_title = styled_name
+        elif styled_ep.casefold().startswith(styled_name.casefold()):
+            styled_title = styled_ep
+        else:
+            styled_title = separator.join((styled_name, styled_ep))
+    else:
+        styled_title = styled_name or styled_ep
+
+    when = title.starts_at or now or datetime.now().astimezone()
+    data_mode = title.data.get("live_mode") if isinstance(title.data, dict) else ""
+    mode_norm = str(live_mode or data_mode or "").strip().lower()
+    mode_tag = "DVR" if mode_norm in {"vod", "dvr", "replay", "catchup"} else "LIVE"
+    service = str(title.service or "").strip().upper()
+    return {
+        "channel": styled_channel,
+        "title": styled_title,
+        "date": when.strftime("%Y-%m-%d"),
+        "time": when.strftime("%H-%M"),
+        "time_sec": when.strftime("%H-%M-%S"),
+        "datetime": when.strftime("%Y%m%d_%H%M%S"),
+        "mode": mode_tag,
+        "service": _styled_part(service, separator, unicode_filenames=unicode_filenames) if service else "",
+    }
+
+
 def save_name_for(
     title: Title,
     templates: dict[str, str] | None = None,
     *,
     unicode_filenames: bool | None = None,
+    now: datetime | None = None,
 ) -> str:
     """Build the ``--save-name`` UniDL will use."""
     tpl = templates or {}
@@ -389,6 +503,18 @@ def save_name_for(
     section_separator = style["section_separator"]
     word_separator = style["word_separator"]
     if title.kind in (TitleKind.CHANNEL, TitleKind.PROGRAM, TitleKind.STATION):
+        wanted_live = str(tpl.get("live") or "").strip()
+        if wanted_live:
+            fields = live_fields(
+                title,
+                separator=word_separator,
+                unicode_filenames=unicode_filenames,
+                now=now,
+                live_mode=str(tpl.get("live_mode") or ""),
+            )
+            rendered = template.render(_styled_template(wanted_live, section_separator), fields)
+            if rendered:
+                return rendered
         parts = [_styled_part(title.channel or title.name, word_separator, unicode_filenames=unicode_filenames)]
         if title.kind in (TitleKind.PROGRAM, TitleKind.STATION) and title.episode_name:
             parts.append(_styled_part(title.episode_name, word_separator, unicode_filenames=unicode_filenames))
@@ -403,6 +529,22 @@ def save_name_for(
         return format_title(
             title.name,
             episode_name=title.episode_name,
+            separator=section_separator,
+            unicode_filenames=unicode_filenames,
+        )
+
+    if title.kind is TitleKind.EVENT:
+        fields = sports_fields(title, separator=word_separator, unicode_filenames=unicode_filenames)
+        wanted_sports = str(tpl.get("sports") or TITLE_TEMPLATES["sports"]).strip()
+        if wanted_sports:
+            rendered = template.render(_styled_template(wanted_sports, section_separator), fields)
+            if rendered:
+                return rendered
+        return format_title(
+            title.name,
+            year=title.year,
+            episode_name=title.episode_name,
+            air_date=getattr(title, "air_date", None),
             separator=section_separator,
             unicode_filenames=unicode_filenames,
         )
@@ -496,6 +638,37 @@ def quality_of(streams: object) -> str:
             continue
         best = max(best, _release_height(width, height))
     return f"{best}p" if best else ""
+
+
+def fps_of(streams: object) -> str:
+    """``"50fps"`` / ``"60fps"`` / ``"24fps"`` for the highest-ranked selected video track."""
+    best_score = (-1, -1.0, -1)
+    best_fps = 0.0
+    for stream in streams or ():
+        if getattr(stream, "media_type", "") != "video":
+            continue
+        raw = getattr(stream, "frame_rate", None)
+        if not raw:
+            extra = getattr(stream, "extra", {})
+            if isinstance(extra, dict):
+                raw = extra.get("frame_rate") or extra.get("fps")
+        try:
+            fps = float(raw or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if fps <= 0:
+            continue
+        width, height = _dimensions(getattr(stream, "resolution", ""))
+        score = (_release_height(width, height), fps, int(getattr(stream, "bandwidth", 0) or 0))
+        if score > best_score:
+            best_score = score
+            best_fps = fps
+    if best_fps <= 0:
+        return ""
+    for nominal in (24, 25, 30, 48, 50, 60, 100, 120):
+        if abs(best_fps - nominal) <= 0.25:
+            return f"{nominal}fps"
+    return f"{int(round(best_fps))}fps"
 
 
 def range_of(streams: object) -> str:
@@ -724,7 +897,9 @@ def audio_lang_tag_of(streams: object, *, mode: str = "off") -> str:
 def release_suffix(
     *,
     quality: str = "",
+    fps: str = "",
     platform: str = "",
+    source: str = SOURCE,
     audio: str = "",
     audio_channels: str = "",
     audio_full: str = "",
@@ -749,8 +924,9 @@ def release_suffix(
     repack_text = "REPACK" if repack is True else clean_part(repack) if repack else ""
     fields = {
         "quality": clean_part(quality),
+        "fps": clean_part(fps),
         "platform": clean_part(platform),
-        "source": SOURCE,
+        "source": clean_tag(source) or SOURCE,
         "audio": clean_part(audio),
         "audio_channels": clean_part(audio_channels),
         "audio_full": clean_part(audio_full),
@@ -793,11 +969,15 @@ def release_base_name(save_name: str, *, platform: str = "") -> str:
     New exports retain the exact base separately. Legacy dot/space/hyphen names
     need their quality and platform removed together with the source suffix.
     """
-    markers = list(re.finditer(r"[. -]WEB-DL(?=[. -]|$)", save_name, flags=re.IGNORECASE))
+    markers = list(re.finditer(r"[. -](?:WEB-DL|LIVE|DVR)(?=[. -]|$)", save_name, flags=re.IGNORECASE))
     if not markers:
         return save_name
     prefix = save_name[:markers[-1].start()]
-    quality = re.search(r"[. -]\d{3,5}[pi](?:[. -]\w+)?$", prefix, flags=re.IGNORECASE)
+    quality = re.search(
+        r"[. -](?:\d{3,5}[pi](?:[. -]\d{2,3}fps)?|\d{2,3}fps)(?:[. -]\w+)?$",
+        prefix,
+        flags=re.IGNORECASE,
+    )
     if quality:
         return prefix[:quality.start()]
     if platform:
@@ -821,6 +1001,8 @@ def with_release(
     edition: str = "",
     repack: bool | str = False,
     lang_tag_mode: str = "off",
+    live_release_suffix: bool = False,
+    live_mode: str = "",
 ) -> str:
     """``save_name`` with the release half appended, for the kinds that take one.
 
@@ -828,9 +1010,19 @@ def with_release(
     permits exact regeneration with custom templates, even when the title
     itself contains release vocabulary.
     """
-    if title.kind not in RELEASE_KINDS or not save_name:
+    is_live_kind = title.kind in (TitleKind.CHANNEL, TitleKind.PROGRAM, TitleKind.STATION)
+    if not save_name or (title.kind not in RELEASE_KINDS and not (is_live_kind and live_release_suffix)):
         return save_name
-    has_release = any(marker in save_name for marker in (f".{SOURCE}", f" {SOURCE}", f"-{SOURCE}"))
+    source_tag = (
+        ("DVR" if str(live_mode or "").strip().lower() in {"vod", "dvr", "replay", "catchup"} else "LIVE")
+        if is_live_kind
+        else SOURCE
+    )
+    has_release = any(
+        marker in save_name
+        for tok in (SOURCE, "LIVE", "DVR")
+        for marker in (f".{tok}", f" {tok}", f"-{tok}")
+    )
     if base_name is not None:
         save_name = base_name
     elif has_release and not refresh:
@@ -842,7 +1034,9 @@ def with_release(
     resolved_edition = edition or str(getattr(title, "edition", "") or "")
     suffix = release_suffix(
         quality=quality_of(streams),
+        fps=fps_of(streams),
         platform=platform,
+        source=source_tag,
         **audio_fields_of(streams),
         video=video_of(streams),
         dynamic_range=range_of(streams),

@@ -120,6 +120,7 @@ class HomeScreen(Screen):
         Binding("ctrl+s", "app.global_settings", "Settings", show=False),
         Binding("escape", "app.global_quit", "Quit", show=False),
         Binding("ctrl+g", "cycle_service_view", "Service view", show=False),
+        Binding("ctrl+e", "toggle_pin_service", "Pin / Unpin", show=False),
         Binding("v", "cycle_service_view", "Service view", show=False),
         Binding("slash", "app.global_search", "Search", show=False),
         Binding("s", "app.global_settings", "Settings", show=False),
@@ -175,6 +176,8 @@ class HomeScreen(Screen):
             yield StatusChip("open_imports", id="chip-import")
             yield Static("[$gutter]·[/]", id="sep-schedule", classes="chip-sep")
             yield StatusChip("open_schedule", id="chip-schedule")
+            yield Static("[$gutter]·[/]", id="sep-tasks", classes="chip-sep")
+            yield StatusChip("open_tasks", id="chip-tasks")
 
     def compose(self) -> ComposeResult:
         yield from self.compose_header()
@@ -388,8 +391,25 @@ class HomeScreen(Screen):
         self._refresh_ready_chip()
         self._refresh_import_chip()
         self._refresh_schedule_chip()
+        self._refresh_tasks_chip()
         self._fit_statusline()
         self._render_setup_note()
+
+    def _refresh_tasks_chip(self) -> bool:
+        from .mini_dock import _controller_state
+
+        word = tr("home.chip.tasks", default="tasks")
+        items = list(getattr(self.app, "dock_items", ()) or ())
+        active = sum(1 for item in items if _controller_state(item) in {"running", "paused", "attention"})
+        if active:
+            markup = f"[$muted]{word}[/] [$ok]↓ {active}[/]"
+            plain = f"{word} {active}"
+        elif items:
+            markup = f"[$muted]{word}[/] [$accent]{len(items)}[/]"
+            plain = f"{word} {len(items)}"
+        else:
+            markup, plain = f"[$muted]{word}[/]", word
+        return self._set_chip("chip-tasks", markup, plain)
 
     def _refresh_schedule_chip(self) -> bool:
         word = tr("home.chip.schedule", default="schedule")
@@ -613,7 +633,7 @@ class HomeScreen(Screen):
         round. The import screen is still reachable with the row at its narrowest,
         by pasting the file's path into the box below.
         """
-        return ["chip-import", "chip-schedule", "chip-mode", "chip-ready", "chip-drm"]
+        return ["chip-import", "chip-tasks", "chip-schedule", "chip-mode", "chip-ready", "chip-drm"]
 
     def _fit_statusline(self) -> None:
         """Drop items from the right until the row fits.
@@ -627,7 +647,7 @@ class HomeScreen(Screen):
         # least important first, so this is the order they go
         droppable = self._fit_order()
         keep = [
-            "chip-cdm", "chip-drm", "chip-mode", "chip-ready", "chip-import", "chip-schedule",
+            "chip-cdm", "chip-drm", "chip-mode", "chip-ready", "chip-import", "chip-schedule", "chip-tasks",
         ]
 
         hidden: set[str] = set()
@@ -646,7 +666,8 @@ class HomeScreen(Screen):
         # a separator with nothing after it is just a dot
         for chip, sep in (("chip-drm", "sep-drm"), ("chip-mode", "sep-mode"),
                           ("chip-ready", "sep-ready"),
-                          ("chip-import", "sep-import"), ("chip-schedule", "sep-schedule")):
+                          ("chip-import", "sep-import"), ("chip-schedule", "sep-schedule"),
+                          ("chip-tasks", "sep-tasks")):
             found = self.query(f"#{sep}")
             if found:
                 found.first().display = chip not in hidden
@@ -667,6 +688,10 @@ class HomeScreen(Screen):
 
     def action_open_schedule(self) -> None:
         self.app.action_open_schedule()
+
+    def action_open_tasks(self) -> None:
+        items = list(getattr(self.app, "dock_items", ()) or ())
+        self.app.action_open_transfers(initial_tab="tab-active" if items else "tab-history")
 
     def action_open_readiness(self) -> None:
         """The whole report, from the chip that summarises it."""
@@ -900,9 +925,12 @@ class HomeScreen(Screen):
 
         services = list(self.app.home_services)
         self._built_service_ids = tuple(service.ID for service in services)
+        self._built_pinned_ids = (
+            self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
+        )
         self._render_services_heading(len(services))
         groups = self._groups_for_view(services)
-        show_group_heading = self._service_view() != "alphabetical"
+        show_group_heading = self._service_view() != "alphabetical" or len(groups) > 1
 
         number = 1
         for title, note, group in groups:
@@ -941,14 +969,35 @@ class HomeScreen(Screen):
         def alphabetical(group: list[type[Service]]) -> list[type[Service]]:
             return sorted(group, key=lambda service: service.NAME.lower())
 
-        if view == "alphabetical":
-            return [
-                (
-                    tr("home.section.services"),
-                    tr("home.count_available", count=len(services)),
-                    alphabetical(services),
+        pinned_ids = self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
+        pinned_section: list[tuple[str, str, list[type[Service]]]] = []
+        if pinned_ids:
+            by_id = {service.ID: service for service in services}
+            pinned_list = [by_id[sid] for sid in pinned_ids if sid in by_id]
+            if pinned_list:
+                pinned_set = {service.ID for service in pinned_list}
+                services = [service for service in services if service.ID not in pinned_set]
+                pinned_section.append(
+                    (
+                        f"★ {tr('home.section.pinned', default='Pinned')}",
+                        tr("home.count_available", count=len(pinned_list)),
+                        pinned_list,
+                    )
                 )
-            ]
+
+        if view == "alphabetical":
+            base = (
+                [
+                    (
+                        tr("home.section.services"),
+                        tr("home.count_available", count=len(services)),
+                        alphabetical(services),
+                    )
+                ]
+                if services
+                else []
+            )
+            return [*pinned_section, *base]
 
         buckets: dict[str, list[type[Service]]] = {}
         for service in services:
@@ -966,12 +1015,15 @@ class HomeScreen(Screen):
         if view == "country":
             order = sorted(buckets, key=lambda code: (code == "INTL", code))
             return [
-                (
-                    self._country_label(code),
-                    tr("home.count_available", count=len(buckets[code])),
-                    alphabetical(buckets[code]),
-                )
-                for code in order
+                *pinned_section,
+                *[
+                    (
+                        self._country_label(code),
+                        tr("home.count_available", count=len(buckets[code])),
+                        alphabetical(buckets[code]),
+                    )
+                    for code in order
+                ],
             ]
 
         order = ("video", "audio", "audio_video")
@@ -981,14 +1033,34 @@ class HomeScreen(Screen):
             "audio_video": tr("home.media.audio_video"),
         }
         return [
-            (
-                labels[code],
-                tr("home.count_available", count=len(buckets[code])),
-                alphabetical(buckets[code]),
-            )
-            for code in order
-            if code in buckets
+            *pinned_section,
+            *[
+                (
+                    labels[code],
+                    tr("home.count_available", count=len(buckets[code])),
+                    alphabetical(buckets[code]),
+                )
+                for code in order
+                if code in buckets
+            ],
         ]
+
+    def action_toggle_pin_service(self) -> None:
+        """Pin or unpin the currently highlighted service on the classic grid."""
+        if not self.USES_SERVICE_GRID or not self._visible:
+            return
+        idx = max(0, min(self._cursor, len(self._visible) - 1))
+        service = self._visible[idx].service
+        pinned = self.app.toggle_pin_service(service)
+        found = self.query("#filter")
+        needle = found.first(Input).value if found else ""
+        self.run_worker(self._rebuild_services(needle), exclusive=True, group="home-grid")
+        msg = (
+            tr("home.notify.pinned", name=service.NAME, default=f"Pinned {service.NAME}")
+            if pinned
+            else tr("home.notify.unpinned", name=service.NAME, default=f"Unpinned {service.NAME}")
+        )
+        self.notify(msg, timeout=2)
 
     @staticmethod
     def _country_label(code: str) -> str:
@@ -1054,7 +1126,12 @@ class HomeScreen(Screen):
             needle = found.first(Input).value if found else ""
         if self.USES_SERVICE_GRID:
             current_ids = tuple(service.ID for service in self.app.home_services)
-            if current_ids != self._built_service_ids:
+            current_pinned = (
+                self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
+            )
+            if current_ids != self._built_service_ids or current_pinned != getattr(
+                self, "_built_pinned_ids", ()
+            ):
                 self.run_worker(
                     self._rebuild_services(needle),
                     exclusive=True,

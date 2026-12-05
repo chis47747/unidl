@@ -2953,6 +2953,9 @@ ModalScreen {
     border: none;
     background: $base;
 }
+SettingsGroupScreen #body {
+    padding: 0 2 0 2;
+}
 #settings-group-list {
     height: 1fr;
     border: none;
@@ -4499,5 +4502,452 @@ ScheduleEditorModal {
     width: 1fr;
     height: 1;
     overflow: hidden;
+}
+
+/* ----------------------------------------------------- Transfers & MediaInfo */
+#delivery-done-actions {
+    display: none;
+    height: 1;
+    width: 100%;
+    padding: 0 2;
+    margin: 0;
+}
+#delivery-done-actions StatusChip {
+    margin: 0 2 0 0;
+}
+
+TransfersScreen #transfers-summary {
+    padding: 0 3;
+    height: 1;
+    color: $muted;
+}
+TransfersScreen #transfers-tabs {
+    height: 2;
+    margin: 0 2;
+    background: $base;
+}
+TransfersScreen #transfers-tabs Tab {
+    color: $muted;
+}
+TransfersScreen #transfers-tabs Tab.-active {
+    background: $highlight;
+    color: $accent;
+    text-style: bold;
+}
+TransfersScreen #transfers-body {
+    width: 100%;
+    height: 1fr;
+    padding: 1 2 0 2;
+}
+.short TransfersScreen #transfers-body {
+    padding: 0 2 0 2;
+}
+TransfersScreen #transfers-filter-row {
+    width: 100%;
+    height: 1;
+    margin: 0 0 1 0;
+}
+TransfersScreen #transfers-filter {
+    width: 100%;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    border-left: solid $rule;
+    background: $highlight;
+    color: $foreground;
+}
+TransfersScreen #transfers-filter:focus {
+    border-left: solid $accent;
+    background: $visual;
+}
+TransfersScreen #transfers-split {
+    width: 100%;
+    height: 1fr;
+}
+TransfersScreen #transfers-list {
+    width: 3fr;
+    height: 1fr;
+    border: none;
+    background: $base;
+    padding: 0;
+}
+TransfersScreen #transfers-list:focus > .option-list--option-highlighted {
+    background: $highlight;
+    color: $foreground;
+}
+TransfersScreen #transfers-detail-pane {
+    width: 2fr;
+    min-width: 28;
+    height: 1fr;
+    margin: 0 0 0 2;
+    padding: 0 1;
+    border-left: solid $rule;
+    scrollbar-size: 1 1;
+}
+TransfersScreen #transfers-split.stacked {
+    layout: vertical;
+}
+TransfersScreen #transfers-split.stacked #transfers-list {
+    width: 100%;
+    height: 1fr;
+}
+TransfersScreen #transfers-split.stacked #transfers-detail-pane {
+    width: 100%;
+    min-width: 0;
+    height: 7;
+    margin: 1 0 0 0;
+    padding: 1 1 0 1;
+    border-left: none;
+    border-top: solid $rule;
+}
+TransfersScreen #transfers-split.hide-detail #transfers-detail-pane {
+    display: none;
+}
+TransfersScreen #transfers-actions {
+    width: 100%;
+    height: 2;
+    margin: 1 0 0 0;
+    background: $base;
+    scrollbar-size-horizontal: 0;
+}
+TransfersScreen #transfers-actions Button {
+    width: auto;
+    margin: 0 1 0 0;
+    min-width: 10;
+    height: 1;
+    min-height: 1;
+    padding: 0 2;
+    border: none;
+    background: $recessed;
+    color: $fg2;
+}
+TransfersScreen #transfers-actions Button.-primary {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+TransfersScreen #transfers-actions Button.-primary:focus,
+TransfersScreen #transfers-actions Button.-primary:hover {
+    background: $accent;
+    color: $base;
+    text-style: bold underline;
+}
+TransfersScreen #transfers-actions Button:hover,
+TransfersScreen #transfers-actions Button:focus {
+    background: $hover;
+    color: $accent;
+}
+
+MediaInfoModal {
+    align: center middle;
+    background: $base 75%;
+}
+#media-info-card {
+    width: 88;
+    max-width: 94%;
+    height: auto;
+    max-height: 86%;
+    border: round $rule;
+    background: $recessed;
+    padding: 1 2 0 2;
+}
+#media-info-scroll {
+    width: 100%;
+    height: auto;
+    max-height: 20;
+    margin: 1 0 0 0;
+    padding: 0 1;
+    background: $base;
+    border: none;
+    scrollbar-size: 1 1;
+}
+#media-info-card.modal-card-flex #media-info-scroll {
+    height: 1fr;
+}
+#media-info-card .modal-card-actions {
+    height: 1;
+    margin: 1 0;
+}
+#media-info-card .modal-card-actions Button {
+    margin: 0 1 0 0;
+    height: 1;
+    border: none;
+    background: $base;
+    color: $fg2;
+}
+
+/* ------------------------------------------------------ Remote Notifications */
+NotificationManagerScreen #body {
+    padding: 0 2 0 2;
+}
+NotificationManagerScreen #notify-list {
+    width: 100%;
+    height: 1fr;
+    border: none;
+    background: $base;
+    padding: 0;
+}
+NotificationManagerScreen #notify-list:focus > .option-list--option-highlighted {
+    background: $highlight;
+    color: $foreground;
+}
+NotificationManagerScreen #notify-status {
+    padding: 0 1;
+    height: 1;
+    color: $muted;
+}
+NotificationManagerScreen #notify-actions {
+    width: 100%;
+    height: 2;
+    margin: 1 0 0 0;
+    background: $base;
+    scrollbar-size-horizontal: 0;
+}
+NotificationManagerScreen #notify-actions Button {
+    width: auto;
+    min-width: 10;
+    margin: 0 1 0 0;
+    padding: 0 2;
+    height: 1;
+    min-height: 1;
+    border: none;
+    background: $recessed;
+    color: $fg2;
+}
+NotificationManagerScreen #notify-actions Button.-primary {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+NotificationManagerScreen #notify-actions Button:hover,
+NotificationManagerScreen #notify-actions Button:focus {
+    background: $hover;
+    color: $accent;
+}
+NotificationManagerScreen #notify-actions Button.-primary:hover,
+NotificationManagerScreen #notify-actions Button.-primary:focus {
+    background: $accent;
+    color: $base;
+    text-style: bold underline;
+}
+_ChannelConfigModal {
+    align: center middle;
+    background: $base 75%;
+}
+#notify-editor-card {
+    width: 68;
+    max-width: 92%;
+    height: auto;
+    max-height: 85%;
+    border: round $rule;
+    background: $recessed;
+    padding: 1 2 0 2;
+}
+#notify-editor-scroll {
+    width: 100%;
+    height: auto;
+    max-height: 18;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    border: none;
+    scrollbar-size: 1 1;
+}
+#notify-editor-card.modal-card-flex #notify-editor-scroll {
+    height: 1fr;
+}
+#notify-editor-scroll VaultCheckbox {
+    width: 100%;
+    height: 1;
+    min-height: 1;
+    margin: 0 0 1 0;
+    padding: 0 1;
+    border: none;
+    border-left: solid transparent;
+    background: $base;
+    color: $fg2;
+}
+#notify-editor-scroll VaultCheckbox > .toggle--button {
+    width: 4;
+    min-width: 4;
+    color: $muted;
+    background: transparent;
+}
+#notify-editor-scroll VaultCheckbox.-on > .toggle--button {
+    color: $ok;
+    background: transparent;
+    text-style: bold;
+}
+#notify-editor-scroll VaultCheckbox > .toggle--label {
+    color: $fg2;
+}
+#notify-editor-scroll VaultCheckbox.-on > .toggle--label {
+    color: $foreground;
+    text-style: bold;
+}
+#notify-editor-scroll VaultCheckbox:focus {
+    border-left: solid $accent;
+    background: $highlight;
+    color: $foreground;
+}
+#notify-editor-scroll VaultCheckbox:focus > .toggle--label {
+    color: $foreground;
+    background: transparent;
+    text-style: bold;
+}
+.notify-field-label {
+    margin: 1 0 0 0;
+    height: 1;
+}
+.notify-secret-row {
+    width: 100%;
+    height: 1;
+}
+.notify-secret-row Input {
+    width: 1fr;
+}
+.notify-secret-reveal {
+    width: auto;
+    min-width: 6;
+    height: 1;
+    min-height: 1;
+    margin: 0 0 0 1;
+    padding: 0 1;
+    border: none;
+    background: $highlight;
+    color: $fg2;
+    text-style: none;
+}
+.notify-secret-reveal:hover,
+.notify-secret-reveal:focus {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+#notify-editor-scroll Input {
+    width: 100%;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    border-left: solid $rule;
+    background: $base;
+    color: $foreground;
+}
+#notify-editor-scroll .notify-secret-row Input {
+    width: 1fr;
+}
+#notify-editor-scroll Input:focus {
+    border-left: solid $accent;
+    background: $visual;
+}
+#notify-editor-card .modal-card-actions {
+    height: 1;
+    margin: 1 0;
+}
+#notify-editor-card .modal-card-actions Button {
+    margin: 0 0 0 1;
+    height: 1;
+    min-height: 1;
+    padding: 0 2;
+    border: none;
+    background: transparent;
+    color: $muted;
+}
+#notify-editor-card .modal-card-actions Button:focus,
+#notify-editor-card .modal-card-actions Button:hover {
+    background: $visual;
+    color: $foreground;
+}
+#notify-editor-card #notify-save {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+#notify-editor-card #notify-save:focus,
+#notify-editor-card #notify-save:hover {
+    background: $accent;
+    color: $base;
+    text-style: bold underline;
+}
+
+/* ----------------------------------------------------------- Track Presets */
+TrackPresetModal {
+    align: center middle;
+    background: $base 75%;
+}
+#preset-modal-card {
+    width: 74;
+    max-width: 92%;
+    height: auto;
+    max-height: 85%;
+    border: round $rule;
+    background: $recessed;
+    padding: 1 2 0 2;
+}
+#preset-modal-help {
+    height: auto;
+    margin: 0 0 1 0;
+}
+#preset-list {
+    width: 100%;
+    height: auto;
+    max-height: 14;
+    border: none;
+    background: $base;
+}
+#preset-modal-card.modal-card-flex #preset-list {
+    height: 1fr;
+}
+#preset-save-row {
+    width: 100%;
+    height: auto;
+    margin: 1 0 0 0;
+}
+#preset-name-input {
+    width: 1fr;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    border-left: solid $rule;
+    background: $highlight;
+    color: $foreground;
+}
+#preset-save-confirm {
+    margin: 0 0 0 1;
+    height: 1;
+    border: none;
+    background: $base;
+    color: $accent;
+}
+#preset-modal-card .modal-card-actions {
+    height: 1;
+    margin: 1 0;
+}
+#preset-modal-card .modal-card-actions Button {
+    margin: 0 1 0 0;
+    height: 1;
+    border: none;
+    background: $base;
+    color: $fg2;
+}
+
+/* ----------------------------------------------------- Error Quick-Fix Bar */
+#error-actions {
+    display: none;
+    width: 100%;
+    height: auto;
+    padding: 0 2 1 2;
+}
+.error-fix-btn {
+    margin: 0 1 0 0;
+    height: 1;
+    min-width: 12;
+    border: none;
+    background: $recessed;
+    color: $accent;
+}
+.error-fix-btn:hover {
+    background: $hover;
+    color: $foreground;
 }
 """

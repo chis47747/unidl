@@ -107,6 +107,19 @@ class DownloadRuntime:
         self._capture: DownloadRuntime | None = None
         self._capture_started = False
         self._closed = False
+        self._speed_limit_bps: int | None = None
+
+    @property
+    def speed_limit_bps(self) -> int | None:
+        return self._speed_limit_bps
+
+    def set_speed_limit(self, bytes_per_second: int | None) -> None:
+        with self._lock:
+            # None before the first override inherits the configured cap;
+            # zero explicitly overrides it with Unlimited.
+            self._speed_limit_bps = max(0, int(bytes_per_second or 0))
+            if self._capture is not None:
+                self._capture.set_speed_limit(self._speed_limit_bps)
 
     @property
     def stopped(self) -> bool:
@@ -151,6 +164,7 @@ class DownloadRuntime:
         """Keep capture I/O separate from the output and final mux resources."""
         child = DownloadRuntime()
         with self._lock:
+            child._speed_limit_bps = self._speed_limit_bps
             self._capture = child
             self._capture_started = True
         token = self.register_closer(child.shutdown)

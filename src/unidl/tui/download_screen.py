@@ -251,7 +251,10 @@ class DownloadScreen(AskHost):
         Binding("p", "pause_shortcut", "Pause / Resume", show=False),
         Binding("minus", "minimize_shortcut", "Minimize", show=False),
         Binding("ctrl+d", "minimize", "Minimize", show=False),
+        Binding("L", "cycle_speed_limit", "Speed limit", show=False),
+        Binding("P", "pick_track_preset", "Track preset", show=False),
         Binding("R", "retry_all_shortcut", "Retry failed", show=False),
+        Binding("o", "open_output_folder", "Open folder", show=False),
     ]
 
     #: the log is visible here, but its compact default still leaves progress
@@ -304,6 +307,10 @@ class DownloadScreen(AskHost):
             yield StatusChip(
                 "show_attachments", id="delivery-attachments", classes="chapter-chip"
             )
+        with Horizontal(id="delivery-done-actions"):
+            yield StatusChip("open_output_folder", id="delivery-open-folder", classes="chapter-chip")
+            yield StatusChip("copy_output_path", id="delivery-copy-path", classes="chapter-chip")
+            yield StatusChip("show_media_info", id="delivery-media-info", classes="chapter-chip")
         yield Static("", id="delivery-elapsed")
         with Horizontal(id="queue-summary-row"):
             yield Static("", id="queue-summary")
@@ -382,14 +389,34 @@ class DownloadScreen(AskHost):
             if self.can_minimize_now
             else []
         )
+        speed_hint: list[tuple[str, str]] = []
+        if self.controller.job_running and self._current_ask is None:
+            cur_bps = getattr(
+                getattr(getattr(self.controller, "engine", None), "downloader", None),
+                "live_speed_limit_bps",
+                None,
+            )
+            if cur_bps:
+                speed_hint = [("L", tr("delivery.limit_active", speed=format_speed(cur_bps), default=f"limit {format_speed(cur_bps)}"))]
+            else:
+                speed_hint = [("L", tr("delivery.limit_hint", default="speed limit"))]
+        done_hints: list[tuple[str, str]] = []
+        if self._showing_output_actions():
+            done_hints = [
+                ("o", tr("transfers.open_folder", default="open folder")),
+                ("c", tr("transfers.copy_path", default="copy path")),
+                ("m", tr("transfers.media_info", default="media info")),
+            ]
         return [
             ("^b", back),
             *minimize_hint,
             *pause_hint,
+            *speed_hint,
+            *done_hints,
             *self.queue_hints(),
-            *self.chapter_hints(),
+            *([] if done_hints else self.chapter_hints()),
             *self.lyrics_hints(),
-            *self.attachments_hints(),
+            *([] if done_hints else self.attachments_hints()),
             ("^l", log_action),
             ("drag", "select text to copy it"),
             ("^s", "settings"),
@@ -1298,6 +1325,7 @@ class DownloadScreen(AskHost):
             found = self.query(selector)
             if found:
                 found.first().display = wanted and not asking
+        self._refresh_done_actions()
 
     def _render_done_header(self) -> tuple[list[Any], int, int] | None:
         """Pure visual repaint of the finished delivery headline."""
@@ -1369,7 +1397,157 @@ class DownloadScreen(AskHost):
                     else (jobs[0].name if jobs else tr("delivery.finished"))
                 )
             emit_alert(alert_title, alert_body)
+        self._refresh_done_actions()
         self.refresh_keys()
+
+    def _primary_output_path(self):
+        from ..core.transfer_history import primary_artifact_path
+
+        jobs = (
+            self.controller.queue_jobs()
+            if callable(getattr(self.controller, "queue_jobs", None))
+            else list(getattr(self.controller, "jobs", ()))
+        )
+        for job in reversed(jobs):
+            details = getattr(job, "details", None)
+            outputs = getattr(details, "outputs", ()) if details is not None else ()
+            if outputs:
+                found = primary_artifact_path(outputs)
+                if found is not None:
+                    return found
+        return None
+
+    def _showing_output_actions(self) -> bool:
+        return (not self.controller.job_running and self._current_ask is None
+                and self._primary_output_path() is not None)
+
+    def action_chapter_shortcut(self) -> None:
+        if self._showing_output_actions():
+            self.action_copy_output_path()
+        else:
+            super().action_chapter_shortcut()
+
+    def action_attachment_shortcut(self) -> None:
+        if self._showing_output_actions():
+            self.action_show_media_info()
+        else:
+            super().action_attachment_shortcut()
+
+    def _refresh_done_actions(self) -> None:
+        rows = self.query("#delivery-done-actions")
+        if not rows:
+            return
+        row = rows.first()
+        primary = self._primary_output_path()
+        show = (
+            primary is not None
+            and not getattr(self.controller, "job_running", False)
+            and getattr(self, "_current_ask", None) is None
+        )
+        row.display = show
+        if not show:
+            return
+        folder_lbl = tr("transfers.open_folder", default="Open folder")
+        copy_lbl = tr("transfers.copy_path", default="Copy path")
+        info_lbl = tr("transfers.media_info", default="Media info")
+        for ident, key_ch, text, enabled in (
+            ("#delivery-open-folder", "o", folder_lbl, True),
+            ("#delivery-copy-path", "c", copy_lbl, True),
+            ("#delivery-media-info", "m", info_lbl, bool(primary and primary.is_file())),
+        ):
+            found = self.query(ident)
+            if found:
+                chip = found.first(StatusChip)
+                chip.display = enabled
+                chip.update(f"[$accent]{key_ch}[/] [$fg2]{text}[/]")
+
+    def _typing_in_input(self) -> bool:
+        from textual.widgets import Input, TextArea
+
+        return isinstance(self.focused, (Input, TextArea))
+
+    def action_open_output_folder(self) -> None:
+        if self._typing_in_input() or getattr(self, "_current_ask", None) is not None:
+            return
+        primary = self._primary_output_path()
+        if primary is None:
+            return
+        from ..core.transfer_history import open_in_file_manager
+
+        ok, detail = open_in_file_manager(primary)
+        if not ok:
+            self.app.notify(detail, severity="warning", timeout=3)
+
+    def action_copy_output_path(self) -> None:
+        if self._typing_in_input() or getattr(self, "_current_ask", None) is not None:
+            return
+        primary = self._primary_output_path()
+        if primary is None:
+            return
+        from .clipboard import write_system_clipboard
+
+        wrote = write_system_clipboard(str(primary))
+        try:
+            self.app.copy_to_clipboard(str(primary))
+            wrote = True
+        except Exception:
+            pass
+        if wrote:
+            self.app.notify(tr("transfers.path_copied", default="Output path copied."), timeout=2)
+
+    def action_show_media_info(self) -> None:
+        if self._typing_in_input() or getattr(self, "_current_ask", None) is not None:
+            return
+        primary = self._primary_output_path()
+        if primary is None or not primary.is_file():
+            return
+        from .transfers_screen import MediaInfoModal
+
+        self.app.push_screen(MediaInfoModal(primary))
+
+    def action_cycle_speed_limit(self) -> None:
+        if self._typing_in_input() or not getattr(self.controller, "job_running", False):
+            return
+        downloader = getattr(getattr(self.controller, "engine", None), "downloader", None)
+        setter = getattr(downloader, "set_live_speed_limit", None)
+        if not callable(setter):
+            return
+        steps: tuple[int | None, ...] = (
+            None,
+            20 * 1024 * 1024,
+            10 * 1024 * 1024,
+            5 * 1024 * 1024,
+            2 * 1024 * 1024,
+        )
+        current = getattr(downloader, "live_speed_limit_bps", None)
+        try:
+            idx = steps.index(current)
+            nxt = steps[(idx + 1) % len(steps)]
+        except ValueError:
+            nxt = steps[1]
+        setter(nxt)
+        label = (
+            tr("delivery.limit_unlimited", default="Speed limit: Unlimited")
+            if nxt is None
+            else tr("delivery.limit_set", speed=format_speed(nxt), default=f"Speed limit: {format_speed(nxt)}")
+        )
+        self.app.notify(label, timeout=2)
+        self.refresh_keys()
+
+    def action_pick_track_preset(self) -> None:
+        if self._typing_in_input():
+            return
+        from .preset_modal import TrackPresetModal
+
+        def applied(preset) -> None:
+            if preset is None:
+                return
+            self.app.notify(
+                tr("presets.applied", name=preset.name, default=f"Applied track preset: {preset.name}"),
+                timeout=2,
+            )
+
+        self.app.push_screen(TrackPresetModal(self.controller.settings), applied)
 
     def _effective_frame_width(self) -> int:
         left = self.query("#delivery-main-left")

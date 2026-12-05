@@ -1027,6 +1027,8 @@ class _TitleDelayEditor(_Editor):
 TEMPLATE_FIELDS = {
     "name_template_episode": naming.TITLE_FIELDS,
     "name_template_movie": naming.TITLE_FIELDS,
+    "name_template_sports": naming.SPORTS_FIELDS,
+    "name_template_live": naming.LIVE_FIELDS,
     "release_template": naming.RELEASE_FIELDS,
 }
 
@@ -1307,6 +1309,7 @@ class SettingsScreen(Screen):
             "resources",
             "storage",
             "proxy_manager",
+            "notifications_manager",
             "justwatch",
             "services_manager",
             "download_behavior",
@@ -1471,6 +1474,12 @@ class SettingsScreen(Screen):
             from .proxy_manager import ProxyManagerScreen
 
             self.app.push_screen(ProxyManagerScreen(self.globals), lambda _result: self.rebuild())
+            return
+
+        if spec.picker == "notifications_manager":
+            from .notification_manager import NotificationManagerScreen
+
+            self.app.push_screen(NotificationManagerScreen(self.globals), lambda _result: self.rebuild())
             return
 
         if spec.picker == "services_manager":

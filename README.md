@@ -15,11 +15,11 @@ The codebase keeps three layers strictly separated:
 ### Interactive TUI & Personalization
 
 - Full keyboard and mouse support with predictable one-level Back, Cancel, and double-`Esc` Quit behavior.
-- **Classic grid or search-first Beta Home**: browse services by A–Z, country, or media type, jump straight back via the **Recently used** bar, or enable **Beta interface** for unified search across services, exports, local vault keys, settings, JustWatch, URLs, and slash commands (`/schedule`, `/radar`, `/vault`, `/exports`, `/settings`).
+- **Classic grid or search-first Beta Home**: browse services by A–Z, country, or media type, pin favorite services (`ctrl+e`, `★ Pinned`), jump straight back via the **Recently used** bar, or enable **Beta interface** for unified search across services, exports, local vault keys, settings, JustWatch, URLs, and slash commands (`/tasks`, `/history`, `/schedule`, `/radar`, `/vault`, `/exports`, `/settings`).
 - **Live appearance customization**: 7 built-in themes (`Dark`, `Light`, `Tokyo Night`, `Catppuccin Mocha`, `Nord`, `Gruvbox`, `High Contrast`), 9 system accent presets, 12 Home banner color gradients, 3 layout densities (`Auto`, `Comfortable`, `Compact`), and a colorblind-friendly status palette (Okabe–Ito) — all with real-time preview before saving.
 - **12 interface languages**: English, Simplified Chinese, Traditional Chinese, Spanish, French, Portuguese, Italian, Japanese, Korean, Russian, German (`Deutsch`), and right-to-left Arabic, switchable live without dropping an active session.
-- **Background PiP downloads**: minimize active downloads (`-` / `ctrl+d`) into a floating bottom-right mini-window with multi-task switching (`‹ 1/N ›`), live progress, in-place pause/resume, double-click stop guard, and automatic narrow-terminal collapsing — shared with running scheduled downloads so you can keep browsing or start concurrent sessions.
-- **Everyday ergonomics**: `?` shortcuts reference modal, `ctrl+p` searchable command palette, `m` modified-only filter in Settings, unsaved-change protection in text editors, and optional completion alerts (desktop notification or terminal bell).
+- **Background PiP downloads & Transfer Center**: minimize active downloads (`-` / `ctrl+d`) into a floating bottom-right mini-window (`‹ 1/N ›`), or press `ctrl+j` to open **Transfers & history** (`Active` + persistent `transfers.json` `History`) with search, **Open folder** (`o`), **Copy path** (`c`), and `ffprobe` **Media info** (`m`).
+- **Everyday ergonomics**: `?` shortcuts reference modal, `ctrl+p` searchable command palette, `m` modified-only filter in Settings, live download speed limiting (`L`), named **Track presets** (`P`), estimated selection size & `[`/`]` group jump in the track picker, one-click error quick-fix buttons, unsaved-change protection, and remote push notifications (**Telegram**, **Discord**, **Bark**, **ntfy**, **HTTPS Webhook**).
 
 ### Scheduled Downloads & Upcoming Radar
 
@@ -36,7 +36,7 @@ The codebase keeps three layers strictly separated:
 - Independent video, audio, and subtitle filters (resolution, codec, HDR/Dolby Vision/HLG/HDR Vivid, Atmos/Audio Vivid, language, channels, subtitle kinds) and **Output scope** (`Normal package`, `Video`, `Audio`, `Subtitle`, or `Custom`) for targeted batches.
 - Optional **Dolby Vision + HDR10 hybrid** output via `dovi_tool`, optional chapter fetching/embedding, and title attachment preview/download.
 - Flexible delivery: `ffmpeg`, `mkvmerge`, `MP4Box`, or `No mux (original tracks)`, resumable segment checkpoints, optional pre-download **content-key verification**, and **mixed import queues** across UniDL and third-party export files.
-- Customizable filename and episode-folder templates with live preview and dot/space/hyphen styles derived from the tracks actually downloaded.
+- Customizable filename and episode-folder templates with live preview, dot/space/hyphen styles derived from downloaded tracks, optional Kodi/Jellyfin/Emby/Plex `.nfo` & poster artwork export, pre-download disk-space guard, and **Disk & cache** cleanup inside Storage settings.
 
 ### Live Recording
 
