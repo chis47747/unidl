@@ -5,18 +5,20 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
 
 from ..core.diagnostics import current_recorder
 from ..core.network import NetworkCancellation, SocketLease, network_checkpoint
-from .embedding import current_download_runtime, current_proxy_policy
+from .embedding import current_download_runtime, current_proxy_policy, managed_run
 from .resume_versions import observe_media_response
 
 try:  # Optional fast path for environments that ship httpx with HTTP/2 support.
@@ -96,6 +98,42 @@ def redirect_headers(
 
 def same_origin(source: str, target: str) -> bool:
     return _origin_from_url(source) == _origin_from_url(target)
+
+
+def curl_media_request(
+    args: list[str], url: str, headers: dict[str, str], *, output: Path | None = None, resume: bool = False,
+) -> tuple[subprocess.CompletedProcess[bytes], str]:
+    """Follow redirects explicitly: curl -L can forward custom secret headers."""
+    current = _encoded_http_url(url)
+    offset = output.stat().st_size if resume and output is not None and output.is_file() else 0
+    for _ in range(9):
+        command = [args[0], "--disable", "--globoff", "--proto", "=http,https", *args[1:]]
+        for name, value in headers.items():
+            command.extend(["-H", f"{name}: {value}"])
+        if output is not None:
+            command.extend(["-o", str(output)])
+        command.extend(["-w", "\n%{http_code}\n%{redirect_url}", "--url", current])
+        response = managed_run(command, capture_output=True, check=False)
+        fields = response.stdout.rsplit(b"\n", 2)
+        if len(fields) != 3 or not fields[1].isdigit():
+            if response.returncode:
+                return response, current
+            raise HttpClientError("Could not read the curl response status.")
+        body, status, location = fields
+        if int(status) not in {301, 302, 303, 307, 308}:
+            return subprocess.CompletedProcess(command, response.returncode, body, response.stderr), current
+        if output is not None and output.exists():
+            if offset:
+                with output.open("r+b") as partial:
+                    partial.truncate(offset)
+            else:
+                output.unlink()
+        if not location:
+            raise HttpClientError("Redirect response has no Location header.")
+        target = urljoin(current, _encoded_http_url(location.decode("utf-8")))
+        headers = redirect_headers(current, target, headers)
+        current = target
+    raise HttpClientError("Too many HTTP redirects.")
 
 
 def _request_proxy(url: str) -> str | None:
@@ -404,9 +442,23 @@ class NativeHttpClient:
                 and not (allow_range_status_200 and response.status == 200)
             ):
                 raise HttpClientError(f"Range request was not honored: HTTP {response.status} {response.reason}")
-            expected = (checked_range_length(_header_value(headers or {}, "range"),
-                                             response.get_header("Content-Range"), response.get_header("Content-Length"))
-                        if response.status == 206 else None)
+            if response.status == 206:
+                expected = checked_range_length(
+                    _header_value(headers or {}, "range"),
+                    response.get_header("Content-Range"),
+                    response.get_header("Content-Length"),
+                )
+            else:
+                expected = None
+                content_encoding = (response.get_header("Content-Encoding") or "").strip().lower()
+                raw_length = (response.get_header("Content-Length") or "").strip()
+                if (
+                    response.status == 200
+                    and content_encoding in {"", "identity"}
+                    and raw_length.isascii()
+                    and raw_length.isdigit()
+                ):
+                    expected = int(raw_length)
             total = 0
             low_speed = _LowSpeedWatch(low_speed_limit, low_speed_time, low_speed_min_bytes)
             while True:
@@ -417,7 +469,11 @@ class NativeHttpClient:
                 if not chunk:
                     break
                 if expected is not None and total + len(chunk) > expected:
-                    raise HttpClientError("Range response exceeds Content-Range.")
+                    raise HttpClientError(
+                        "Range response exceeds Content-Range."
+                        if response.status == 206
+                        else "HTTP response exceeds Content-Length."
+                    )
                 low_speed.add(len(chunk))
                 if limiter:
                     limiter.consume(len(chunk))
@@ -426,7 +482,11 @@ class NativeHttpClient:
                 if progress:
                     progress(len(chunk))
             if expected is not None and total != expected:
-                raise HttpClientError("Incomplete range response.")
+                raise HttpClientError(
+                    "Incomplete range response."
+                    if response.status == 206
+                    else f"Incomplete HTTP response: got {total} of {expected} bytes."
+                )
             return total, response
 
     def _request_once(

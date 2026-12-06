@@ -504,6 +504,7 @@ class QrWidget(Vertical):
                 78, modules.first()._width + self.parent.styles.gutter.width,
             )
         self.on_resize()
+        self.call_after_refresh(self.on_resize)
 
     def on_mount(self) -> None:
         if self._remote_fetch:
@@ -548,8 +549,15 @@ class QrWidget(Vertical):
         warning = self.query(".qr-size-error")
         if not modules or not warning:
             return
+        width = self.content_size.width
+        if width <= 0:
+            # Before Textual's first layout pass width is 0; wait for real
+            # geometry instead of flashing a transient "terminal too narrow" banner.
+            modules.first().display = True
+            warning.first().display = False
+            return
         child = modules.first()
-        fits = self.content_size.width >= child._width
+        fits = width >= child._width
         child.display = fits
         warning.first().display = not fits
 

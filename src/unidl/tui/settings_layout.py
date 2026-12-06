@@ -212,6 +212,9 @@ _MANAGER_GROUP_KEYS: dict[str, tuple[str, ...]] = {
         "live_release_suffix",
         "release_template",
         "release_tag",
+        "unicode_filenames",
+        "repack_tag",
+        "audio_lang_tag",
     ),
     "proxy_manager": ("proxy", "proxy_downloads"),
     "justwatch": (

@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from .embedding import (
 from .http_client import (
     HttpClientError,
     checked_range_length,
+    curl_media_request,
     get_global_http_client,
     http2_download_to_file,
     httpx_http2_available,
@@ -200,11 +202,29 @@ class _RangeProbeResult:
     crossed_origin: bool = False
 
 
-_HLS_KEY_CACHE: dict[str, bytes] = {}
-_HLS_KEY_LOCK = threading.Lock()
-_ALLOW_INSECURE_LOCALHOST_HLS_KEYS = False
-_DVR_SEQUENCE_WINDOW_CACHE: dict[tuple[str, str], tuple[int, int]] = {}
-_DVR_SEQUENCE_WINDOW_LOCK = threading.Lock()
+class _DeliveryCaches:
+    def __init__(self) -> None:
+        self.hls: dict[tuple[str, str, str | None], bytes] = {}
+        self.dvr: dict[tuple[str, str], tuple[int, int]] = {}
+        self.init_epoch = uuid.uuid4().hex
+        self.inits: dict[tuple[int, int], tuple[StreamInfo, SegmentInfo, bytes, bytes | None]] = {}
+        self.versions: dict[int, tuple[StreamInfo, _MediaVersions]] = {}
+        self.lock = threading.Lock()
+
+    def close(self) -> None:
+        with self.lock:
+            self.hls.clear()
+            self.dvr.clear()
+            self.inits.clear()
+            self.versions.clear()
+
+
+def _delivery_caches() -> _DeliveryCaches | None:
+    runtime = current_download_runtime()
+    return runtime.resource(_DeliveryCaches) if runtime is not None else None
+
+
+_ALLOW_INSECURE_LOCALHOST_HLS_KEYS: ContextVar[bool] = ContextVar("insecure_localhost_hls_keys", default=False)
 _HLS_SEGMENT_CIPHER_METHODS = {"AES_128", "AES_128_ECB", "BF_CBC_STRIPE", "CHACHA20"}
 _HLS_SAMPLE_ENCRYPTION_METHODS = {"CENC", "CBCS", "SAMPLE_AES", "SAMPLE_AES_CENC", "SAMPLE_AES_CTR", "BBTS"}
 # Tencent TV HLS-ENC restarts the original 8-byte-nonce ChaCha20 state at each
@@ -227,8 +247,7 @@ class DownloadError(RuntimeError):
 
 
 def set_allow_insecure_localhost_hls_keys(enabled: bool) -> None:
-    global _ALLOW_INSECURE_LOCALHOST_HLS_KEYS
-    _ALLOW_INSECURE_LOCALHOST_HLS_KEYS = bool(enabled)
+    _ALLOW_INSECURE_LOCALHOST_HLS_KEYS.set(bool(enabled))
 
 
 def _is_sabr_ump_stream(stream: StreamInfo) -> bool:
@@ -291,18 +310,18 @@ def prepare_dvr_sequence_windows(
                     _set_dvr_sequence_window(stream, window[0], window[1])
             continue
         cache_key = _dvr_sequence_group_key(group_streams[0])
-        if cache_key is not None:
-            with _DVR_SEQUENCE_WINDOW_LOCK:
-                cached = _DVR_SEQUENCE_WINDOW_CACHE.get(cache_key)
+        caches = _delivery_caches() if cache_key is not None else None
+        if caches is not None and not any(_declared_dvr_end(stream) is not None for stream in group_streams):
+            with caches.lock:
+                cached = caches.dvr.get(cache_key)
             if cached is not None:
                 current_starts = [start for start in (_dvr_sequence_start(stream) for stream in group_streams) if start is not None]
                 cached_start = max([cached[0], *current_starts]) if current_starts else cached[0]
                 cached_end = cached[1]
-                if cached_end < cached_start:
+                if cached_end >= cached_start:
+                    for stream in group_streams:
+                        _set_dvr_sequence_window(stream, cached_start, cached_end)
                     continue
-                for stream in group_streams:
-                    _set_dvr_sequence_window(stream, cached_start, cached_end)
-                continue
         if probe_network and _can_probe_json_dvr_group_once(group_streams):
             representative = _json_dvr_group_probe_stream(group_streams)
             try:
@@ -317,9 +336,9 @@ def prepare_dvr_sequence_windows(
                 window = None
             if window is not None:
                 start, end = window
-                if cache_key is not None:
-                    with _DVR_SEQUENCE_WINDOW_LOCK:
-                        _DVR_SEQUENCE_WINDOW_CACHE[cache_key] = (int(start), int(end))
+                if caches is not None:
+                    with caches.lock:
+                        caches.dvr[cache_key] = (int(start), int(end))
                 for stream in group_streams:
                     _set_dvr_sequence_window(stream, start, end)
                 continue
@@ -388,9 +407,9 @@ def prepare_dvr_sequence_windows(
         end = min(ends)
         if end < start:
             continue
-        if cache_key is not None:
-            with _DVR_SEQUENCE_WINDOW_LOCK:
-                _DVR_SEQUENCE_WINDOW_CACHE[cache_key] = (int(start), int(end))
+        if caches is not None:
+            with caches.lock:
+                caches.dvr[cache_key] = (int(start), int(end))
         for stream in group_streams:
             _set_dvr_sequence_window(stream, start, end)
 
@@ -1223,28 +1242,33 @@ def _probe_stream_dvr_sequence_window(
 
 
 def _apply_cached_dvr_sequence_window(stream: StreamInfo) -> None:
-    key = _dvr_sequence_group_key(stream)
-    if key is None:
+    start = _dvr_sequence_start(stream)
+    if start is None or _declared_dvr_end(stream) is not None:
         return
-    with _DVR_SEQUENCE_WINDOW_LOCK:
-        window = _DVR_SEQUENCE_WINDOW_CACHE.get(key)
+    key = _dvr_sequence_group_key(stream)
+    caches = _delivery_caches() if key is not None else None
+    if caches is None:
+        return
+    with caches.lock:
+        window = caches.dvr.get(key)
     if window is None:
         return
-    _set_dvr_sequence_window(stream, window[0], window[1])
+    _set_dvr_sequence_window(stream, max(start, window[0]), window[1])
+
+
+def _declared_dvr_end(stream: StreamInfo) -> int | None:
+    extra = stream.extra if isinstance(stream.extra, dict) else {}
+    return _int_extra(extra, _dvr_sequence_end_key(stream))
 
 
 def _remember_dvr_sequence_window(stream: StreamInfo, start: int, end: int) -> None:
     key = _dvr_sequence_group_key(stream)
-    if key is None or end < start:
+    if end < start:
         return
-    with _DVR_SEQUENCE_WINDOW_LOCK:
-        cached = _DVR_SEQUENCE_WINDOW_CACHE.get(key)
-        if cached is not None:
-            start = max(start, cached[0])
-            end = min(end, cached[1])
-            if end < start:
-                return
-        _DVR_SEQUENCE_WINDOW_CACHE[key] = (int(start), int(end))
+    caches = _delivery_caches() if key is not None else None
+    if caches is not None:
+        with caches.lock:
+            caches.dvr[key] = (int(start), int(end))
     _set_dvr_sequence_window(stream, int(start), int(end))
 
 
@@ -1952,28 +1976,8 @@ def _resume_output_key(output: Path) -> str:
     return str(Path(*parts)) if parts else str(output)
 
 
-class _ResumeInitCache:
-    """Verified bytes belong to this transfer, never to the picker or the next job."""
-
-    def __init__(self) -> None:
-        self.init_epoch = uuid.uuid4().hex
-        self.inits: dict[tuple[int, int], tuple[StreamInfo, SegmentInfo, bytes, bytes | None]] = {}
-        self.versions: dict[int, tuple[StreamInfo, _MediaVersions]] = {}
-        self.lock = threading.Lock()
-
-    def close(self) -> None:
-        with self.lock:
-            self.inits.clear()
-            self.versions.clear()
-
-
-def _resume_init_cache() -> _ResumeInitCache | None:
-    runtime = current_download_runtime()
-    return runtime.resource(_ResumeInitCache) if runtime is not None else None
-
-
 def _verified_init(stream: StreamInfo, segment: SegmentInfo) -> SegmentInfo:
-    if segment.data is None and (cache := _resume_init_cache()) is not None:
+    if segment.data is None and (cache := _delivery_caches()) is not None:
         with cache.lock:
             entry = cache.inits.get((id(stream), id(segment)))
         if entry is not None and entry[3] is not None:
@@ -2009,7 +2013,7 @@ def prepare_media_versions(
     stream: StreamInfo, headers: dict[str, str], timeout: int, temp_dir: str | Path | None,
 ) -> _MediaVersions | None:
     """Probe only previously observed validators, before restoring parts or whole-track checkpoints."""
-    if stream.is_live or stream.vod_resume_id or (cache := _resume_init_cache()) is None:
+    if stream.is_live or stream.vod_resume_id or (cache := _delivery_caches()) is None:
         return None
     with cache.lock:
         if entry := cache.versions.get(id(stream)):
@@ -2067,7 +2071,7 @@ def prepare_media_versions(
 def _resume_part_fingerprints(stream: StreamInfo, segments: list[SegmentInfo]) -> list[str]:
     result = []
     init = ""
-    cache = _resume_init_cache()
+    cache = _delivery_caches()
     versions = cache.versions.get(id(stream)) if cache is not None else None
     for segment in segments:
         if segment.index == -1:
@@ -2077,7 +2081,7 @@ def _resume_part_fingerprints(stream: StreamInfo, segments: list[SegmentInfo]) -
             part += ":" + resource + ":" + versions[1].changed.get(resource, "")
         if segment.index == -1:
             init = part
-            if segment.data is None and (cache := _resume_init_cache()) is not None:
+            if segment.data is None and (cache := _delivery_caches()) is not None:
                 # URL and range alone don't prove these bytes stayed the same.
                 init += ":" + cache.init_epoch
         result.append(hashlib.sha256(f"{init}:{part}".encode()).hexdigest() if init else part)
@@ -2099,7 +2103,7 @@ def prepare_resume_init(stream: StreamInfo, headers: dict[str, str], timeout: in
     for segment in stream.segments:
         if segment.index != -1 or segment.data is not None:
             continue
-        cache = _resume_init_cache()
+        cache = _delivery_caches()
         if cache is None:
             return
         slot = (id(stream), id(segment))
@@ -3313,16 +3317,23 @@ def _stream_part_to_file(
             tmp_out.replace(out)
             if permit:
                 permit.success()
+                permit = None
             return size
         except DownloadError as exc:
             last_error = exc
             if permit:
                 permit.failure(_is_adaptive_retryable_error(exc), error=exc)
+                permit = None
             abort_expired_vod_transfer(exc)
             try:
                 tmp_out.unlink()
             except OSError:
                 pass
+        except BaseException:
+            if permit:
+                permit.failure(False)
+                permit = None
+            raise
 
     plain_query_fallback = False
     partial_seeded = 0
@@ -3697,12 +3708,32 @@ def _copy_stream(source, target, limiter: RateLimiter | None, progress_bytes: _P
     return total
 
 
+def _response_header_ci(response, name: str) -> str | None:
+    getter = getattr(response, "get_header", None)
+    if callable(getter):
+        val = getter(name)
+        if val is not None:
+            return str(val)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == target and value is not None:
+                return str(value)
+    return None
+
+
 def _expected_response_size(response) -> int | None:
-    content_range_size = _content_range_response_size(response.headers.get("Content-Range") or response.headers.get("content-range"))
+    content_range_size = _content_range_response_size(_response_header_ci(response, "Content-Range"))
     if content_range_size is not None:
         return content_range_size
-    content_length = response.headers.get("Content-Length")
-    if content_length and content_length.isdigit():
+    content_encoding = (_response_header_ci(response, "Content-Encoding") or "").strip().lower()
+    if content_encoding not in {"", "identity"}:
+        return None
+    content_length = (_response_header_ci(response, "Content-Length") or "").strip()
+    if content_length.isascii() and content_length.isdigit():
         return int(content_length)
     return None
 
@@ -3781,12 +3812,19 @@ def _fetch_bytes(
             data = _curl_fetch_bytes(current_segment, headers=request_headers, retries=retries, request_timeout=request_timeout, limiter=limiter)
             if permit:
                 permit.success()
+                permit = None
             return _apply_hls_crypto(data, current_segment, hls_crypto, headers=request_headers, retries=retries, request_timeout=request_timeout)
         except DownloadError as exc:
             last_error = exc
             if permit:
                 permit.failure(_is_adaptive_retryable_error(exc), error=exc)
+                permit = None
             abort_expired_vod_transfer(exc)
+        except BaseException:
+            if permit:
+                permit.failure(False)
+                permit = None
+            raise
 
     for attempt in range(max(1, retries)):
         while True:
@@ -3814,26 +3852,36 @@ def _fetch_bytes(
                 expected_size = _expected_response_size(response)
                 if expected_size is not None and len(data) != expected_size:
                     raise DownloadError(f"Incomplete segment {_segment_label(current_segment)}: got {len(data)} of {expected_size} bytes.", url=current_segment.url)
+                non_retryable_crypto_error: DownloadError | None = None
                 try:
                     output = _apply_hls_crypto(data, current_segment, hls_crypto, headers=request_headers, retries=retries, request_timeout=request_timeout)
                     if permit:
                         permit.success()
+                        permit = None
                     return output
                 except DownloadError as exc:
                     if not _is_retryable_hls_crypto_error(current_segment, exc):
+                        if permit:
+                            permit.failure(False, error=exc)
+                            permit = None
+                        non_retryable_crypto_error = exc
                         raise
                     last_error = exc
                     if permit:
                         permit.failure(_is_adaptive_retryable_error(exc), error=exc)
+                        permit = None
                     _runtime_checkpoint()
                     if attempt + 1 < retries:
                         _runtime_sleep(_retry_delay(attempt))
                         break
                     break
             except (HTTPError, URLError, TimeoutError, OSError, http.client.HTTPException, HttpClientError, DownloadError) as exc:
+                if exc is non_retryable_crypto_error:
+                    raise
                 last_error = exc
                 if permit:
                     permit.failure(_is_adaptive_retryable_error(exc), error=exc)
+                    permit = None
                 abort_expired_vod_transfer(exc)
                 _runtime_checkpoint()
                 if stop_on_http_auth and (
@@ -4008,7 +4056,6 @@ def _run_curl_request(
         raise DownloadError("curl fallback is unavailable.", url=segment.url)
     args = [
         executable,
-        "-L",
         "--fail",
         "--silent",
         "--show-error",
@@ -4031,14 +4078,11 @@ def _run_curl_request(
     if segment.byte_range:
         start, end = segment.byte_range
         args.extend(["-r", f"{start}-{end}"])
-    for key, value in (headers or {}).items():
-        if key.lower() in {"accept-encoding", "range"}:
-            continue
-        args.extend(["-H", f"{key}: {value}"])
-    if output_path is not None:
-        args.extend(["-o", str(output_path)])
-    args.append(segment.url)
-    result = managed_run(args, capture_output=True)
+    request_headers = {key: value for key, value in (headers or {}).items() if key.lower() not in {"accept-encoding", "range"}}
+    try:
+        result, _ = curl_media_request(args, segment.url, request_headers, output=output_path, resume=resume)
+    except (HttpClientError, OSError, ValueError) as exc:
+        raise DownloadError(f"curl fallback failed: {_error_text(exc)}", url=segment.url) from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
         status = re.search(r"requested URL returned error: (401|403)\b", detail) if result.returncode == 22 else None
@@ -4136,22 +4180,18 @@ def _load_hls_key(segment: SegmentInfo, headers: dict[str, str] | None, retries:
     key_uri = segment.key_uri
     if not key_uri:
         return None
-    cached = _cached_hls_key(key_uri)
-    if cached is not None:
-        return cached
+    caches = _delivery_caches()
+    if caches is None:
+        return _fetch_hls_key(key_uri, headers, retries, request_timeout)
+    header_values = sorted((name.casefold(), value) for name, value in (headers or {}).items() if name.casefold() != "range")
+    session = hashlib.sha256(json.dumps(header_values).encode()).hexdigest()
+    cache_key = (key_uri, session, segment.key_id)
+    with caches.lock:
+        if (cached := caches.hls.get(cache_key)) is not None:
+            return cached
     data = _fetch_hls_key(key_uri, headers, retries, request_timeout)
-    _store_hls_key(key_uri, data)
-    return data
-
-
-def _cached_hls_key(key_uri: str) -> bytes | None:
-    with _HLS_KEY_LOCK:
-        return _HLS_KEY_CACHE.get(key_uri)
-
-
-def _store_hls_key(key_uri: str, data: bytes) -> None:
-    with _HLS_KEY_LOCK:
-        _HLS_KEY_CACHE[key_uri] = data
+    with caches.lock:
+        return caches.hls.setdefault(cache_key, data)
 
 
 def _fetch_hls_key(key_uri: str, headers: dict[str, str] | None, retries: int, request_timeout: int) -> bytes:
@@ -4184,7 +4224,7 @@ def _fetch_hls_key(key_uri: str, headers: dict[str, str] | None, retries: int, r
 
 
 def _should_fetch_hls_key_with_insecure_localhost_tls(parsed) -> bool:
-    if not _ALLOW_INSECURE_LOCALHOST_HLS_KEYS or parsed.scheme != "https":
+    if not _ALLOW_INSECURE_LOCALHOST_HLS_KEYS.get() or parsed.scheme != "https":
         return False
     host = (parsed.hostname or "").lower()
     return host in {"localhost", "127.0.0.1", "::1"}

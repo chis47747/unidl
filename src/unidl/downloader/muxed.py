@@ -95,6 +95,8 @@ def split_muxed_stream(stream: StreamInfo) -> list[StreamInfo]:
         }
         else "mka"
     )
+    raw_channels = stream.extra.get("muxed_audio_channels")
+    audio_channels = str(raw_channels).strip() if raw_channels not in (None, "") else None
     audio = replace(
         stream,
         media_type="audio",
@@ -104,7 +106,7 @@ def split_muxed_stream(stream: StreamInfo) -> list[StreamInfo]:
         role=stream.role or "Main",
         bandwidth=stream.extra.get("muxed_audio_bitrate"),
         codecs=audio_codec,
-        channels=stream.extra.get("muxed_audio_channels"),
+        channels=audio_channels,
         resolution=None,
         frame_rate=None,
         video_range=None,

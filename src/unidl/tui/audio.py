@@ -196,19 +196,22 @@ def _cover_bytes(source: str, headers: Mapping[str, str], proxy: str | None) -> 
     else:
         parsed = urlsplit(source)
         if parsed.scheme in {"http", "https"} and parsed.netloc:
-            kwargs: dict[str, Any] = {
-                "headers": dict(headers),
-                "timeout": (3.0, 6.0),
-                "stream": True,
-            }
-            if proxy:
-                kwargs["proxies"] = {"http": proxy, "https": proxy}
-            with requests.get(source, **kwargs) as response:
-                response.raise_for_status()
-                length = response.headers.get("Content-Length")
-                if length and int(length) > MAX_COVER_BYTES:
-                    raise ValueError("album cover is too large")
-                data = response.raw.read(MAX_COVER_BYTES + 1, decode_content=True)
+            with requests.Session() as session:
+                # Never inherit ambient ~/.netrc credentials for cover/poster previews.
+                session.trust_env = False
+                if proxy:
+                    session.proxies.update({"http": proxy, "https": proxy})
+                with session.get(
+                    source,
+                    headers=dict(headers),
+                    timeout=(3.0, 6.0),
+                    stream=True,
+                ) as response:
+                    response.raise_for_status()
+                    length = response.headers.get("Content-Length")
+                    if length and int(length) > MAX_COVER_BYTES:
+                        raise ValueError("album cover is too large")
+                    data = response.raw.read(MAX_COVER_BYTES + 1, decode_content=True)
         else:
             path = Path(unquote(parsed.path) if parsed.scheme == "file" else source).expanduser()
             data = path.read_bytes()

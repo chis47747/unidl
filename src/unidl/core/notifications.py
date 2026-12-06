@@ -8,8 +8,11 @@ under the ``notifications`` dictionary and all diagnostics/errors are redacted.
 
 from __future__ import annotations
 
+import atexit
 import logging
+import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -171,10 +174,36 @@ def validate_notification_url(url: str) -> str:
 
 def _scrub_channel_error(detail: str, secrets: tuple[str, ...]) -> str:
     cleaned = redact(str(detail or ""))
+    tokens: list[str] = []
     for secret in secrets:
-        if secret and len(secret) >= 4:
-            cleaned = cleaned.replace(secret, "<redacted>")
+        text = str(secret or "").strip()
+        if not text:
+            continue
+        if len(text) >= 4:
+            tokens.append(text)
+        if text.lower().startswith(("http://", "https://")):
+            parsed = urlsplit(text)
+            if parsed.password and len(parsed.password) >= 4:
+                tokens.append(parsed.password)
+            if parsed.username and len(parsed.username) >= 4:
+                tokens.append(parsed.username)
+            if parsed.path and parsed.path != "/" and len(parsed.path) >= 4:
+                if parsed.query:
+                    tokens.append(f"{parsed.path}?{parsed.query}")
+                tokens.append(parsed.path)
+                for seg in parsed.path.split("/"):
+                    if len(seg) >= 6 and seg.lower() not in {"webhooks", "webhook", "notify", "notification"}:
+                        tokens.append(seg)
+    # Strip longest tokens first and use case-insensitive matching for URLs/hosts.
+    for token in sorted(set(tokens), key=len, reverse=True):
+        cleaned = re.sub(re.escape(token), "<redacted>", cleaned, flags=re.IGNORECASE)
     return cleaned
+
+
+def _check_no_redirect(channel_id: str, resp: requests.Response) -> NotificationResult | None:
+    if 300 <= int(getattr(resp, "status_code", 0) or 0) < 400:
+        return NotificationResult(channel_id, False, f"HTTP {resp.status_code} redirect refused.")
+    return None
 
 
 def _send_telegram(entry: Mapping[str, Any], event: NotificationEvent, *, timeout: float) -> NotificationResult:
@@ -194,7 +223,11 @@ def _send_telegram(entry: Mapping[str, Any], event: NotificationEvent, *, timeou
             url,
             json={"chat_id": chat_id, "text": "\n".join(lines), "disable_web_page_preview": True},
             timeout=timeout,
+            allow_redirects=False,
         )
+        redir = _check_no_redirect("telegram", resp)
+        if redir is not None:
+            return redir
         resp.raise_for_status()
         return NotificationResult("telegram", True, "sent")
     except Exception as exc:
@@ -224,7 +257,10 @@ def _send_discord(entry: Mapping[str, Any], event: NotificationEvent, *, timeout
     if fields:
         embed["fields"] = fields[:10]
     try:
-        resp = requests.post(url, json={"embeds": [embed]}, timeout=timeout)
+        resp = requests.post(url, json={"embeds": [embed]}, timeout=timeout, allow_redirects=False)
+        redir = _check_no_redirect("discord", resp)
+        if redir is not None:
+            return redir
         resp.raise_for_status()
         return NotificationResult("discord", True, "sent")
     except Exception as exc:
@@ -249,7 +285,10 @@ def _send_bark(entry: Mapping[str, Any], event: NotificationEvent, *, timeout: f
         "group": group,
     }
     try:
-        resp = requests.post(url, json=payload, timeout=timeout)
+        resp = requests.post(url, json=payload, timeout=timeout, allow_redirects=False)
+        redir = _check_no_redirect("bark", resp)
+        if redir is not None:
+            return redir
         resp.raise_for_status()
         return NotificationResult("bark", True, "sent")
     except Exception as exc:
@@ -283,7 +322,11 @@ def _send_ntfy(entry: Mapping[str, Any], event: NotificationEvent, *, timeout: f
             data="\n".join(line for line in body_lines if line).encode("utf-8"),
             headers=headers,
             timeout=timeout,
+            allow_redirects=False,
         )
+        redir = _check_no_redirect("ntfy", resp)
+        if redir is not None:
+            return redir
         resp.raise_for_status()
         return NotificationResult("ntfy", True, "sent")
     except Exception as exc:
@@ -310,7 +353,10 @@ def _send_webhook(entry: Mapping[str, Any], event: NotificationEvent, *, timeout
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        resp = requests.post(url, json=payload, headers=headers, timeout=timeout, allow_redirects=False)
+        redir = _check_no_redirect("webhook", resp)
+        if redir is not None:
+            return redir
         resp.raise_for_status()
         return NotificationResult("webhook", True, "sent")
     except Exception as exc:
@@ -351,6 +397,26 @@ def dispatch_notification_sync(
     return results
 
 
+_PENDING_LOCK = threading.Lock()
+_PENDING_THREADS: set[threading.Thread] = set()
+
+
+def flush_pending_notifications(timeout: float = 4.0) -> None:
+    """Wait briefly for in-flight background notification threads on process exit."""
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    with _PENDING_LOCK:
+        pending = list(_PENDING_THREADS)
+    for thread in pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if thread.is_alive():
+            thread.join(timeout=remaining)
+
+
+atexit.register(flush_pending_notifications)
+
+
 def send_notification(
     store_or_cfg: Any,
     event: NotificationEvent,
@@ -366,13 +432,22 @@ def send_notification(
         return []
     if not async_dispatch:
         return dispatch_notification_sync(cfg, event, timeout=timeout)
+
+    def _run() -> None:
+        current = threading.current_thread()
+        try:
+            dispatch_notification_sync(cfg, event, timeout=timeout)
+        finally:
+            with _PENDING_LOCK:
+                _PENDING_THREADS.discard(current)
+
     thread = threading.Thread(
-        target=dispatch_notification_sync,
-        args=(cfg, event),
-        kwargs={"timeout": timeout},
+        target=_run,
         name=f"unidl-notify-{event.kind}",
         daemon=True,
     )
+    with _PENDING_LOCK:
+        _PENDING_THREADS.add(thread)
     thread.start()
     return []
 

@@ -20,6 +20,7 @@ from ..core.notifications import (
     load_notifications_config,
     save_notifications_config,
     send_test_notification,
+    validate_notification_url,
 )
 from .bidi import escape_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card
@@ -66,6 +67,14 @@ _EVENT_DEFAULTS = {
 }
 
 
+_URL_FIELDS: dict[str, tuple[str, ...]] = {
+    "discord": ("webhook_url",),
+    "bark": ("server_url",),
+    "ntfy": ("topic_url",),
+    "webhook": ("url",),
+}
+
+
 class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
     """Modal editor for one remote notification channel."""
 
@@ -80,6 +89,12 @@ class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
         super().__init__()
         self.channel_id = channel_id
         self.entry = dict(entry)
+        self._had_credentials = channel_configured(channel_id, entry)
+        self._user_toggled_enabled = False
+        self._error_snapshot: tuple[Any, ...] | None = None
+        self._field_keys: tuple[str, ...] = tuple(
+            field_key for field_key, _lbl, _secret, _ph in _CHANNEL_FIELDS.get(channel_id, ())
+        )
         self._secret_keys: tuple[str, ...] = tuple(
             field_key
             for field_key, _lbl, secret, _ph in _CHANNEL_FIELDS.get(channel_id, ())
@@ -112,7 +127,7 @@ class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
                                 id=f"notify-field-{field_key}",
                             )
                             yield Button(
-                                tr("tmdb.key_modal.toggle_show", default="Show"),
+                                tr("notifications.modal.toggle_show", default="Show"),
                                 id=f"notify-reveal-{field_key}",
                                 classes="notify-secret-reveal",
                             )
@@ -123,19 +138,24 @@ class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
                             password=False,
                             id=f"notify-field-{field_key}",
                         )
+            yield Static("", id="notify-editor-error")
             with Horizontal(classes="modal-card-actions"):
                 yield Button(tr("common.save", default="Save"), variant="primary", id="notify-save")
                 yield Button(tr("common.cancel", default="Cancel"), id="notify-cancel")
             key_pairs: list[tuple[str, str]] = [("^s", tr("common.save", default="Save"))]
             if self._secret_keys:
-                key_pairs.append(("^r", tr("tmdb.key_modal.toggle_show", default="Show")))
+                key_pairs.append(("^r", tr("notifications.modal.toggle_show", default="Show")))
             key_pairs.append(("esc", tr("common.cancel", default="Cancel")))
             yield KeyBar(*key_pairs)
 
-    def on_mount(self) -> None:
+    def _fit_card(self) -> None:
         fit_modal_card(self, "#notify-editor-card", "#notify-editor-scroll")
+
+    def on_mount(self) -> None:
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
         # Focus the first empty input so the user can configure immediately; otherwise the toggle.
-        for field_key, _lbl, _secret, _ph in _CHANNEL_FIELDS.get(self.channel_id, ()):
+        for field_key in self._field_keys:
             field = self.query_one(f"#notify-field-{field_key}", Input)
             if not field.value.strip():
                 field.focus()
@@ -143,16 +163,96 @@ class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
         self.query_one("#notify-ch-enabled", VaultCheckbox).focus()
 
     def on_resize(self) -> None:
-        fit_modal_card(self, "#notify-editor-card", "#notify-editor-scroll")
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
+
+    def _form_snapshot(self) -> tuple[Any, ...]:
+        return (
+            bool(self.query_one("#notify-ch-enabled", VaultCheckbox).value),
+            *(self.query_one(f"#notify-field-{k}", Input).value for k in self._field_keys),
+        )
+
+    def _show_error(self, message: str) -> None:
+        err = self.query_one("#notify-editor-error", Static)
+        if message:
+            self._error_snapshot = self._form_snapshot()
+            err.update(f"[$bad]{escape_markup(message)}[/]")
+            err.display = True
+        else:
+            self._error_snapshot = None
+            err.update("")
+            err.display = False
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
+
+    def on_checkbox_changed(self, event: VaultCheckbox.Changed) -> None:
+        if event.checkbox.id == "notify-ch-enabled":
+            self._user_toggled_enabled = True
+            if self._error_snapshot is not None and self._form_snapshot() != self._error_snapshot:
+                self._show_error("")
+
+    def on_input_changed(self, _event: Input.Changed) -> None:
+        if self._error_snapshot is not None and self._form_snapshot() != self._error_snapshot:
+            self._show_error("")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        iid = str(event.input.id or "")
+        if not iid.startswith("notify-field-"):
+            return
+        event.stop()
+        key = iid[len("notify-field-") :]
+        if key in self._field_keys:
+            idx = self._field_keys.index(key)
+            if idx + 1 < len(self._field_keys):
+                next_key = self._field_keys[idx + 1]
+                self.query_one(f"#notify-field-{next_key}", Input).focus()
+                return
+        self.action_save()
 
     def action_cancel(self) -> None:
         self.dismiss(None)
 
+    def go_back(self) -> bool:
+        self.dismiss(None)
+        return True
+
     def action_save(self) -> None:
         updated = dict(self.entry)
-        updated["enabled"] = bool(self.query_one("#notify-ch-enabled", VaultCheckbox).value)
-        for field_key, _lbl, _secret, _ph in _CHANNEL_FIELDS.get(self.channel_id, ()):
+        enabled = bool(self.query_one("#notify-ch-enabled", VaultCheckbox).value)
+        for field_key in self._field_keys:
             updated[field_key] = self.query_one(f"#notify-field-{field_key}", Input).value.strip()
+
+        # Validate URL fields whenever non-empty so broken or plain-HTTP endpoints fail immediately.
+        for url_key in _URL_FIELDS.get(self.channel_id, ()):
+            raw_url = str(updated.get(url_key) or "").strip()
+            if raw_url:
+                try:
+                    updated[url_key] = validate_notification_url(raw_url)
+                except ValueError as exc:
+                    self._show_error(str(exc))
+                    self.query_one(f"#notify-field-{url_key}", Input).focus()
+                    return
+
+        configured = channel_configured(self.channel_id, updated)
+        # First-time setup convenience: entering complete credentials without explicitly
+        # toggling the checkbox turns the channel on automatically.
+        if not self._had_credentials and not self._user_toggled_enabled and configured and not enabled:
+            enabled = True
+        updated["enabled"] = enabled
+
+        if enabled and not configured:
+            self._show_error(
+                tr(
+                    "notifications.error.incomplete",
+                    default="Fill in the required fields before enabling this channel.",
+                )
+            )
+            for field_key in self._field_keys:
+                if not updated.get(field_key):
+                    self.query_one(f"#notify-field-{field_key}", Input).focus()
+                    break
+            return
+
         self.dismiss(updated)
 
     def _set_field_reveal(self, field_key: str, *, reveal: bool) -> None:
@@ -160,9 +260,9 @@ class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
         field.password = not reveal
         btn = self.query_one(f"#notify-reveal-{field_key}", Button)
         btn.label = (
-            tr("tmdb.key_modal.toggle_hide", default="Hide")
+            tr("notifications.modal.toggle_hide", default="Hide")
             if reveal
-            else tr("tmdb.key_modal.toggle_show", default="Show")
+            else tr("notifications.modal.toggle_show", default="Show")
         )
 
     def _refresh_reveal_keybar(self) -> None:
@@ -170,9 +270,9 @@ class _ChannelConfigModal(ModalScreen[dict[str, Any] | None]):
             return
         any_hidden = any(self.query_one(f"#notify-field-{k}", Input).password for k in self._secret_keys)
         toggle_lbl = (
-            tr("tmdb.key_modal.toggle_show", default="Show")
+            tr("notifications.modal.toggle_show", default="Show")
             if any_hidden
-            else tr("tmdb.key_modal.toggle_hide", default="Hide")
+            else tr("notifications.modal.toggle_hide", default="Hide")
         )
         self.query_one(KeyBar).render_pairs(
             ("^s", tr("common.save", default="Save")),
@@ -221,6 +321,7 @@ class NotificationManagerScreen(Screen[None]):
         self.globals = globals_scope
         self._cfg: dict[str, Any] = {}
         self._row_ids: list[str] = []
+        self._testing = False
 
     def compose(self) -> ComposeResult:
         yield Chrome(can_go_back=True, show_search=False, show_settings=False)
@@ -255,11 +356,11 @@ class NotificationManagerScreen(Screen[None]):
 
     def rebuild(self) -> None:
         opt_list = self.query_one("#notify-list", OptionList)
-        prev_idx = opt_list.highlighted if opt_list.highlighted is not None else 0
+        prev_row_id = self._current_row_id()
         opt_list.clear_options()
         self._row_ids = []
 
-        rows_data: list[tuple[str, str, str, str]] = []
+        channel_rows: list[tuple[str, str, str, str]] = []
         for cid in CHANNEL_IDS:
             entry = self._cfg["channels"][cid]
             configured = channel_configured(cid, entry)
@@ -271,25 +372,43 @@ class NotificationManagerScreen(Screen[None]):
             else:
                 val, role = tr("notifications.state.unconfigured", default="Not configured"), "$dim"
             lbl = tr(f"notifications.channel.{cid}", default=_CHANNEL_NAMES.get(cid, cid))
-            rows_data.append((f"ch:{cid}", lbl, val, role))
+            channel_rows.append((f"ch:{cid}", lbl, val, role))
 
+        event_rows: list[tuple[str, str, str, str]] = []
         for ev in EVENT_KEYS:
             on = bool(self._cfg["events"].get(ev, False))
             lbl = tr(f"notifications.event.{ev}", default=_EVENT_DEFAULTS.get(ev, ev))
             val = tr("common.on", default="On") if on else tr("common.off", default="Off")
-            rows_data.append((f"ev:{ev}", lbl, val, "$ok" if on else "$muted"))
+            event_rows.append((f"ev:{ev}", lbl, val, "$ok" if on else "$muted"))
 
-        width = max(28, label_width([lbl for _id, lbl, _val, _role in rows_data]))
-        for row_id, lbl, val, role in rows_data:
+        all_labels = [lbl for _id, lbl, _val, _role in (*channel_rows, *event_rows)]
+        width = max(28, label_width(all_labels))
+
+        ch_hdr = tr("notifications.section.channels", default="CHANNELS")
+        self._row_ids.append("__hdr_channels__")
+        opt_list.add_option(Option(f"[$dim]{escape_markup(ch_hdr.upper())}[/]", id="__hdr_channels__", disabled=True))
+        for row_id, lbl, val, role in channel_rows:
             self._row_ids.append(row_id)
             prompt = setting_row(opt_list, lbl, f"[{role}]{escape_markup(val)}[/]", width)
             opt_list.add_option(Option(prompt, id=row_id))
 
+        ev_hdr = tr("notifications.section.events", default="EVENTS")
+        self._row_ids.append("__hdr_events__")
+        opt_list.add_option(Option(f"[$dim]{escape_markup(ev_hdr.upper())}[/]", id="__hdr_events__", disabled=True))
+        for row_id, lbl, val, role in event_rows:
+            self._row_ids.append(row_id)
+            prompt = setting_row(opt_list, lbl, f"[{role}]{escape_markup(val)}[/]", width)
+            opt_list.add_option(Option(prompt, id=row_id))
+
+        target_idx = next(
+            (i for i, rid in enumerate(self._row_ids) if rid == prev_row_id and not rid.startswith("__hdr_")),
+            next((i for i, rid in enumerate(self._row_ids) if not rid.startswith("__hdr_")), 0),
+        )
         if self._row_ids:
-            opt_list.highlighted = max(0, min(prev_idx, len(self._row_ids) - 1))
+            opt_list.highlighted = target_idx
 
         active = active_channels(self._cfg)
-        self.query_one("#notify-btn-test", Button).disabled = not bool(active)
+        self.query_one("#notify-btn-test", Button).disabled = self._testing or not bool(active)
         summary = (
             tr("notifications.active_count", count=len(active), default=f"{len(active)} active channel(s)")
             if active
@@ -301,15 +420,22 @@ class NotificationManagerScreen(Screen[None]):
         opt_list = self.query_one("#notify-list", OptionList)
         if opt_list.highlighted is None or not (0 <= opt_list.highlighted < len(self._row_ids)):
             return ""
-        return self._row_ids[opt_list.highlighted]
+        rid = self._row_ids[opt_list.highlighted]
+        return "" if rid.startswith("__hdr_") else rid
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self._activate_row(str(event.option.id or ""))
+        rid = str(event.option.id or "")
+        if rid and not rid.startswith("__hdr_"):
+            self._activate_row(rid)
 
     def action_activate(self) -> None:
+        if isinstance(self.focused, Button):
+            return
         self._activate_row(self._current_row_id())
 
     def action_toggle_selected(self) -> None:
+        if isinstance(self.focused, Button):
+            return
         row_id = self._current_row_id()
         if row_id.startswith("ev:"):
             ev = row_id[3:]
@@ -345,6 +471,8 @@ class NotificationManagerScreen(Screen[None]):
         self.app.push_screen(_ChannelConfigModal(cid, entry), done)
 
     def action_send_test(self) -> None:
+        if self._testing:
+            return
         active = active_channels(self._cfg)
         if not active:
             self.app.notify(
@@ -353,17 +481,33 @@ class NotificationManagerScreen(Screen[None]):
                 timeout=3,
             )
             return
+        self._testing = True
+        self.query_one("#notify-btn-test", Button).disabled = True
         self.query_one("#notify-status", Static).update(
             f"[$accent]{escape_markup(tr('notifications.testing', default='Sending test notification…'))}[/]"
         )
         self.run_worker(self._test_worker, thread=True, exclusive=True)
 
     def _test_worker(self) -> None:
-        results = send_test_notification(self._cfg)
-        self.app.call_from_thread(self._on_test_done, results)
+        results: list[Any] = []
+        error = ""
+        try:
+            results = send_test_notification(self._cfg)
+        except Exception as exc:
+            error = str(exc) or exc.__class__.__name__
+        try:
+            self.app.call_from_thread(self._on_test_done, results, error)
+        except Exception:
+            pass
 
-    def _on_test_done(self, results: list[Any]) -> None:
+    def _on_test_done(self, results: list[Any], error: str = "") -> None:
+        self._testing = False
         if not self.is_mounted:
+            return
+        self.query_one("#notify-btn-test", Button).disabled = not bool(active_channels(self._cfg))
+        if error:
+            self.query_one("#notify-status", Static).update(f"[$bad]✗ {escape_markup(error)}[/]")
+            self.app.notify(error, severity="error", timeout=5)
             return
         ok_count = sum(1 for r in results if r.ok)
         fail_bits = [f"{r.channel}: {r.detail}" for r in results if not r.ok]
@@ -378,7 +522,7 @@ class NotificationManagerScreen(Screen[None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "notify-btn-edit":
-            self.action_activate()
+            self._activate_row(self._current_row_id())
         elif event.button.id == "notify-btn-test":
             self.action_send_test()
 

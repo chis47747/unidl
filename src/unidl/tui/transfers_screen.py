@@ -13,7 +13,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, OptionList, Static, Tab, Tabs
 from textual.widgets.option_list import Option
 
-from ..core.i18n import tr
+from ..core.i18n import cell_width, tr
 from ..core.scheduler import format_local_time
 from ..core.transfer_history import (
     TransferRecord,
@@ -43,8 +43,19 @@ from .terminal_progress import format_speed, parse_frame_metrics
 _SPINNER_FRAMES = "⣾⣽⣻⢿⡿⣟⣯⣷"
 
 
+def _active_option_id(item: Any) -> str:
+    kind, ident = _dock_item_key(item)
+    return f"{kind}:{ident}"
+
+
 def _safe(text: object) -> str:
     return escape_markup(str(text or ""))
+
+
+def _pad_label(label: str, width: int) -> str:
+    """Pad a display label by terminal cell width so CJK/wide locales align cleanly."""
+    pad = " " * max(1, width - cell_width(label))
+    return f"{_safe(label)}{pad}"
 
 
 def _copy_text(app: Any, text: str) -> bool:
@@ -90,7 +101,7 @@ class MediaInfoModal(ModalScreen[None]):
                     f"[$dim]{_safe(tr('media_info.loading', default='Probing media streams with ffprobe…'))}[/]",
                     id="media-info-body",
                 )
-            with Horizontal(classes="modal-card-actions"):
+            with HorizontalScroll(classes="modal-card-actions"):
                 yield Button(tr("transfers.open_folder", default="Open folder"), id="media-info-open")
                 yield Button(tr("media_info.copy", default="Copy"), id="media-info-copy")
                 yield Button(tr("common.close", default="Close"), id="media-info-close")
@@ -100,12 +111,17 @@ class MediaInfoModal(ModalScreen[None]):
                 ("esc", tr("common.close", default="Close")),
             )
 
-    def on_mount(self) -> None:
+    def _fit_card(self) -> None:
         fit_modal_card(self, "#media-info-card", "#media-info-scroll")
+
+    def on_mount(self) -> None:
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
         self.run_worker(self._probe_worker, thread=True, exclusive=True)
 
     def on_resize(self) -> None:
-        fit_modal_card(self, "#media-info-card", "#media-info-scroll")
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
 
     def _probe_worker(self) -> None:
         ffprobe_bin: str | None = None
@@ -131,22 +147,33 @@ class MediaInfoModal(ModalScreen[None]):
         if error:
             body.update(f"[$bad]{_safe(error)}[/]")
             self._plain_summary = f"{self.media_path}\n{error}"
+            self._fit_card()
+            self.call_after_refresh(self._fit_card)
             return
         self._rows = list(rows)
         if not rows:
             body.update(f"[$dim]{_safe(tr('media_info.empty', default='No media stream metadata found.'))}[/]")
             self._plain_summary = str(self.media_path)
+            self._fit_card()
+            self.call_after_refresh(self._fit_card)
             return
+        label_col = min(22, max(12, *(cell_width(label) for label, _ in rows)) + 2)
         lines: list[str] = []
         plain: list[str] = [str(self.media_path)]
         for label, value in rows:
-            lines.append(f"[$muted]{_safe(label):<16}[/]  [$fg]{_safe(value)}[/]")
+            lines.append(f"[$muted]{_pad_label(label, label_col)}[/] [$foreground]{_safe(value)}[/]")
             plain.append(f"{label}: {value}")
         body.update("\n".join(lines))
         self._plain_summary = "\n".join(plain)
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+    def go_back(self) -> bool:
+        self.dismiss(None)
+        return True
 
     def action_copy_info(self) -> None:
         text = self._plain_summary or str(self.media_path)
@@ -174,7 +201,7 @@ class TransfersScreen(Screen[None]):
     BINDINGS = [
         Binding("ctrl+b", "go_back_action", "Back", show=False),
         Binding("b", "back_shortcut", "Back", show=False),
-        Binding("escape", "app.global_quit", "Quit", show=False),
+        Binding("escape", "handle_escape", "Quit", show=False, priority=True),
         Binding("1", "switch_tab_key('tab-active')", "Active", show=False),
         Binding("2", "switch_tab_key('tab-history')", "History", show=False),
         Binding("slash", "focus_filter", "Filter", show=False),
@@ -200,6 +227,7 @@ class TransfersScreen(Screen[None]):
         self._clear_armed_at: float = 0.0
         self._poll_timer = None
         self._last_active_sig: Any = None
+        self._last_history_sig: Any = None
 
     def compose(self) -> ComposeResult:
         yield Chrome(can_go_back=True, show_search=False, show_settings=True)
@@ -275,12 +303,28 @@ class TransfersScreen(Screen[None]):
     def _current_dock_items(self) -> list[Any]:
         return list(getattr(self.app, "dock_items", ()) or ())
 
+    def _history_signature(self) -> tuple[Any, ...]:
+        store = getattr(self.app, "transfer_store", None)
+        if store is None:
+            return ()
+        query = self.query_one("#transfers-filter", Input).value if self.is_mounted else ""
+        records = store.list_records(query=query)
+        return (
+            query,
+            len(records),
+            tuple((r.id, r.status, r.finished_at) for r in records[:8]),
+        )
+
     def _poll_active(self) -> None:
         if not self.is_mounted or not self.is_current:
             return
         self._render_summary()
         if self._active_tab == "tab-active":
             self._refresh_active_list(force=False)
+        else:
+            sig = self._history_signature()
+            if sig != self._last_history_sig:
+                self._refresh_history_list()
 
     def _sync_tab_chrome(self) -> None:
         is_active = self._active_tab == "tab-active"
@@ -314,13 +358,20 @@ class TransfersScreen(Screen[None]):
 
     def _render_summary(self) -> None:
         items = self._current_dock_items()
-        active_running = sum(1 for item in items if _controller_state(item) in {"running", "paused", "attention"})
+        active_running = sum(1 for item in items if _controller_state(item) == "running")
+        active_paused = sum(1 for item in items if _controller_state(item) == "paused")
         store = getattr(self.app, "transfer_store", None)
         stats = store.summary() if store is not None else {"total": 0, "done": 0, "failed": 0}
+        state_bits: list[str] = []
+        if active_running:
+            state_bits.append(f"[$ok]{active_running} {_safe(tr('transfers.running_short', default='running'))}[/]")
+        if active_paused:
+            state_bits.append(f"[$warn]{active_paused} {_safe(tr('transfers.paused_short', default='paused'))}[/]")
+        state_note = f" ({', '.join(state_bits)})" if state_bits else ""
         text = (
             f"[$muted]{_safe(tr('transfers.tab.active', default='Active'))}[/] "
             f"[bold $accent]{len(items)}[/]"
-            + (f" [$ok]({active_running} {_safe(tr('transfers.running_short', default='running'))})[/]" if active_running else "")
+            + state_note
             + f"  [$gutter]·[/]  [$muted]{_safe(tr('transfers.tab.history', default='History'))}[/] "
             f"[$fg2]{stats['total']}[/]"
             + (f"  [$ok]✓ {stats['done']}[/]" if stats.get("done") else "")
@@ -371,7 +422,7 @@ class TransfersScreen(Screen[None]):
 
         target_idx = 0
         for idx, item in enumerate(items):
-            key = _dock_item_key(item)
+            key = _active_option_id(item)
             if key == prev_key:
                 target_idx = idx
             is_sched = isinstance(item, ScheduledDockItem)
@@ -397,7 +448,7 @@ class TransfersScreen(Screen[None]):
             opt_list.add_option(Option(prompt, id=key))
 
         opt_list.highlighted = target_idx
-        self._selected_active_key = _dock_item_key(items[target_idx])
+        self._selected_active_key = _active_option_id(items[target_idx])
         self._render_active_detail(items[target_idx])
         self._sync_action_buttons()
 
@@ -406,6 +457,11 @@ class TransfersScreen(Screen[None]):
         query = self.query_one("#transfers-filter", Input).value if self.is_mounted else ""
         records = store.list_records(query=query) if store is not None else []
         self._history_records = records
+        self._last_history_sig = (
+            query,
+            len(records),
+            tuple((r.id, r.status, r.finished_at) for r in records[:8]),
+        )
 
         opt_list = self.query_one("#transfers-list", OptionList)
         prev_id = self._selected_record_id
@@ -437,7 +493,7 @@ class TransfersScreen(Screen[None]):
             tail_markup = f"  [$dim]{_safe(_clip(tail, 28))}[/]" if tail else ""
             prompt = (
                 f"[${role}]{glyph}[/] {src_tag}[$accent]{_safe(rec.service_id or '?')}[/]  "
-                f"[$fg]{_safe(_clip(visual_text(rec.display_name), 36))}[/]{tail_markup}"
+                f"[$foreground]{_safe(_clip(visual_text(rec.display_name), 36))}[/]{tail_markup}"
             )
             opt_list.add_option(Option(prompt, id=rec.id))
 
@@ -450,7 +506,7 @@ class TransfersScreen(Screen[None]):
         if self._active_tab != "tab-active" or not self._active_items:
             return None
         for item in self._active_items:
-            if _dock_item_key(item) == self._selected_active_key:
+            if _active_option_id(item) == self._selected_active_key:
                 return item
         return self._active_items[0]
 
@@ -477,22 +533,28 @@ class TransfersScreen(Screen[None]):
         pct, speed_bps, _ = parse_frame_metrics(rows, spinner_chars=_SPINNER_FRAMES)
         elapsed = _elapsed_for(item)
 
+        lbl_status = tr("transfers.field.status", default="Status")
+        lbl_progress = tr("transfers.field.progress", default="Progress")
+        lbl_stage = tr("transfers.field.stage", default="Stage")
+        lbl_elapsed = tr("transfers.field.elapsed", default="Elapsed")
+        col_w = max(10, *(cell_width(s) for s in (lbl_status, lbl_progress, lbl_stage, lbl_elapsed))) + 2
+
         lines = [
-            f"[bold $fg]{_safe(visual_text(title))}[/]",
+            f"[bold $foreground]{_safe(visual_text(title))}[/]",
             f"[$muted]{_safe(svc)}  ·  {_safe(tr('transfers.kind.scheduled', default='Scheduled') if is_sched else tr('transfers.kind.manual', default='Manual'))}[/]",
             "[$gutter]──────────────────────────[/]",
-            f"[$muted]{_safe(tr('transfers.field.status', default='Status')):<10}[/]  [$accent]{_safe(state)}[/]",
+            f"[$muted]{_pad_label(lbl_status, col_w)}[/] [$accent]{_safe(state)}[/]",
         ]
         if pct is not None:
             spd = format_speed(speed_bps)
             lines.append(
-                f"[$muted]{_safe(tr('transfers.field.progress', default='Progress')):<10}[/]  "
+                f"[$muted]{_pad_label(lbl_progress, col_w)}[/] "
                 f"[$accent]{_bar(pct, 16)}[/] {pct}%" + (f" · {spd}" if spd else "")
             )
         elif is_sched:
-            lines.append(f"[$muted]{_safe(tr('transfers.field.stage', default='Stage')):<10}[/]  [$fg2]{_safe(_stage_label(item.stage))}[/]")
+            lines.append(f"[$muted]{_pad_label(lbl_stage, col_w)}[/] [$fg2]{_safe(_stage_label(item.stage))}[/]")
         if elapsed:
-            lines.append(f"[$muted]{_safe(tr('transfers.field.elapsed', default='Elapsed')):<10}[/]  [$fg2]{_safe(elapsed)}[/]")
+            lines.append(f"[$muted]{_pad_label(lbl_elapsed, col_w)}[/] [$fg2]{_safe(elapsed)}[/]")
         if rows:
             lines.append("")
             for row in rows[:5]:
@@ -507,27 +569,38 @@ class TransfersScreen(Screen[None]):
             )
             return
         status_role = {"done": "ok", "failed": "bad", "cancelled": "warn"}.get(rec.status, "muted")
+        lbl_status = tr("transfers.field.status", default="Status")
+        lbl_finished = tr("transfers.field.finished", default="Finished")
+        lbl_quality = tr("transfers.field.quality", default="Quality")
+        lbl_size = tr("transfers.field.size", default="Size")
+        lbl_elapsed = tr("transfers.field.elapsed", default="Elapsed")
+        col_w = max(10, *(cell_width(s) for s in (lbl_status, lbl_finished, lbl_quality, lbl_size, lbl_elapsed))) + 2
         lines = [
-            f"[bold $fg]{_safe(visual_text(rec.display_name))}[/]",
+            f"[bold $foreground]{_safe(visual_text(rec.display_name))}[/]",
             f"[$muted]{_safe(rec.service_name or rec.service_id)}  ·  {_safe(rec.source)}[/]",
             "[$gutter]──────────────────────────[/]",
-            f"[$muted]{_safe(tr('transfers.field.status', default='Status')):<10}[/]  [${status_role}]{_safe(rec.status)}[/]",
-            f"[$muted]{_safe(tr('transfers.field.finished', default='Finished')):<10}[/]  [$fg2]{_safe(format_local_time(rec.finished_at))}[/]",
+            f"[$muted]{_pad_label(lbl_status, col_w)}[/] [${status_role}]{_safe(rec.status)}[/]",
+            f"[$muted]{_pad_label(lbl_finished, col_w)}[/] [$fg2]{_safe(format_local_time(rec.finished_at))}[/]",
         ]
         if rec.quality_summary:
-            lines.append(f"[$muted]{_safe(tr('transfers.field.quality', default='Quality')):<10}[/]  [$fg2]{_safe(rec.quality_summary)}[/]")
+            lines.append(f"[$muted]{_pad_label(lbl_quality, col_w)}[/] [$fg2]{_safe(rec.quality_summary)}[/]")
         size_str = format_size_bytes(rec.size_bytes)
         if size_str:
-            lines.append(f"[$muted]{_safe(tr('transfers.field.size', default='Size')):<10}[/]  [$fg2]{_safe(size_str)}[/]")
+            lines.append(f"[$muted]{_pad_label(lbl_size, col_w)}[/] [$fg2]{_safe(size_str)}[/]")
         el_str = format_elapsed(rec.elapsed_seconds)
         if el_str:
-            lines.append(f"[$muted]{_safe(tr('transfers.field.elapsed', default='Elapsed')):<10}[/]  [$fg2]{_safe(el_str)}[/]")
+            lines.append(f"[$muted]{_pad_label(lbl_elapsed, col_w)}[/] [$fg2]{_safe(el_str)}[/]")
         primary = rec.primary_path
         if primary is not None:
             exists_mark = "[$ok]✓[/]" if primary.exists() else "[$warn]✗[/]"
             lines.append("")
             lines.append(f"[$muted]{_safe(tr('transfers.field.path', default='Output'))}[/] {exists_mark}")
             lines.append(f"[$fg2]{_safe(str(primary))}[/]")
+        elif rec.status in {"failed", "cancelled"} or not rec.artifacts:
+            lines.append("")
+            lines.append(
+                f"[$dim]{_safe(tr('transfers.no_output_file', default='No output file was created.'))}[/]"
+            )
         if len(rec.artifacts) > 1:
             lines.append(f"[$dim]+{len(rec.artifacts) - 1} {_safe(tr('transfers.more_files', default='additional file(s)'))}[/]")
         if rec.error:
@@ -565,6 +638,11 @@ class TransfersScreen(Screen[None]):
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "transfers-filter" and self._active_tab == "tab-history":
             self._refresh_history_list()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "transfers-filter":
+            event.stop()
+            self.query_one("#transfers-list", OptionList).focus()
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         opt_id = str(event.option.id or "")
@@ -626,9 +704,24 @@ class TransfersScreen(Screen[None]):
             self.action_switch_tab("tab-history")
         self.query_one("#transfers-filter", Input).focus()
 
+    def action_handle_escape(self) -> None:
+        if self._typing():
+            inp = self.query_one("#transfers-filter", Input)
+            if inp.value:
+                inp.value = ""
+                self._refresh_history_list()
+            self.query_one("#transfers-list", OptionList).focus()
+            return
+        self.app.action_global_quit()
+
     def action_activate_selected(self) -> None:
         if self._typing():
             self.query_one("#transfers-list", OptionList).focus()
+            return
+        if isinstance(self.focused, (Tabs, Tab)):
+            self.query_one("#transfers-list", OptionList).focus()
+            return
+        if isinstance(self.focused, Button):
             return
         if self._active_tab == "tab-active":
             self._open_selected_active()
@@ -728,7 +821,7 @@ class TransfersScreen(Screen[None]):
                 fn(item)
             self.refresh_data(force=True)
             return
-        key = _dock_item_key(item)
+        key = _active_option_id(item)
         now = time.monotonic()
         if self._stop_armed and self._stop_armed[0] == key and (now - self._stop_armed[1]) <= DOCK_STOP_CONFIRM_WINDOW:
             self._stop_armed = None
@@ -766,7 +859,16 @@ class TransfersScreen(Screen[None]):
 
     def _open_media_info(self) -> None:
         rec = self._selected_record()
-        if rec is None or rec.primary_path is None or not rec.primary_path.is_file():
+        if rec is None:
+            return
+        if rec.primary_path is None:
+            self.app.notify(
+                tr("transfers.no_output_file", default="No output file was created."),
+                severity="warning",
+                timeout=3,
+            )
+            return
+        if not rec.primary_path.is_file():
             self.app.notify(
                 tr("transfers.file_missing", default="Output file is no longer on disk."),
                 severity="warning",

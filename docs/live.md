@@ -96,6 +96,28 @@ when the answer is about to be used, and only when replay inspection is selected
 Anything under two minutes is treated as buffer rather than a window: BBC live radio
 publishes 32 seconds, and a broadcaster's catch-up window is measured in hours.
 
+## Live recording container (`live_mux_format`)
+
+**Settings → Download behavior → Live recording container** (`live_mux_format`,
+default `ts`) sets the app-wide output container for live recordings, and each
+service can also override it under **Tracks and output → Live recording container**
+right below **VOD container** (`mux_format`, which still applies to VOD and DVR
+downloaded as VOD):
+
+| `live_mux_format` | behavior |
+|---|---|
+| `ts` (default) | Streamed directly into a growing MPEG-TS file during recording; resilient to interruption, does not embed chapters |
+| `mkv` | Streamed directly into a growing Matroska file during recording |
+| `mp4` | With `live_pipe_mux` on, records to a growing MKV first and automatically remuxes losslessly (`-c copy`) into MP4 on a normal stop; if finalization fails, the recorded MKV is preserved |
+
+On a normal stop, pipe muxing drains each selected input to its own end. A final
+AAC packet can extend past the last video frame; it is kept. An input that has
+already stopped does not hold up the other tracks. Quit still cancels pending work.
+
+When `live_pipe_mux` is turned off (or unavailable for the selected tracks),
+tracks are recorded separately and muxed into the chosen container after
+recording stops.
+
 ## Real-time MKV and embedded AAC
 
 Real-time pipe muxing stays enabled for HLS TS inputs with embedded AAC, including

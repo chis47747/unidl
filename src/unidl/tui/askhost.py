@@ -596,27 +596,52 @@ class AskHost(Screen):
         if not bars:
             return
         bar = bars.first(Horizontal)
-        for child in list(bar.children):
-            child.remove()
         from textual.widgets import Button
 
         from ..core.error_hints import suggest_error_actions
 
         has_svc = getattr(self, "service", None) is not None
         actions = suggest_error_actions(headline, detail, hint, has_service=has_svc)
+        desired = [
+            (f"err-fix-{act.kind}", tr(act.label_key, default=act.default_label))
+            for act in actions
+        ]
+        active_children = [c for c in bar.children if not getattr(c, "_pruning", False)]
+        if len(active_children) == len(desired) and all(
+            c.id == btn_id and str(getattr(c, "label", "")) == label
+            for c, (btn_id, label) in zip(active_children, desired, strict=True)
+        ):
+            bar.display = bool(actions)
+            return
+        seq = getattr(self, "_error_actions_seq", 0) + 1
+        self._error_actions_seq = seq
+        removal = bar.remove_children()
         if not actions:
             bar.display = False
             return
-        buttons = [
-            Button(
-                tr(act.label_key, default=act.default_label),
-                id=f"err-fix-{act.kind}",
-                classes="error-fix-btn",
-            )
-            for act in actions
-        ]
-        bar.mount_all(buttons)
         bar.display = True
+        existing_ids = {c.id for c in bar.children if c.id is not None}
+        desired_ids = {btn_id for btn_id, _ in desired}
+        if desired_ids & existing_ids:
+            async def _remount() -> None:
+                await removal
+                if getattr(self, "_error_actions_seq", 0) != seq or not self.is_mounted:
+                    return
+                bar.mount_all(
+                    [
+                        Button(label, id=btn_id, classes="error-fix-btn")
+                        for btn_id, label in desired
+                    ]
+                )
+
+            self.call_next(_remount)
+            return
+        bar.mount_all(
+            [
+                Button(label, id=btn_id, classes="error-fix-btn")
+                for btn_id, label in desired
+            ]
+        )
 
     def on_button_pressed(self, event) -> None:
         bid = str(getattr(getattr(event, "button", None), "id", "") or "")
@@ -646,13 +671,14 @@ class AskHost(Screen):
                 if name:
                     self.app.set_device(name)
 
-            self.app.push_screen(CdmScreen(self.app.devices(), current, system), _chosen)
+            self.app.push_screen(CdmScreen(current, system), _chosen)
         elif kind == "firefox_cookies":
             from .cookie_extract_modal import FirefoxCookieExtractModal
 
             svc = getattr(self, "service", None)
             svc_id = str(getattr(svc, "ID", "") or "")
-            self.app.push_screen(FirefoxCookieExtractModal(fixed_service_id=svc_id))
+            svc_name = str(getattr(svc, "NAME", "") or svc_id)
+            self.app.push_screen(FirefoxCookieExtractModal(service_id=svc_id, service_label=svc_name))
         elif kind == "service_settings":
             self.app.action_global_settings()
 
@@ -664,9 +690,9 @@ class AskHost(Screen):
             panel.display = False
         bars = self.query("#error-actions")
         if bars:
+            self._error_actions_seq = getattr(self, "_error_actions_seq", 0) + 1
             bar = bars.first(Horizontal)
-            for child in list(bar.children):
-                child.remove()
+            bar.remove_children()
             bar.display = False
         self._error = None
 
@@ -1611,7 +1637,7 @@ class AskHost(Screen):
             if self.waiting:
                 self._resolve(BACK)
             return True
-        if controller is not None and getattr(controller, "mixed_import_session", False):
+        if controller is not None and getattr(controller, "import_session", False):
             if self.waiting:
                 self._resolve(BACK)
             return bool(controller.return_to_import())

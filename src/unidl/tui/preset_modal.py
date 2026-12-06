@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, OptionList, Static
 from textual.widgets.option_list import Option
@@ -41,6 +43,7 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
         self.persist = persist
         self._presets: list[TrackPreset] = []
         self._saving = False
+        self._delete_armed: tuple[str, float] | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="preset-modal-card"):
@@ -61,8 +64,8 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
                     id="preset-name-input",
                 )
                 yield Button(tr("common.save", default="Save"), id="preset-save-confirm")
-            with Horizontal(classes="modal-card-actions"):
-                yield Button(tr("presets.apply", default="Apply"), id="preset-btn-apply")
+            with HorizontalScroll(classes="modal-card-actions"):
+                yield Button(tr("presets.apply", default="Apply"), variant="primary", id="preset-btn-apply")
                 yield Button(tr("presets.save_current", default="Save current"), id="preset-btn-save")
                 yield Button(tr("presets.delete", default="Delete"), id="preset-btn-delete")
                 yield Button(tr("common.close", default="Close"), id="preset-btn-close")
@@ -73,14 +76,19 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
                 ("esc", tr("common.close", default="Close")),
             )
 
+    def _fit_card(self) -> None:
+        fit_modal_card(self, "#preset-modal-card", "#preset-list")
+
     def on_mount(self) -> None:
         self.query_one("#preset-save-row", Horizontal).display = False
-        fit_modal_card(self, "#preset-modal-card", "#preset-list")
         self._rebuild()
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
         self.query_one("#preset-list", OptionList).focus()
 
     def on_resize(self) -> None:
-        fit_modal_card(self, "#preset-modal-card", "#preset-list")
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
 
     def _typing(self) -> bool:
         return isinstance(self.focused, Input)
@@ -98,11 +106,13 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
             )
             label = tr(f"presets.builtin.{preset.id}", default=preset.name) if preset.builtin else preset.name
             desc = tr(f"presets.builtin.{preset.id}.desc", default=preset.description) if preset.builtin else preset.description
-            prompt = f"[bold $fg]{escape_markup(label)}[/]  {tag}\n  [$muted]{escape_markup(desc)}[/]"
+            prompt = f"[bold $foreground]{escape_markup(label)}[/]  {tag}\n  [$muted]{escape_markup(desc)}[/]"
             opt_list.add_option(Option(prompt, id=preset.id))
         if self._presets:
             opt_list.highlighted = max(0, min(prev, len(self._presets) - 1))
         self._sync_buttons()
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
 
     def _selected(self) -> TrackPreset | None:
         opt_list = self.query_one("#preset-list", OptionList)
@@ -116,6 +126,7 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
         self.query_one("#preset-btn-delete", Button).disabled = sel is None or sel.builtin
 
     def on_option_list_option_highlighted(self, _event: OptionList.OptionHighlighted) -> None:
+        self._delete_armed = None
         self._sync_buttons()
 
     def on_option_list_option_selected(self, _event: OptionList.OptionSelected) -> None:
@@ -129,13 +140,21 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
         if self._saving:
             self._saving = False
             self.query_one("#preset-save-row", Horizontal).display = False
+            self._fit_card()
+            self.call_after_refresh(self._fit_card)
             self.query_one("#preset-list", OptionList).focus()
             return
         self.dismiss(None)
 
+    def go_back(self) -> bool:
+        self.action_cancel()
+        return True
+
     def action_apply_selected(self) -> None:
         if self._typing():
             self._commit_save()
+            return
+        if isinstance(self.focused, Button):
             return
         sel = self._selected()
         if sel is None:
@@ -149,6 +168,8 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
         self._saving = not self._saving
         row = self.query_one("#preset-save-row", Horizontal)
         row.display = self._saving
+        self._fit_card()
+        self.call_after_refresh(self._fit_card)
         if self._saving:
             inp = self.query_one("#preset-name-input", Input)
             inp.value = ""
@@ -179,13 +200,38 @@ class TrackPresetModal(ModalScreen[TrackPreset | None]):
         sel = self._selected()
         if sel is None or sel.builtin:
             return
+        now = time.monotonic()
+        if (
+            self._delete_armed is None
+            or self._delete_armed[0] != sel.id
+            or (now - self._delete_armed[1]) > 4.0
+        ):
+            self._delete_armed = (sel.id, now)
+            self.app.notify(
+                tr(
+                    "presets.confirm_delete",
+                    name=sel.name,
+                    default=f"Press Delete again within 4s to remove preset '{sel.name}'.",
+                ),
+                severity="warning",
+                timeout=4,
+            )
+            return
+        self._delete_armed = None
         if delete_custom_preset(self.app.settings_store, sel.id):
             self._rebuild()
+            self.app.notify(
+                tr("presets.deleted", name=sel.name, default=f"Deleted preset '{sel.name}'."),
+                timeout=2,
+            )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
         if bid == "preset-btn-apply":
-            self.action_apply_selected()
+            sel = self._selected()
+            if sel is not None:
+                apply_preset_to_scope(self.scope, sel, persist=self.persist)
+                self.dismiss(sel)
         elif bid == "preset-btn-save":
             self.action_toggle_save_box()
         elif bid == "preset-save-confirm":

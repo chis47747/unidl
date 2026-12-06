@@ -562,7 +562,7 @@ def format_media_info_rows(info: Mapping[str, Any], *, file_path: Path | str | N
             w, h = st.get("width"), st.get("height")
             if w and h:
                 bits.append(f"{w}×{h}")
-            fps = _parse_fps(st.get("avg_frame_rate") or st.get("r_frame_rate"))
+            fps = _parse_fps(st.get("avg_frame_rate")) or _parse_fps(st.get("r_frame_rate"))
             if fps:
                 bits.append(fps)
             transfer = str(st.get("color_transfer") or "").strip().lower()

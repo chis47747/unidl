@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.8.5] - 2026-12-07
+
+### Live recording and downloads
+
+- Added per-service live container and subtitle-output overrides while keeping app-wide defaults.
+- Drained each live input independently on a normal stop so the last audio packets are retained.
+- Improved byte-range and response-length checks, kept sensitive headers out of cross-origin media redirects, and isolated download caches by task.
+- Improved detection of HDR metadata in fragmented MP4 and selection of original, DRC, and Voice Boost audio.
+
+### Interface and output
+
+- Fixed terminal input handling on macOS and Linux when stray invalid UTF-8 bytes arrived.
+- Improved theme defaults, transfer history, disk cleanup, and notification settings.
+- Improved release-name parsing and NFO artwork handling, and displayed the configuration file path in Readiness.
+
 ## [2.8.4] - 2026-12-05
 
 ### Live recording

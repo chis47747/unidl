@@ -18,6 +18,11 @@ that service can stop that service, but it must not turn the whole application
 red.  Likewise, a CDM is a global capability rather than a prerequisite for
 opening UniDL: its absence is yellow until the user adds a local/remote device.
 
+Under **Folders**, Readiness also displays a **Configuration file** (`ready.config_file`)
+row showing the loaded `unidl.yaml` path, or `Not found: <path> · using bundled defaults`
+(`ready.config_missing`) when no local `unidl.yaml` exists yet and the bundled
+project defaults are active.
+
 `dovi_tool` and `hdr10plus_tool` are intentionally blue.  Dolby Vision + HDR10
 Hybrid output (and optional HDR10+-to-DV Profile 8.1 synthesis) are optional
 post-processing features and are never required for ordinary playback or

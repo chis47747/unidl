@@ -403,6 +403,8 @@ class PosterPreviewWidget(Vertical):
 
     def on_resize(self) -> None:
         self._apply_box_layout()
+        if self._item is not None:
+            self._render_meta()
         if self._raw_image is not None and not self._suspended and self.display:
             self._paint_image(self._raw_image)
 

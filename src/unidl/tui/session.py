@@ -4105,7 +4105,9 @@ class SessionController:
         refresh = refresh or bool(getattr(self, "import_session", False))
         if not playback.release_name_base:
             if refresh:
-                playback.release_name_base = naming.release_base_name(before, platform=platform)
+                playback.release_name_base = naming.release_base_name(
+                    before, platform=platform, edition=playback.title.edition or "",
+                )
             elif not any(marker in before for marker in (".WEB-DL", " WEB-DL", "-WEB-DL")):
                 playback.release_name_base = before
         live_mode = str(getattr(getattr(playback, "live_window", None), "mode", "") or "")

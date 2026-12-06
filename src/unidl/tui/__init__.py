@@ -31,3 +31,9 @@ if sys.platform == "win32":
     # Keep the UI colourful without sending true-colour SGR sequences through
     # legacy/conpty paths that may display fragments such as ``38;2;...``.
     os.environ.setdefault("TEXTUAL_COLOR_SYSTEM", "256")
+else:
+    # Avoid Textual's strict UTF-8 crash on stray X10 mouse bytes / truncated
+    # startup bytes and enable SGR mouse encoding atomically before tracking.
+    os.environ.setdefault(
+        "TEXTUAL_DRIVER", "unidl.tui.linux_driver:UniDLLinuxDriver"
+    )

@@ -97,7 +97,7 @@ class UniDLEventMonitor(win32.EventMonitor):
                     if event_type == key_event_type:
                         key_event = input_record.Event.KeyEvent
                         key = key_event.uChar.UnicodeChar
-                        if key_event.bKeyDown and key:
+                        if key_event.bKeyDown and key and key != "\x00":
                             # Keep printable Unicode from AltGr and non-US
                             # layouts, including ``@``.  Modifier-only and
                             # synthetic control records must not be fed to the
@@ -229,8 +229,6 @@ class UniDLWindowsDriver(WindowsDriver):
 
     def stop_application_mode(self) -> None:
         super().stop_application_mode()
-        # Clear tracking modes again after returning to the primary screen.
-        self._disable_mouse_support()
 
     def close(self) -> None:
         self._stop_input_mode_recovery()

@@ -51,6 +51,7 @@ class _SeigGroup:
     constant_iv: bytes | None = None
     crypt_byte_block: int = 0
     skip_byte_block: int = 0
+    is_protected: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,7 +136,7 @@ def fragment_cenc_key_ids_from_bytes(data: bytes | bytearray) -> list[str]:
                 if child_type != b"sgpd":
                     continue
                 for group in _parse_sgpd_seig(data, position, size, header_size):
-                    if group.kid and group.kid not in kids:
+                    if group.is_protected and group.kid and group.kid not in kids:
                         kids.append(group.kid)
     return kids
 
@@ -496,7 +497,8 @@ def _decrypt_cenc_fragment_stream(
                             if res.handled_clear:
                                 frag_clear = True
                                 handled_clear = True
-                    all_trafs_handled &= frag_complete
+                            if not res.changed and not res.handled_clear:
+                                all_trafs_handled = False
 
                     saw_fragment_markers |= frag_has_markers
                     frag_complete &= _disjoint_sample_ranges(fragment_ranges)
@@ -516,6 +518,9 @@ def _decrypt_cenc_fragment_stream(
                             progress_callback(moof_index, total_moofs)
                             last_progress = now
 
+                has_mixed_entries = any(
+                    not state for states in sample_entry_encrypted_by_track.values() for state in states
+                )
                 if not saw_fragment_markers and not has_constant_iv_defaults:
                     explicitly_clear = (
                         init_metadata is not None
@@ -528,7 +533,8 @@ def _decrypt_cenc_fragment_stream(
                         and bool(sample_entry_encrypted_by_track)
                         and all(entries and not any(entries) for entries in sample_entry_encrypted_by_track.values())
                     )
-                    if not explicitly_clear:
+                    mixed_all_clear = has_mixed_entries and handled_clear and all_trafs_handled
+                    if not explicitly_clear and not mixed_all_clear:
                         return None
                 elif not all_trafs_handled:
                     raise _FallbackToMmap()
@@ -536,6 +542,9 @@ def _decrypt_cenc_fragment_stream(
                     return None
                 target_handle.flush()
 
+            # Close source before atomic replace so in-place decryption
+            # (source == output) succeeds on Windows without PermissionError.
+            source_handle.close()
             temporary.replace(output)
             return output
         finally:
@@ -566,9 +575,9 @@ def _decrypt_cenc_fragment_mmap(
     """Decrypt a large fragmented MP4 without materialising it in RAM.
 
     The source is copied in bounded chunks to a temporary output, then that
-    output is memory-mapped writable. MP4 parsing and sample writes operate
+    output is memory-mapped writable.  MP4 box parsing and sample writes operate
     against the mapping, so resident memory is bounded by the OS page cache and
-    the largest individual sample rather than the file size.
+    the largest individual sample rather than the multi-gigabyte file size.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
@@ -674,7 +683,18 @@ def _decrypt_cenc_fragment_buffer(
     if default_constant_iv:
         default_groups_by_track = _with_default_constant_iv(default_groups_by_track, default_constant_iv)
     has_constant_iv_defaults = any(group.constant_iv for group in default_groups_by_track.values())
-    if not has_fragment_markers and not (has_constant_iv_defaults and _has_box_type(data, b"moof") and _has_box_type(data, b"mdat")):
+    has_mixed_sample_entries = bool(
+        init_metadata is not None
+        and init_metadata.schemes.intersection(CTR_SCHEMES | CBC_SCHEMES)
+        and any(not state for states in sample_entry_encrypted_by_track.values() for state in states)
+        and _has_box_type(data, b"moof")
+        and _has_box_type(data, b"mdat")
+    )
+    if (
+        not has_fragment_markers
+        and not (has_constant_iv_defaults and _has_box_type(data, b"moof") and _has_box_type(data, b"mdat"))
+        and not has_mixed_sample_entries
+    ):
         # Some DASH providers mark an audio AdaptationSet as encrypted in the
         # MPD while serving a clear fMP4 track.  It has ordinary clear sample
         # entries and no fragment encryption boxes, so there is nothing to
@@ -897,10 +917,24 @@ def _decrypt_traf(
     if metadata_track_id is not None and track_id_position is not None and metadata_track_id != track_id:
         data[track_id_position : track_id_position + 4] = metadata_track_id.to_bytes(4, "big")
 
-    if not groups and metadata_track_id is not None:
-        group = default_groups_by_track.get(metadata_track_id)
-        if group:
-            groups = [group]
+    default_track_group = default_groups_by_track.get(metadata_track_id) if metadata_track_id is not None else None
+    if not groups and default_track_group is not None:
+        groups = [default_track_group]
+    elif groups and default_track_group is not None:
+        groups = [
+            _SeigGroup(
+                kid=g.kid,
+                iv_size=g.iv_size,
+                scheme=default_track_group.scheme if (g.iv_size == 0 and g.constant_iv is not None) else g.scheme,
+                constant_iv=g.constant_iv,
+                crypt_byte_block=g.crypt_byte_block or default_track_group.crypt_byte_block,
+                skip_byte_block=g.skip_byte_block or default_track_group.skip_byte_block,
+                is_protected=g.is_protected,
+            )
+            if g.is_protected
+            else g
+            for g in groups
+        ]
 
     if track_id is None or not truns:
         return _FragmentDecryptResult()
@@ -954,7 +988,8 @@ def _decrypt_traf(
     )
 
     for group in groups:
-        senc_by_iv_size.setdefault(group.iv_size, _parse_senc(data, traf_start, traf_end, group.iv_size))
+        if group.is_protected:
+            senc_by_iv_size.setdefault(group.iv_size, _parse_senc(data, traf_start, traf_end, group.iv_size))
 
     changed = False
     handled_clear = False
@@ -962,6 +997,11 @@ def _decrypt_traf(
     for sample_start, trun in runs:
         for sample_size in trun.sample_sizes:
             group = sample_groups[sample_index]
+            if not group.is_protected:
+                handled_clear = True
+                sample_start += sample_size
+                sample_index += 1
+                continue
             sample_encryptions = senc_by_iv_size.get(group.iv_size) or []
             if not sample_encryptions and has_saiz and has_saio:
                 if group.iv_size not in aux_by_iv_size:
@@ -1287,20 +1327,22 @@ def _parse_sgpd_seig(data: bytes | bytearray, position: int, size: int, header_s
         return []
     cursor += 4
     default_length: int | None = None
-    if version == 1:
+    if version >= 1:
         if cursor + 4 > position + size:
             return []
         default_length = int.from_bytes(data[cursor : cursor + 4], "big")
         cursor += 4
     if version >= 2:
-        cursor += 4
+        if cursor + 4 > position + size:
+            return []
+        cursor += 4  # default_group_description_index
     if cursor + 4 > position + size:
         return []
     entry_count = int.from_bytes(data[cursor : cursor + 4], "big")
     cursor += 4
     groups: list[_SeigGroup] = []
     for index in range(entry_count):
-        if version == 1 and default_length == 0:
+        if version >= 1 and default_length == 0:
             if cursor + 4 > position + size:
                 return groups
             entry_length = int.from_bytes(data[cursor : cursor + 4], "big")
@@ -1314,10 +1356,33 @@ def _parse_sgpd_seig(data: bytes | bytearray, position: int, size: int, header_s
             return groups
         entry = bytes(data[cursor : cursor + entry_length])
         cursor += entry_length
+        crypt_byte_block = (entry[1] >> 4) & 0x0F
+        skip_byte_block = entry[1] & 0x0F
+        is_protected = (entry[2] & 0x01) != 0
         iv_size = entry[3] & 0x7F
-        if iv_size not in {8, 16}:
+        kid = entry[4:20].hex()
+        if not is_protected:
+            # Preserve 1-based group_description_index alignment for clear entries.
+            groups.append(_SeigGroup(kid="", iv_size=0, is_protected=False))
             continue
-        groups.append(_SeigGroup(kid=entry[4:20].hex(), iv_size=iv_size))
+        constant_iv: bytes | None = None
+        if iv_size == 0 and len(entry) > 20:
+            const_len = entry[20]
+            if const_len in {8, 16} and 21 + const_len <= len(entry):
+                constant_iv = entry[21 : 21 + const_len]
+        if iv_size in {8, 16} or constant_iv is not None:
+            groups.append(
+                _SeigGroup(
+                    kid=kid,
+                    iv_size=iv_size,
+                    constant_iv=constant_iv,
+                    crypt_byte_block=crypt_byte_block,
+                    skip_byte_block=skip_byte_block,
+                    is_protected=True,
+                )
+            )
+        else:
+            groups.append(_SeigGroup(kid="", iv_size=0, is_protected=False))
     return groups
 
 
@@ -1787,6 +1852,10 @@ def _normalize_kid(value: object | None) -> str | None:
 
 def _top_level_mdat_payload_ranges(data: bytes | bytearray) -> list[tuple[int, int]]:
     return [(position + header_size, position + size) for position, size, box_type, header_size in _mp4_boxes(data) if box_type == b"mdat"]
+
+
+def _first_mdat_payload_start(ranges: list[tuple[int, int]]) -> int:
+    return ranges[0][0]
 
 
 def _range_inside_any(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:

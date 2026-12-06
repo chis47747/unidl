@@ -265,7 +265,7 @@ class _CookieChoiceEditor(_ChoiceEditor):
 
 
 class _PreviewOptionList(OptionList):
-    """OptionList where mouse clicks highlight for live preview without committing."""
+    """OptionList where single clicks preview live and double clicks apply."""
 
     def on_click(self, event) -> None:
         clicked_option = event.style.meta.get("option")
@@ -273,8 +273,12 @@ class _PreviewOptionList(OptionList):
             return
         event.prevent_default()
         event.stop()
-        if not self._options[clicked_option].disabled:
-            self.highlighted = clicked_option
+        if self._options[clicked_option].disabled:
+            return
+        self.focus()
+        self.highlighted = clicked_option
+        if getattr(event, "chain", 1) >= 2:
+            self.action_select()
 
 
 class _AppearanceChoiceEditor(_Editor):
@@ -1536,7 +1540,17 @@ class SettingsScreen(Screen):
                 _cookie_done,
             )
         elif spec.kind == "choice" and spec.options:
-            self.app.push_screen(_ChoiceEditor(spec, scope.get(spec.key)), _done)
+            choice_current = (
+                ""
+                if (
+                    spec.inherit_global
+                    and scope.parent is not None
+                    and not scope.has_override(spec.key)
+                    and any(option.value == "" for option in spec.options)
+                )
+                else scope.get(spec.key)
+            )
+            self.app.push_screen(_ChoiceEditor(spec, choice_current), _done)
         else:
             self.app.push_screen(_TextEditor(spec, scope.get(spec.key)), _done)
 

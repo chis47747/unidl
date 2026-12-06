@@ -74,6 +74,7 @@ from .manifest_sources import manifest_json, merge_source_metadata, subtitle_sou
 from .network import network_checkpoint, network_get
 from .output_paths import finished_download_root, render_episode_folder, render_sports_folder
 from .playback import Playback, normalize_live_record_limit
+from .redact import redact
 from .secureio import atomic_write_bytes, atomic_write_text, locked_path, private_directory, private_file, safe_filename
 from .settings import Settings, license_action, normalize_drop_video_pattern
 from .vault import KeyVault, normalize_hex, split_pair
@@ -83,6 +84,7 @@ FrameSink = Callable[[list[str]], None]
 LiveKeyInput = Callable[[str | None, object, object, str, str], str | None]
 
 _DIRECT_AUDIO_EXTENSIONS = {".aac", ".ac3", ".eac3", ".flac", ".m4a", ".m4b", ".mp3", ".ogg", ".opus", ".wav"}
+_MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 
 _OSC_ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _C1_OSC_ESCAPE = re.compile(r"\x9d[^\x07\x9c]*(?:\x07|\x9c)")
@@ -3358,11 +3360,14 @@ class Engine:
             options.audio_codec_priority = str(settings.get("audio_codec_priority", "") or "").strip() or None
 
         sub_langs = str(settings.get("sub_langs", "") or "").strip()
-        if "subtitle" in selected_types and sub_langs and sub_langs != "none":
+        if "subtitle" in selected_types and (
+            (sub_langs and sub_langs != "none")
+            or selected_types == {"subtitle"}
+        ):
             subtitle_kinds = str(settings.get("subtitle_kinds", "normal,forced") or "all").strip()
             subtitle_selection = str(subtitle_selection or settings.get("subtitle_selection", "all") or "all").lower()
             subtitle_parts = []
-            if sub_langs != "all":
+            if sub_langs and sub_langs not in {"all", "none"}:
                 subtitle_parts.append(f"lang={sub_langs}")
             if subtitle_kinds and subtitle_kinds != "all":
                 subtitle_parts.append(f"kind={subtitle_kinds}")
@@ -3390,14 +3395,19 @@ class Engine:
             return SelectionResult([], result.unmatched)
         if (
             strict
+            and "video" in selected_types
             and any(stream.media_type == "video" for stream in streams)
             and not any(stream.media_type == "video" for stream in chosen)
         ):
             return SelectionResult([], ("video",))
         if not chosen and streams and not result.unmatched:
-            best_video = next((s for s in streams if s.media_type == "video"), None)
-            best_audio = next((s for s in streams if s.media_type == "audio"), None)
-            chosen = [s for s in (best_video, best_audio) if s is not None] or [streams[0]]
+            allowed_streams = [
+                s for s in streams
+                if ("subtitle" if s.media_type in {"subtitle", "subtitles", "text"} else s.media_type) in selected_types
+            ]
+            best_video = next((s for s in allowed_streams if s.media_type == "video"), None)
+            best_audio = next((s for s in allowed_streams if s.media_type == "audio"), None)
+            chosen = [s for s in (best_video, best_audio) if s is not None] or (allowed_streams[:1] if allowed_streams else [])
         return SelectionResult(chosen, result.unmatched)
 
     @staticmethod
@@ -3721,12 +3731,20 @@ class Engine:
                     ), timeout=(5.0, 30.0), stream=True) as response:
                         response.raise_for_status()
                         mime = mime or response.headers.get("Content-Type", "").split(";", 1)[0]
-                        data = response.raw.read(32 * 1024 * 1024 + 1)
+                        data = response.raw.read(_MAX_ATTACHMENT_BYTES + 1, decode_content=True)
                 else:
-                    data = Path(source).expanduser().read_bytes()
+                    if playback.from_export:
+                        raise ValueError("local file attachments are not permitted in imported exports")
+                    local_path = Path(source).expanduser()
+                    if not local_path.is_file():
+                        raise ValueError("attachment must be a regular local file")
+                    if local_path.stat().st_size > _MAX_ATTACHMENT_BYTES:
+                        raise ValueError("attachment exceeds the 32 MiB safety limit")
+                    with local_path.open("rb") as local_fh:
+                        data = local_fh.read(_MAX_ATTACHMENT_BYTES + 1)
                 if not data:
                     raise ValueError("attachment is empty")
-                if len(data) > 32 * 1024 * 1024:
+                if len(data) > _MAX_ATTACHMENT_BYTES:
                     raise ValueError("attachment exceeds the 32 MiB safety limit")
                 filename = attachment.filename
                 if not filename:
@@ -4192,7 +4210,12 @@ class Engine:
             arg in {"--live-perform-as-vod", "--live-dvr-as-vod"} for arg in playback.extra_args
         )
         if playback.is_live and not as_vod:
-            selected = str(settings.get("live_mux_format", "ts") or "ts").strip().lower()
+            raw = (
+                settings.inherited("live_mux_format", "ts")
+                if isinstance(settings, Settings)
+                else settings.get("live_mux_format", "ts")
+            )
+            selected = str(raw or "ts").strip().lower()
             return selected if selected in {"ts", "mkv", "mp4"} else "ts"
         return str(settings.get("mux_format", "mkv") or "mkv")
 
@@ -5212,6 +5235,7 @@ class Engine:
                         artifacts or (),
                         cache_dir=self.config.paths.cache,
                         output_dir=where,
+                        proxy=playback.proxy if settings.get("proxy_downloads", True) else None,
                         episode_folder_template=str(settings.get("episode_folder_template") or ""),
                         log=self.log,
                     ):
@@ -5230,21 +5254,25 @@ class Engine:
             )
             should_run_hook = download_result.ok or (run_on_failure and not download_result.cancelled)
             if should_run_hook:
-                from .hooks import build_hook_metadata, run_post_download_hook
+                try:
+                    from .hooks import build_hook_metadata, run_post_download_hook
+                    from .naming import quality_of
+                    from .transfer_history import selected_streams
 
-                hook_meta = build_hook_metadata(
-                    status="ok" if download_result.ok else "failed",
-                    exit_code=exit_code,
-                    service=playback.title.service,
-                    title=playback.title,
-                    save_name=playback.save_name,
-                    output_dir=where,
-                    artifacts=artifacts,
-                    failure=failure,
-                )
-                hook_res = run_post_download_hook(hook_cmd, hook_meta, log=self.log)
-                if not hook_res.ok and hook_res.error:
-                    self.log(f"post-download hook warning: {hook_res.error}")
+                    hook_meta = build_hook_metadata(
+                        status="ok" if download_result.ok else "failed",
+                        exit_code=exit_code,
+                        service=playback.title.service,
+                        title=playback.title,
+                        save_name=playback.save_name,
+                        output_dir=where,
+                        artifacts=artifacts,
+                        quality=quality_of(selected_streams(tracks)),
+                        failure=failure,
+                    )
+                    run_post_download_hook(hook_cmd, hook_meta, log=self.log)
+                except Exception as exc:
+                    self.log(f"post-download hook warning: {redact(str(exc))}")
         if effective_source != "scheduled" and not download_result.cancelled:
             try:
                 from .notifications import NotificationEvent, send_notification
@@ -5259,6 +5287,7 @@ class Engine:
                     details["Quality"] = qual_str
                 if size_str:
                     details["Size"] = size_str
+                safe_failure = redact(failure) if failure else "Download failed."
                 send_notification(
                     settings,
                     NotificationEvent(
@@ -5268,7 +5297,7 @@ class Engine:
                             if download_result.ok
                             else f"Download failed: {playback.save_name}"
                         ),
-                        message=str(where) if download_result.ok else (failure or "Download failed."),
+                        message=str(where) if download_result.ok else safe_failure,
                         service=str(getattr(playback.title, "service", "") or ""),
                         status=ev_kind,
                         details=details,

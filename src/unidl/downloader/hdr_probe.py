@@ -68,6 +68,26 @@ def _iter_annexb_nals(data: bytes) -> Iterable[bytes]:
             yield data[payload_start:end]
 
 
+_ISOBMFF_BOX_TYPES = frozenset(
+    {b"ftyp", b"styp", b"moof", b"mdat", b"moov", b"sidx", b"emsg", b"prft", b"free", b"skip", b"uuid", b"meta"}
+)
+
+
+def _looks_like_isobmff(data: bytes) -> bool:
+    """Return True if ``data`` begins with a structurally plausible ISOBMFF box header."""
+    if len(data) < 8:
+        return False
+    size, box_type = struct.unpack_from(">I4s", data, 0)
+    if box_type not in _ISOBMFF_BOX_TYPES:
+        return False
+    if size == 1:
+        if len(data) < 16:
+            return False
+        ext_size = struct.unpack_from(">Q", data, 8)[0]
+        return ext_size >= 16
+    return size == 0 or size >= 8
+
+
 def _extract_mdat_slices(data: bytes) -> list[bytes]:
     """Return payload slices of top-level ISOBMFF ``mdat`` boxes."""
     slices: list[bytes] = []
@@ -186,29 +206,40 @@ def probe_hevc_hdr_bytes(data: bytes, *, current_range: str = "") -> HdrProbeRes
     has_dv = False
     scanned = 0
 
-    for nal in _iter_annexb_nals(data):
+    def _scan_nal(nal: bytes) -> bool:
+        nonlocal has_h10p, has_dv, scanned
         scanned += 1
         if not has_h10p and _is_hdr10plus_sei(nal):
             has_h10p = True
         if not has_dv and _is_dv_rpu_nal(nal):
             has_dv = True
-        if has_h10p and has_dv:
-            break
+        return has_h10p and has_dv
 
-    if scanned == 0:
+    is_isobmff = _looks_like_isobmff(data)
+    if is_isobmff:
+        # Check ISOBMFF/fMP4 ``mdat`` payloads FIRST: ``moof`` headers (mfhd/tfhd/trun)
+        # naturally contain ``00 00 00 01``, which triggers false-positive Annex-B hits
+        # and would otherwise skip scanning the actual video NAL units inside ``mdat``.
         mdat_slices = _extract_mdat_slices(data)
-        buffers = mdat_slices if mdat_slices else [data]
-        for buf in buffers:
-            for nal in _iter_length_prefixed_nals(buf, length_size=4):
-                scanned += 1
-                if not has_h10p and _is_hdr10plus_sei(nal):
-                    has_h10p = True
-                if not has_dv and _is_dv_rpu_nal(nal):
-                    has_dv = True
-                if has_h10p and has_dv:
+        for buf in mdat_slices:
+            buf_scanned = 0
+            for length_size in (4, 2):
+                for nal in _iter_length_prefixed_nals(buf, length_size=length_size):
+                    buf_scanned += 1
+                    if _scan_nal(nal):
+                        break
+                if buf_scanned > 0:
                     break
             if has_h10p and has_dv:
                 break
+    else:
+        for nal in _iter_annexb_nals(data):
+            if _scan_nal(nal):
+                break
+        if scanned == 0:
+            for nal in _iter_length_prefixed_nals(data, length_size=4):
+                if _scan_nal(nal):
+                    break
 
     upgraded = _upgrade_video_range(current_range, has_hdr10plus=has_h10p, has_dv_rpu=has_dv)
     return HdrProbeResult(

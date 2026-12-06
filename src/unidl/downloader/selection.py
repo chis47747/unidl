@@ -499,7 +499,7 @@ def _audio_primary_score(stream: StreamInfo) -> int:
 def _channels(stream: StreamInfo) -> float:
     if not stream.channels:
         return 0
-    match = re.search(r"\d+(?:\.\d+)?", stream.channels)
+    match = re.search(r"\d+(?:\.\d+)?", str(stream.channels))
     return float(match.group(0)) if match else 0
 
 
@@ -520,7 +520,10 @@ def _channel_count(value: str | float | int | None) -> float:
 
 def _extra_bool(stream: StreamInfo, key: str) -> bool:
     extra = stream.extra if isinstance(stream.extra, dict) else {}
-    value = extra.get(key)
+    return _flag_is_true(extra.get(key))
+
+
+def _flag_is_true(value: object) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -645,6 +648,12 @@ def _audio_profile_matches(stream: StreamInfo, value: str) -> bool:
         return _extra_bool(stream, "audio_atmos") or any(
             marker in _stream_blob(stream) for marker in ("atmos", "joc", "dolbydigitalplusatmos")
         )
+    if value in {"original", "source"}:
+        return _audio_variant(stream) == "original"
+    if value in {"drc", "stablevolume", "stablevol"}:
+        return _audio_variant(stream) == "drc"
+    if value in {"voiceboost", "vb"}:
+        return _audio_variant(stream) == "voiceboost"
     kinds = _audio_role_tokens(stream)
     # "Boosted Dialog" is an alternate mix, not ordinary Dialog/Main. Feature
     # filters such as Atmos remain independent of the audio role.
@@ -682,7 +691,7 @@ def _audio_role_text(stream: StreamInfo) -> str:
     extra = stream.extra if isinstance(stream.extra, dict) else {}
     fields = (
         "audio_role", "audio_profile", "audioTrackSubtype", "audio_track_subtype",
-        "audioSubtype", "audioTrackType", "audioTrackId",
+        "audioSubtype", "audioTrackType", "audioTrackId", "audio_variant",
     )
     values = [stream.role, stream.name, stream.group_id, stream.id]
     values.extend(extra.get(field) for field in fields)
@@ -701,10 +710,31 @@ def _boosted_dialog_audio(stream: StreamInfo) -> bool:
     ))
 
 
+def _audio_variant(stream: StreamInfo) -> str:
+    """Classify direct metadata and exported raw flags with identical semantics."""
+    extra = stream.extra if isinstance(stream.extra, dict) else {}
+    raw = extra.get("raw")
+    layers = (extra, raw) if isinstance(raw, dict) else (extra,)
+    compact = re.sub(r"[^a-z0-9]+", "", _audio_role_text(stream))
+    if "voiceboost" in compact or any(_flag_is_true(layer.get(k)) for layer in layers for k in ("isVb", "is_voice_boosted")):
+        return "voiceboost"
+    if "stablevolume" in compact or "drc" in compact or any(
+        _flag_is_true(layer.get(k)) for layer in layers for k in ("isDrc", "is_drc")
+    ):
+        return "drc"
+    return "original"
+
+
+def _processed_audio(stream: StreamInfo) -> bool:
+    """Return True when ``stream`` is a DRC / Stable Volume / Voice Boost variant."""
+    return _audio_variant(stream) != "original"
+
+
 def _ordinary_audio(stream: StreamInfo) -> bool:
     roles = _audio_role_tokens(stream)
     return not (
         _boosted_dialog_audio(stream)
+        or _processed_audio(stream)
         or roles & {"audiodescription", "commentary", "secondary"}
         or _audio_primary_score(stream) == 0
         or any(_extra_bool(stream, key) for key in ("descriptive", "description", "commentary", "audio_description"))

@@ -974,11 +974,11 @@ class DownloadScreen(AskHost):
 
     def clear_frame(self) -> None:
         self.show_frame([])
-        # A terminal clear can be delivered immediately rather than by the
-        # sampler. Mark that version consumed so the next timer tick does not
-        # perform the same hide/layout operation a second time.
-        version, _rows = self.controller.frame_snapshot()
-        self._shown_frame_version = version
+        # Only mark the snapshot consumed if it is still empty. A worker may
+        # already have published the next job while the queue view was reset.
+        version, rows = self.controller.frame_snapshot()
+        if not rows:
+            self._shown_frame_version = version
         self._frame_rows = 0
 
     # ------------------------------------------------------------------- queue

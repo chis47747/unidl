@@ -155,7 +155,7 @@ def validate_sports_folder_template(value: str | None) -> list[str]:
 def _render_safe_components(rendered: str) -> tuple[str, ...]:
     components: list[str] = []
     for raw in PurePosixPath(rendered.replace("\\", "/")).parts:
-        if raw in {"", "."}:
+        if raw in {"", ".", "/"}:
             continue
         if raw == "..":
             raise ValueError("rendered folder template escaped the service directory")

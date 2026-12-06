@@ -20,6 +20,7 @@ Static things (CDM paths, credentials) do **not** belong here - they live in
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from dataclasses import replace as field_replace
 from pathlib import Path
@@ -918,7 +919,8 @@ GLOBAL_SETTINGS: list[Setting] = [
         "accent_color",
         "System color",
         [
-            ("violet", "Violet (default)"),
+            ("default", "Theme default"),
+            ("violet", "Violet"),
             ("colorful", "Colorful"),
             ("blue", "Blue"),
             ("cyan", "Cyan"),
@@ -928,9 +930,9 @@ GLOBAL_SETTINGS: list[Setting] = [
             ("rose", "Rose"),
             ("mono", "Monochrome"),
         ],
-        "violet",
+        "default",
         "Controls the system accent color for buttons, highlights and shortcuts. "
-        "Colorful adds multi-hue shortcuts and pairs with a rainbow title by default. "
+        "Theme default follows the active theme's native accent; Colorful adds multi-hue shortcuts and pairs with a rainbow title by default. "
         "Previews live as you browse options.",
         visible=False,
     ),
@@ -1443,7 +1445,7 @@ GLOBAL_SETTINGS: list[Setting] = [
         "Live pipe mux",
         "bool",
         default=True,
-        help="Mux live audio/video after recording. Ignored for audio-only titles.",
+        help="Mux live audio/video in real time while recording (when off, muxes after recording stops). Ignored for audio-only titles.",
         visible=False,
     ),
     Setting(
@@ -1889,6 +1891,23 @@ TRACK_SETTINGS: list[Setting] = [
     ),
     _choice("mux_format", "VOD container", [("mkv", "MKV"), ("mp4", "MP4")], "mkv"),
     Setting(
+        "live_mux_format",
+        "Live recording container",
+        "choice",
+        options=[
+            Option("", "Use the app-wide setting"),
+            Option("ts", "TS"),
+            Option("mkv", "MKV"),
+            Option("mp4", "MP4 (finalized on stop)"),
+        ],
+        default="",
+        help=(
+            "Live recordings only. TS and MKV can be written directly. With live pipe mux, "
+            "MP4 records to MKV first and remuxes without re-encoding when stopped."
+        ),
+        inherit_global=True,
+    ),
+    Setting(
         "embed_chapters",
         "Embed chapters in the final file",
         "bool",
@@ -1950,6 +1969,7 @@ class SettingsStore:
 
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.RLock()
         self._data: dict[str, dict[str, Any]] = {}
         #: values changed by this instance since its last load/save. Keeping the
         #: delta separate prevents a stale in-memory value from overwriting a
@@ -1968,27 +1988,28 @@ class SettingsStore:
         return self.path.with_name(self.path.name + ".bak")
 
     def load(self) -> None:
-        self.problem = ""
-        self._data = {}
-        self._dirty.clear()
-        self._removed.clear()
-        if not self.path.exists():
-            # No file is not the same as a broken file. Deleting settings.json is how
-            # a reset is done - by a person and by a check - so the backup must not
-            # quietly undo it. It exists for the case below.
-            return
-        current = self._read(self.path)
-        if current is not None:
-            self._data = current
-            return
-        previous = self._read(self.backup_path)
-        if previous:
-            self._data = previous
-            self.problem = (
-                "the settings file could not be read, so the previous one was used"
-            )
-            return
-        self.problem = f"{self.path.name} could not be read and there is no backup"
+        with self._lock:
+            self.problem = ""
+            self._data = {}
+            self._dirty.clear()
+            self._removed.clear()
+            if not self.path.exists():
+                # No file is not the same as a broken file. Deleting settings.json is how
+                # a reset is done - by a person and by a check - so the backup must not
+                # quietly undo it. It exists for the case below.
+                return
+            current = self._read(self.path)
+            if current is not None:
+                self._data = current
+                return
+            previous = self._read(self.backup_path)
+            if previous:
+                self._data = previous
+                self.problem = (
+                    "the settings file could not be read, so the previous one was used"
+                )
+                return
+            self.problem = f"{self.path.name} could not be read and there is no backup"
 
     @staticmethod
     def _read(path: Path) -> dict[str, dict[str, Any]] | None:
@@ -2004,50 +2025,54 @@ class SettingsStore:
         return {k: dict(v) for k, v in raw.items() if isinstance(v, dict)}
 
     def save(self) -> None:
-        try:
-            # The merge and the replace are one transaction. Re-reading before a
-            # lock only narrows a race; re-reading *under* the lock closes it.
-            with locked_path(self.path):
-                current = self._read(self.path)
-                base = current
-                if base is None:
-                    # Preserve the same recovery used by load(): a damaged current
-                    # file must not turn the next one-key edit into a reset.
-                    base = self._read(self.backup_path) or self._data
-                merged = {service: dict(values) for service, values in base.items()}
-                for service_id, key in self._dirty:
-                    if key in self._data.get(service_id, {}):
-                        merged.setdefault(service_id, {})[key] = self._data[service_id][key]
-                for service_id, key in self._removed:
-                    merged.get(service_id, {}).pop(key, None)
+        with self._lock:
+            try:
+                # The merge and the replace are one transaction. Re-reading before a
+                # lock only narrows a race; re-reading *under* the lock closes it.
+                with locked_path(self.path):
+                    current = self._read(self.path)
+                    base = current
+                    if base is None:
+                        # Preserve the same recovery used by load(): a damaged current
+                        # file must not turn the next one-key edit into a reset.
+                        base = self._read(self.backup_path) or self._data
+                    merged = {service: dict(values) for service, values in base.items()}
+                    for service_id, key in tuple(self._dirty):
+                        if key in self._data.get(service_id, {}):
+                            merged.setdefault(service_id, {})[key] = self._data[service_id][key]
+                    for service_id, key in tuple(self._removed):
+                        merged.get(service_id, {}).pop(key, None)
 
-                text = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
-                if current is not None and self.path.is_file():
-                    # Keep the last good bytes, atomically and owner-only. A damaged
-                    # current file is never copied over the usable backup.
-                    previous = self.path.read_text("utf-8")
-                    atomic_write_text(self.backup_path, previous)
-                atomic_write_text(self.path, text)
-        except OSError as exc:
-            self.problem = f"could not save settings to {self.path}: {exc}"
-            return
-        self.problem = ""
-        self._data = merged
-        self._dirty.clear()
-        self._removed.clear()
+                    text = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+                    if current is not None and self.path.is_file():
+                        # Keep the last good bytes, atomically and owner-only. A damaged
+                        # current file is never copied over the usable backup.
+                        previous = self.path.read_text("utf-8")
+                        atomic_write_text(self.backup_path, previous)
+                    atomic_write_text(self.path, text)
+            except OSError as exc:
+                self.problem = f"could not save settings to {self.path}: {exc}"
+                return
+            self.problem = ""
+            self._data = merged
+            self._dirty.clear()
+            self._removed.clear()
 
     def values_for(self, service_id: str) -> dict[str, Any]:
-        return dict(self._data.get(service_id, {}))
+        with self._lock:
+            return dict(self._data.get(service_id, {}))
 
     def put(self, service_id: str, key: str, value: Any) -> None:
-        self._data.setdefault(service_id, {})[key] = value
-        self._dirty.add((service_id, key))
-        self._removed.discard((service_id, key))
+        with self._lock:
+            self._data.setdefault(service_id, {})[key] = value
+            self._dirty.add((service_id, key))
+            self._removed.discard((service_id, key))
 
     def clear(self, service_id: str, key: str) -> None:
-        self._data.get(service_id, {}).pop(key, None)
-        self._dirty.discard((service_id, key))
-        self._removed.add((service_id, key))
+        with self._lock:
+            self._data.get(service_id, {}).pop(key, None)
+            self._dirty.discard((service_id, key))
+            self._removed.add((service_id, key))
 
     def rename_cdm_device_references(self, old_name: str, new_name: str) -> int:
         """Update saved *service* CDM choices after a managed endpoint rename.
@@ -2249,7 +2274,7 @@ class Settings:
         coerced = spec.coerce(value) if spec else value
         if (
             spec is not None
-            and spec.key == "subtitle_output"
+            and spec.key in {"subtitle_output", "live_mux_format"}
             and spec.inherit_global
             and self.parent is not None
             and coerced == ""

@@ -92,7 +92,7 @@ def format_diagnostics_report(app: object, report: readiness.Report) -> str:
     term_prog = os.environ.get("TERM_PROGRAM") or "unknown"
     locale = get_translator().locale
     theme = getattr(app, "theme_preference", "dark")
-    accent = getattr(app, "accent_preference", "violet")
+    accent = getattr(app, "accent_preference", "default")
     semantic = getattr(app, "semantic_colors_preference", "default")
     density = getattr(app, "density_preference", "auto")
     globals_scope = getattr(app, "globals", None)

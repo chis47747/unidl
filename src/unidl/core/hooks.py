@@ -76,6 +76,14 @@ def build_hook_metadata(
     edition = str(getattr(title, "edition", "") or "")
     svc = str(service or getattr(title, "service", "") or "")
 
+    def _fmt_num(val: Any) -> str:
+        if val is None or val == "":
+            return ""
+        try:
+            return f"{int(val):02d}"
+        except (TypeError, ValueError):
+            return str(val).strip()
+
     meta: dict[str, str] = {
         "status": str(status or ""),
         "exit_code": str(int(exit_code)),
@@ -83,8 +91,8 @@ def build_hook_metadata(
         "title": title_name,
         "title_kind": str(title_kind),
         "episode_name": episode_name,
-        "season": f"{int(season):02d}" if season is not None else "",
-        "episode": f"{int(episode):02d}" if episode is not None else "",
+        "season": _fmt_num(season),
+        "episode": _fmt_num(episode),
         "year": year,
         "air_date": air_date,
         "edition": edition,

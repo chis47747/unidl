@@ -6,7 +6,7 @@ from typing import Any
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.screen import Screen
 from textual.widgets import OptionList, Static
@@ -16,7 +16,7 @@ from ..core.i18n import setting_help, setting_label, setting_value, tr
 from ..core.settings import Setting, Settings
 from .bidi import escape_markup
 from .chrome import Chrome, KeyBar
-from .settings_layout import SettingRow, StableHelp, is_setting_modified, label_width, setting_row
+from .settings_layout import SettingRow, is_setting_modified, label_width, setting_row
 
 SETTINGS_GROUPS = {
     "download_behavior": (
@@ -85,7 +85,8 @@ class SettingsGroupScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
         yield Static(tr(self.title, default=self.title), id="masthead")
-        yield Static(tr(self.description, default=self.description), id="settings-group-help")
+        with VerticalScroll(id="settings-group-help-scroll", can_focus=False):
+            yield Static(tr(self.description, default=self.description), id="settings-group-help")
         with Vertical(id="body"):
             yield OptionList(id="settings-group-list")
         yield KeyBar(("enter", "change"), ("r", "reset"), ("m", tr("settings.modified_only")), ("^b", "back"), ("esc", "quit"))
@@ -114,16 +115,16 @@ class SettingsGroupScreen(Screen[None]):
         self._fit_help()
 
     def _fit_help(self) -> None:
-        """Keep the help banner compact and balanced so short descriptions never leave a wide void."""
+        """Keep the scrollable help banner compact while allowing long notes to scroll."""
 
-        found = self.query("#settings-group-help")
+        found = self.query("#settings-group-help-scroll")
         if not found:
             return
-        # Cap to 3 rows (2 lines of prose + 1 clean bottom gap) on normal
-        # windows and 2 rows on short terminals; overflow-y: auto lets rare
-        # longer help text scroll without pushing the option list halfway down.
         height = self.size.height or self.app.size.height
-        found.first(Static).styles.max_height = 2 if height < 22 else 3
+        target = 3 if height < 22 else 4
+        scroller = found.first(VerticalScroll)
+        scroller.styles.height = target
+        scroller.styles.max_height = target
 
     def relocalize(self) -> None:
         for chrome in self.query(Chrome):
@@ -198,7 +199,7 @@ class SettingsGroupScreen(Screen[None]):
         if spec.key in APPEARANCE_SETTING_KEYS:
             palette = getattr(self.app, "palette", None)
             dark = True if palette is None else palette.dark
-            accent = getattr(self.app, "accent_mode", "violet")
+            accent = getattr(self.app, "accent_mode", "default")
             swatch = appearance_swatch_markup(
                 spec.key,
                 self.scope.get(spec.key),
@@ -268,10 +269,10 @@ class SettingsGroupScreen(Screen[None]):
 
     def _show_help(self, spec: Setting | None) -> None:
         help_widget = self.query_one("#settings-group-help", Static)
-        active = Content.from_markup(self._help_markup(spec))
-        peers = self._help_peers or (active,)
-        help_widget.update(StableHelp(active, peers))
-        help_widget.scroll_y = 0
+        help_widget.update(Content.from_markup(self._help_markup(spec)))
+        scrollers = self.query("#settings-group-help-scroll")
+        if scrollers:
+            scrollers.first(VerticalScroll).scroll_home(animate=False)
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()

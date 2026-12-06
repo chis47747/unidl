@@ -424,12 +424,13 @@ def _nested_hls_streams(
     from ..loader import LoadError, load_text
     from .hls import parse_hls
 
+    track_headers = {**(headers or {}), **(item.get("headers") or {})}
     try:
-        resource = load_text(manifest_url, headers=headers)
+        resource = load_text(manifest_url, headers=track_headers)
         nested = parse_hls(
             resource.uri,
             resource.text or "",
-            headers=headers,
+            headers=track_headers,
             fetch_child_playlists=True,
         )
     except (LoadError, ValueError) as exc:
@@ -442,6 +443,18 @@ def _nested_hls_streams(
         item_extra = _extra(title_meta, item)
         nested_extra = stream.extra or {}
         stream.extra = {**item_extra, **nested_extra, "source": "json"}
+        declared_scheme = _explicit_encryption_scheme(item)
+        if declared_scheme and declared_scheme != "NONE" and _explicit_encryption_state(item) is not False:
+            stream.encryption_scheme = stream.encryption_scheme or declared_scheme
+            stream.encrypted = True
+            for segment in stream.segments:
+                segment.encryption_scheme = segment.encryption_scheme or stream.encryption_scheme
+                segment.encrypted = True
+        if isinstance(item.get("is_live"), bool):
+            stream.is_live = item["is_live"]
+        if (declared_duration := _float_or_none(item.get("duration"))) is not None:
+            stream.duration = declared_duration
+            stream.extra["duration_is_declared"] = True
         # HLS media playlists may not declare the same KID inventory carried by
         # the portable JSON wrapper. Retain both inventories instead of letting
         # an empty parser result erase the exported KIDs.

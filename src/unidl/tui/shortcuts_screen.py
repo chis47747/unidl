@@ -104,7 +104,12 @@ def collect_screen_shortcuts(screen: Screen | None) -> list[tuple[str, str]]:
             continue
         if not desc or action in {"noop", "close"} or action.startswith("app.global_"):
             continue
-        add(_format_binding_key(key_raw), desc)
+        formatted = _format_binding_key(key_raw)
+        if formatted.lower() == "b" and (
+            "back" in action.lower() or desc.strip().lower() == "back"
+        ):
+            continue
+        add(formatted, desc)
 
     return pairs
 
@@ -200,8 +205,12 @@ class ShortcutsScreen(ModalScreen[None]):
             f"[$dim]{escape_markup(tr('shortcuts.section.global').upper())}[/]\n"
             f"{_format_rows(_global_shortcuts())}"
         )
+        slash_note = tr(
+            "shortcuts.section.slash_note",
+            default="Available in the Beta home search bar",
+        )
         sections.append(
-            f"[$dim]{escape_markup(tr('shortcuts.section.slash').upper())}[/]\n"
+            f"[$dim]{escape_markup(tr('shortcuts.section.slash').upper())}  ·  {escape_markup(slash_note)}[/]\n"
             f"{_format_rows(_slash_commands())}"
         )
         self.query_one("#shortcuts-body", Static).update("\n\n".join(sections))

@@ -21,6 +21,7 @@ import textwrap
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -4125,6 +4126,55 @@ def _windows_named_pipe_path(index: int) -> str:
     return f"\\\\.\\pipe\\unidl_{os.getpid()}_{index:02d}_{uuid.uuid4().hex}"
 
 
+class _LivePipeInputQueue:
+    """Bounded, single-reader FIFO. EOF is state, never a counted work item."""
+
+    def __init__(self, capacity: int):
+        self._condition = threading.Condition()
+        self._batches: deque[LiveSegmentBatch] = deque()
+        self._capacity = capacity
+        self._closed = False
+        self._in_flight = 0
+
+    @property
+    def unfinished_tasks(self) -> int:
+        with self._condition:
+            return len(self._batches) + self._in_flight
+
+    def put(self, batch: LiveSegmentBatch, timeout: float) -> bool:
+        with self._condition:
+            if not self._condition.wait_for(
+                lambda: self._closed or len(self._batches) < self._capacity, timeout
+            ):
+                raise queue.Full
+            if self._closed:
+                return False
+            self._batches.append(batch)
+            self._condition.notify_all()
+            return True
+
+    def get(self) -> LiveSegmentBatch | None:
+        with self._condition:
+            self._condition.wait_for(lambda: self._closed or self._batches)
+            if not self._batches:
+                return None
+            batch = self._batches.popleft()
+            self._in_flight += 1
+            self._condition.notify_all()
+            return batch
+
+    def task_done(self) -> None:
+        with self._condition:
+            self._in_flight -= 1
+
+    def finish(self, *, discard: bool = False) -> None:
+        with self._condition:
+            self._closed = True
+            if discard:
+                self._batches.clear()
+            self._condition.notify_all()
+
+
 class _LivePipeMuxSession:
     writer_queue_size = 4
 
@@ -4160,11 +4210,12 @@ class _LivePipeMuxSession:
         }
         self.writers = {}
         self.webm_live_writers: dict[int, ContinuousWebMWriter] = {}
-        self.writer_queues: dict[int, queue.Queue[LiveSegmentBatch | None]] = {}
+        self.writer_queues: dict[int, _LivePipeInputQueue] = {}
         self.writer_threads: list[threading.Thread] = []
         self.writer_error: BaseException | None = None
         self.current_init: dict[int, Path] = {}
         self.current_decrypted_init: dict[int, Path] = {}
+        self._init_lock = threading.RLock()
         self.patched_inits: dict[tuple[int, str], Path] = {}
         self.active_patch_kids: dict[int, str] = {}
         self.detected_pipe_part_kids: dict[tuple[int, str], list[str]] = {}
@@ -4235,12 +4286,17 @@ class _LivePipeMuxSession:
             raise RuntimeError(self._ffmpeg_exit_message("live pipe mux stopped while writing media", terminate=True)) from self.writer_error
         writer_queue = self.writer_queues[id(batch.stream)]
         while True:
+            if self.closed:
+                raise DownloadCancelled("live pipe is no longer accepting batches")
             self._ensure_ffmpeg_running()
             if self.writer_error:
                 raise RuntimeError(self._ffmpeg_exit_message("live pipe mux stopped while writing media", terminate=True)) from self.writer_error
             try:
-                writer_queue.put(batch, timeout=0.2)
-                return
+                if writer_queue.put(batch, timeout=0.2) or id(batch.stream) in self.graceful_stopped_streams:
+                    return
+                if self.writer_error:
+                    raise RuntimeError("live pipe writer stopped") from self.writer_error
+                raise DownloadCancelled("live pipe is no longer accepting batches")
             except queue.Full:
                 continue
 
@@ -4249,21 +4305,14 @@ class _LivePipeMuxSession:
             return
         self.closed = True
         self.cancelled = cancelled
+        # Seal every input before waiting on any one of them. A short input
+        # can deliver EOF while FFmpeg is still opening/probing another.
+        for writer_queue in self.writer_queues.values():
+            writer_queue.finish(discard=cancelled)
         if cancelled:
-            # Quit does not drain/decrypt queued batches or start a remux pass.
-            # Stop the existing child first so blocked FIFO writers are freed.
             self._collect_ffmpeg_stderr(terminate=True, timeout=1)
-            for writer_queue in self.writer_queues.values():
-                while True:
-                    try:
-                        writer_queue.get_nowait()
-                        writer_queue.task_done()
-                    except queue.Empty:
-                        break
         else:
             self._wait_for_writer_queues(timeout=20)
-        for writer_queue in self.writer_queues.values():
-            self._stop_writer_queue(writer_queue, timeout=0.1 if cancelled else 5)
         join_deadline = time.monotonic() + (1 if cancelled else 20)
         for thread in self.writer_threads:
             thread.join(timeout=max(0, min(5, join_deadline - time.monotonic())))
@@ -4284,14 +4333,16 @@ class _LivePipeMuxSession:
             if thread.is_alive():
                 thread.join(timeout=max(0, min(5, join_deadline - time.monotonic())))
         stderr = self._collect_ffmpeg_stderr(terminate=self.writer_error is not None, timeout=1 if cancelled else 20)
-        if not cancelled:
-            self._finalize_live_pipe_output()
-        if (
-            not any(thread.is_alive() for thread in self.writer_threads)
-            and getattr(self.args, "del_after_done", True)
-            and not getattr(self.args, "keep_temp", False)
-        ):
-            shutil.rmtree(windows_long_path(self.pipe_dir), ignore_errors=True)
+        try:
+            if not cancelled:
+                self._finalize_live_pipe_output()
+        finally:
+            if (
+                not any(thread.is_alive() for thread in self.writer_threads)
+                and getattr(self.args, "del_after_done", True)
+                and not getattr(self.args, "keep_temp", False)
+            ):
+                shutil.rmtree(windows_long_path(self.pipe_dir), ignore_errors=True)
         if not cancelled and self.writer_error is not None and not self._writer_error_is_clean_eof():
             message = self._ffmpeg_exit_message("live pipe mux stopped while writing media")
             raise RuntimeError(message) from self.writer_error
@@ -4582,6 +4633,8 @@ class _LivePipeMuxSession:
         temp_mp4_path.replace(final_mp4_path)
         self.output_path = final_mp4_path
         self.output_container = "mp4"
+        if getattr(self, "args", None) is not None:
+            self.args._unidown_live_pipe_path = self.output_path
         try:
             old_output_path.unlink(missing_ok=True)
         except OSError:
@@ -4674,17 +4727,6 @@ class _LivePipeMuxSession:
                 break
             _runtime_sleep(0.05)
 
-    def _stop_writer_queue(self, writer_queue: queue.Queue[LiveSegmentBatch | None], timeout: float) -> None:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                writer_queue.put(None, timeout=0.1)
-                return
-            except queue.Full:
-                if time.monotonic() >= deadline:
-                    self._set_writer_error(TimeoutError("live pipe writer did not drain before stop"))
-                    return
-
     def _writer_error_is_clean_eof(self) -> bool:
         return (
             isinstance(self.writer_error, BrokenPipeError)
@@ -4745,8 +4787,8 @@ class _LivePipeMuxSession:
             "-flush_packets",
             "1",
         ])
-        if self._should_use_shortest():
-            args.append("-shortest")
+        # Capture policy bounds the recording; mux all packets that were
+        # admitted, even if audio and video reach their final EOF separately.
         if self.output_container == "mpegts":
             args.extend(["-f", "mpegts", "-mpegts_flags", "+resend_headers"])
         else:
@@ -4765,12 +4807,9 @@ class _LivePipeMuxSession:
             start_new_session=True,
         )
 
-    def _should_use_shortest(self) -> bool:
-        return not any(_is_sabr_ump_live_stream(stream) for stream in self.streams)
-
     def _start_writer_threads(self) -> None:
         for stream in self.streams:
-            writer_queue: queue.Queue[LiveSegmentBatch | None] = queue.Queue(maxsize=self.writer_queue_size)
+            writer_queue = _LivePipeInputQueue(self.writer_queue_size)
             self.writer_queues[id(stream)] = writer_queue
             # Writer-side decrypt/remux children belong to this same runtime.
             # Quit must prevent new subprocesses here as well as in the recorder.
@@ -4783,7 +4822,7 @@ class _LivePipeMuxSession:
             thread.start()
             self.writer_threads.append(thread)
 
-    def _writer_loop(self, stream, writer_queue: queue.Queue[LiveSegmentBatch | None]) -> None:
+    def _writer_loop(self, stream, writer_queue: _LivePipeInputQueue) -> None:
         while True:
             batch = writer_queue.get()
             try:
@@ -4810,12 +4849,7 @@ class _LivePipeMuxSession:
                 # Back in the rotated-key prompt excludes this undecodable
                 # batch, closes this input normally and keeps prior media.
                 self.graceful_stopped_streams.add(id(stream))
-                while True:
-                    try:
-                        writer_queue.get_nowait()
-                        writer_queue.task_done()
-                    except queue.Empty:
-                        break
+                writer_queue.finish(discard=True)
                 writer = self.writers.pop(id(stream), None)
                 if writer is not None:
                     writer.close()
@@ -4827,9 +4861,11 @@ class _LivePipeMuxSession:
                 return
             except BaseException as exc:
                 self._set_writer_error(exc)
+                writer_queue.finish(discard=True)
                 return
             finally:
-                writer_queue.task_done()
+                if batch is not None:
+                    writer_queue.task_done()
 
     def _set_writer_error(self, exc: BaseException) -> None:
         with self.process_lock:
@@ -4856,8 +4892,12 @@ class _LivePipeMuxSession:
                 # Wait cooperatively for FFmpeg to connect, then keep normal
                 # blocking writes so throughput/backpressure stay unchanged.
                 while True:
-                    if getattr(self, "cancelled", False):
+                    # closed seals the producer side; an admitted batch still
+                    # owns its place in the FIFO until drained or hard-cancelled.
+                    if self.cancelled:
                         raise DownloadCancelled("live pipe closed")
+                    if self.process is not None and self.process.poll() is not None:
+                        raise RuntimeError(self._ffmpeg_exit_message("live pipe mux exited before opening input pipe"))
                     runtime = current_download_runtime()
                     if runtime is not None:
                         runtime.checkpoint()
@@ -4946,9 +4986,7 @@ class _LivePipeMuxSession:
             if segment.index == -1:
                 self.current_init[stream_key] = part
                 self.current_decrypted_init.pop(stream_key, None)
-                self.patched_inits = {
-                    key: value for key, value in self.patched_inits.items() if key[0] != stream_key
-                }
+                self._clear_patched_inits_for(stream_key)
                 decrypted_init = None
                 if segment_needs_fragment_decryption:
                     if pipe_format in {"nut", "matroska,webm"} and _stream_uses_webm_container(batch.stream):
@@ -5430,6 +5468,16 @@ class _LivePipeMuxSession:
             return segment_kid
         return self.active_patch_kids.get(id(stream))
 
+    def _clear_patched_inits_for(self, stream_key: int) -> None:
+        lock = getattr(self, "_init_lock", None)
+        if lock is not None:
+            with lock:
+                for key in [k for k in self.patched_inits if k[0] == stream_key]:
+                    del self.patched_inits[key]
+        else:
+            for key in [k for k in self.patched_inits if k[0] == stream_key]:
+                del self.patched_inits[key]
+
     def _init_for_kid(self, stream, init_path: Path, kid: str | None) -> Path:
         kid = _normalize_kid_text(kid)
         if not kid:
@@ -5438,11 +5486,20 @@ class _LivePipeMuxSession:
         if not current_kids or kid in current_kids:
             return init_path
         key = (id(stream), kid)
-        cached = self.patched_inits.get(key)
+        lock = getattr(self, "_init_lock", None)
+        if lock is not None:
+            with lock:
+                cached = self.patched_inits.get(key)
+        else:
+            cached = self.patched_inits.get(key)
         if cached and cached.exists():
             return cached
         patched = patch_mp4_tenc_default_kid(init_path, kid, self._pipe_work_path(stream, init_path, f"{kid}.init.mp4"))
-        self.patched_inits[key] = patched
+        if lock is not None:
+            with lock:
+                self.patched_inits[key] = patched
+        else:
+            self.patched_inits[key] = patched
         return patched
 
     def _extract_pipe_self_contained_mp4_init(self, stream, part: Path) -> Path | None:
@@ -5458,9 +5515,7 @@ class _LivePipeMuxSession:
         stream_key = id(stream)
         self.current_init[stream_key] = extracted
         self.current_decrypted_init.pop(stream_key, None)
-        self.patched_inits = {
-            key: value for key, value in self.patched_inits.items() if key[0] != stream_key
-        }
+        self._clear_patched_inits_for(stream_key)
         return extracted
 
     def _restamp_pipe_fragment(self, stream, part: Path, segment=None) -> Path:

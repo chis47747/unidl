@@ -797,30 +797,32 @@ def _clean_key_id(value: str | None) -> str | None:
 def _playready_kid_from_bytes(data: bytes) -> str | None:
     for encoding in ("utf-16-le", "utf-8"):
         text = data.decode(encoding, errors="ignore")
+        kids: set[str] = set()
         for pattern in (r"<KID[^>]*VALUE=\"([^\"]+)\"", r"<KID>(.*?)</KID>"):
-            match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
-            if not match:
-                continue
-            try:
-                kid = bytearray(base64.b64decode(match.group(1).strip()))
-            except Exception:
-                continue
-            if len(kid) != 16:
-                continue
-            kid[0:4] = reversed(kid[0:4])
-            kid[4:6] = reversed(kid[4:6])
-            kid[6:8] = reversed(kid[6:8])
-            return bytes(kid).hex()
+            for match in re.finditer(pattern, text, flags=re.IGNORECASE | re.DOTALL):
+                try:
+                    kid = bytearray(base64.b64decode(match.group(1).strip()))
+                except Exception:
+                    continue
+                if len(kid) != 16:
+                    continue
+                kid[0:4] = reversed(kid[0:4])
+                kid[4:6] = reversed(kid[4:6])
+                kid[6:8] = reversed(kid[6:8])
+                kids.add(bytes(kid).hex())
+        if kids:
+            # A shared multi-KID object does not identify this rendition's key.
+            # In particular it must not overwrite an explicit KEYID from the
+            # parallel Widevine key line, or invent a key rotation.
+            return next(iter(kids)) if len(kids) == 1 else None
     return None
 
 
 def _widevine_kid_from_bytes(data: bytes) -> str | None:
     payload = _pssh_payload(data) or data
     marker = b"\x12\x10"
-    index = payload.find(marker)
-    if index < 0 or index + 18 > len(payload):
-        return None
-    return payload[index + 2 : index + 18].hex()
+    kids = {match.group(1).hex() for match in re.finditer(re.escape(marker) + b"(.{16})", payload, re.DOTALL)}
+    return next(iter(kids)) if len(kids) == 1 else None
 
 
 def _pssh_payload(data: bytes) -> bytes | None:

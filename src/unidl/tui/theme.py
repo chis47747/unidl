@@ -89,7 +89,7 @@ class Palette:
     scroll_fg: str
 
     # accent scheme identity and optional multi-hue prism cycle for colourful mode
-    accent_key: str = "violet"
+    accent_key: str = "default"
     prism: tuple[str, ...] = ()
 
 
@@ -404,7 +404,7 @@ PALETTES: dict[str, Palette] = {
 }
 
 DEFAULT_THEME = "dark"
-DEFAULT_ACCENT = "violet"
+DEFAULT_ACCENT = "default"
 DEFAULT_TITLE_COLOR = "accent"
 DEFAULT_DENSITY = "auto"
 DENSITY_OPTIONS: tuple[str, ...] = ("auto", "comfortable", "compact")
@@ -481,6 +481,13 @@ _LIGHT_RAINBOW: tuple[str, ...] = (
 #: System accent presets. Every value maintains >= 4.7:1 WCAG contrast on both
 #: dark and light surfaces, including light-mode tinted highlight/visual rows.
 ACCENT_PRESETS: dict[str, AccentPreset] = {
+    "default": AccentPreset(
+        key="default",
+        dark_accent=DARK.accent,
+        light_accent=LIGHT.accent,
+        light_highlight=LIGHT.highlight,
+        light_visual=LIGHT.visual,
+    ),
     "violet": AccentPreset(
         key="violet",
         dark_accent=DARK.accent,
@@ -2896,6 +2903,24 @@ ModalScreen {
     padding: 0 3 1 3;
     color: $muted;
 }
+#settings-group-help-scroll {
+    width: 1fr;
+    max-width: 100%;
+    box-sizing: border-box;
+    height: 4;
+    min-height: 2;
+    max-height: 4;
+    padding: 0 3 1 3;
+    scrollbar-size: 1 1;
+    background: transparent;
+}
+#settings-group-help-scroll #settings-group-help {
+    height: auto;
+    min-height: 100%;
+    padding: 0;
+    max-height: 999;
+    overflow-y: hidden;
+}
 #resource-tabs, #storage-tabs, #proxy-tabs, #schedule-tabs {
     height: 2;
     margin: 0 2;
@@ -3502,6 +3527,17 @@ SettingsGroupScreen #body {
     /* Height may shrink, but the masthead's horizontal inset remains 3. */
     padding-left: 3;
     padding-right: 3;
+}
+.short #settings-group-help-scroll {
+    height: 3;
+    max-height: 3;
+    padding: 0 3 0 3;
+}
+.short #settings-group-help-scroll #settings-group-help {
+    height: auto;
+    min-height: 100%;
+    padding: 0;
+    max-height: 999;
 }
 .short #storage-manager-body {
     padding-top: 0;
@@ -4547,6 +4583,9 @@ TransfersScreen #transfers-filter-row {
     height: 1;
     margin: 0 0 1 0;
 }
+.short TransfersScreen #transfers-filter-row {
+    margin: 0;
+}
 TransfersScreen #transfers-filter {
     width: 100%;
     height: 1;
@@ -4600,23 +4639,32 @@ TransfersScreen #transfers-split.stacked #transfers-detail-pane {
     border-left: none;
     border-top: solid $rule;
 }
+.short TransfersScreen #transfers-split.stacked #transfers-detail-pane {
+    height: 5;
+    margin: 0;
+    padding: 0 1;
+}
 TransfersScreen #transfers-split.hide-detail #transfers-detail-pane {
     display: none;
 }
 TransfersScreen #transfers-actions {
     width: 100%;
-    height: 2;
+    height: auto;
+    max-height: 2;
     margin: 1 0 0 0;
     background: $base;
-    scrollbar-size-horizontal: 0;
+    scrollbar-size-horizontal: 1;
+}
+.short TransfersScreen #transfers-actions {
+    margin: 0;
 }
 TransfersScreen #transfers-actions Button {
     width: auto;
     margin: 0 1 0 0;
-    min-width: 10;
+    min-width: 6;
     height: 1;
     min-height: 1;
-    padding: 0 2;
+    padding: 0 1;
     border: none;
     background: $recessed;
     color: $fg2;
@@ -4651,6 +4699,12 @@ MediaInfoModal {
     background: $recessed;
     padding: 1 2 0 2;
 }
+#media-info-card.modal-card-flex {
+    height: 86%;
+}
+.short #media-info-card.modal-card-flex {
+    height: 94%;
+}
 #media-info-scroll {
     width: 100%;
     height: auto;
@@ -4663,17 +4717,30 @@ MediaInfoModal {
 }
 #media-info-card.modal-card-flex #media-info-scroll {
     height: 1fr;
+    max-height: 100%;
 }
 #media-info-card .modal-card-actions {
-    height: 1;
-    margin: 1 0;
+    height: auto;
+    max-height: 2;
+    margin: 1 0 0 0;
+    scrollbar-size-horizontal: 1;
 }
 #media-info-card .modal-card-actions Button {
+    width: auto;
+    min-width: 6;
     margin: 0 1 0 0;
+    padding: 0 2;
     height: 1;
+    min-height: 1;
     border: none;
     background: $base;
     color: $fg2;
+}
+#media-info-card .modal-card-actions Button:focus,
+#media-info-card .modal-card-actions Button:hover {
+    background: $visual;
+    color: $accent;
+    text-style: bold;
 }
 
 /* ------------------------------------------------------ Remote Notifications */
@@ -4743,6 +4810,12 @@ _ChannelConfigModal {
     background: $recessed;
     padding: 1 2 0 2;
 }
+#notify-editor-card.modal-card-flex {
+    height: 85%;
+}
+.short #notify-editor-card.modal-card-flex {
+    height: 94%;
+}
 #notify-editor-scroll {
     width: 100%;
     height: auto;
@@ -4755,6 +4828,13 @@ _ChannelConfigModal {
 }
 #notify-editor-card.modal-card-flex #notify-editor-scroll {
     height: 1fr;
+    max-height: 100%;
+}
+#notify-editor-error {
+    display: none;
+    height: auto;
+    margin: 1 0 0 0;
+    color: $bad;
 }
 #notify-editor-scroll VaultCheckbox {
     width: 100%;
@@ -4884,6 +4964,12 @@ TrackPresetModal {
     background: $recessed;
     padding: 1 2 0 2;
 }
+#preset-modal-card.modal-card-flex {
+    height: 85%;
+}
+.short #preset-modal-card.modal-card-flex {
+    height: 94%;
+}
 #preset-modal-help {
     height: auto;
     margin: 0 0 1 0;
@@ -4897,6 +4983,7 @@ TrackPresetModal {
 }
 #preset-modal-card.modal-card-flex #preset-list {
     height: 1fr;
+    max-height: 100%;
 }
 #preset-save-row {
     width: 100%;
@@ -4915,20 +5002,58 @@ TrackPresetModal {
 #preset-save-confirm {
     margin: 0 0 0 1;
     height: 1;
+    min-height: 1;
+    padding: 0 2;
     border: none;
     background: $base;
     color: $accent;
 }
+#preset-save-confirm:focus,
+#preset-save-confirm:hover {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
 #preset-modal-card .modal-card-actions {
-    height: 1;
-    margin: 1 0;
+    height: auto;
+    max-height: 2;
+    margin: 1 0 0 0;
+    scrollbar-size-horizontal: 1;
 }
 #preset-modal-card .modal-card-actions Button {
+    width: auto;
+    min-width: 6;
     margin: 0 1 0 0;
+    padding: 0 2;
     height: 1;
+    min-height: 1;
     border: none;
     background: $base;
     color: $fg2;
+}
+#preset-modal-card .modal-card-actions Button:focus,
+#preset-modal-card .modal-card-actions Button:hover {
+    background: $visual;
+    color: $accent;
+    text-style: bold;
+}
+#preset-modal-card .modal-card-actions Button.-primary {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+#preset-modal-card .modal-card-actions Button.-primary:focus,
+#preset-modal-card .modal-card-actions Button.-primary:hover {
+    background: $accent;
+    color: $base;
+    text-style: bold underline;
+}
+#media-info-card #keybar,
+#notify-editor-card #keybar,
+#preset-modal-card #keybar {
+    height: 1;
+    padding: 0;
+    background: transparent;
 }
 
 /* ----------------------------------------------------- Error Quick-Fix Bar */
@@ -4946,8 +5071,10 @@ TrackPresetModal {
     background: $recessed;
     color: $accent;
 }
-.error-fix-btn:hover {
+.error-fix-btn:hover,
+.error-fix-btn:focus {
     background: $hover;
     color: $foreground;
+    text-style: bold;
 }
 """

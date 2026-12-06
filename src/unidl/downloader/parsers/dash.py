@@ -1064,7 +1064,7 @@ def _video_range_for_stream(
 ) -> str | None:
     if media_type != "video":
         return None
-    base_range = adaptation_range or _video_range(representation)
+    base_range = _video_range(representation) or adaptation_range
     supplemental_codecs = ",".join(
         value
         for value in [_supplemental_codecs(representation), _supplemental_codecs(adaptation)]

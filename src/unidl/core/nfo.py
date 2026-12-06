@@ -7,11 +7,12 @@ sidecar metadata beside finished video artifacts and optionally saves ``poster``
 
 from __future__ import annotations
 
+import ipaddress
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -38,7 +39,7 @@ def _is_episode(title: Any) -> bool:
 
 
 def _sub(parent: ET.Element, tag: str, value: object) -> None:
-    text = str(value or "").strip()
+    text = "" if value is None else str(value).strip()
     if text:
         elem = ET.SubElement(parent, tag)
         elem.text = text
@@ -106,10 +107,18 @@ def build_nfo_xml(playback: Any, *, tracks: Any = None) -> tuple[str, str | None
         ep_name = str(getattr(title, "episode_name", "") or "").strip() or show_name
         _sub(root, "title", ep_name)
         _sub(root, "showtitle", show_name)
-        if getattr(title, "season", None) is not None:
-            _sub(root, "season", int(title.season))
-        if getattr(title, "episode", None) is not None:
-            _sub(root, "episode", int(title.episode))
+        season = getattr(title, "season", None)
+        if season not in (None, ""):
+            try:
+                _sub(root, "season", int(season))
+            except (TypeError, ValueError):
+                _sub(root, "season", season)
+        episode = getattr(title, "episode", None)
+        if episode not in (None, ""):
+            try:
+                _sub(root, "episode", int(episode))
+            except (TypeError, ValueError):
+                _sub(root, "episode", episode)
         _sub(root, "aired", air_date)
         _sub(root, "year", year)
         _sub(root, "plot", plot)
@@ -225,14 +234,58 @@ def _detect_image_ext(data: bytes) -> str | None:
 
 
 def _validate_artwork_url(url: str) -> str | None:
-    parsed = urlsplit(str(url or "").strip())
+    text = str(url or "").strip()
+    parsed = urlsplit(text)
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if scheme == "https" and host:
-        return url.strip()
-    if scheme == "http" and host in _LOOPBACK_HOSTS:
-        return url.strip()
-    return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if scheme != "https" or not host or parsed.username is not None or parsed.password is not None:
+        return None
+    if host in _LOOPBACK_HOSTS or host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return text
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        return None
+    return text
+
+
+def _fetch_artwork_bytes(url: str, *, timeout: float, proxy: str | None = None) -> bytes | None:
+    current = _validate_artwork_url(url)
+    # An optional public thumbnail is not a service request: never consult
+    # netrc, send ambient proxy credentials, or replay cookies on redirects.
+    with requests.Session() as session:
+        session.trust_env = False
+        if proxy:
+            session.proxies.update({"http": proxy, "https": proxy})
+        for _ in range(4):
+            if not current:
+                return None
+            session.cookies.clear()
+            with session.get(
+                current,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+                headers={"User-Agent": "UniDL-Artwork/1.0"},
+            ) as resp:
+                if 300 <= resp.status_code < 400:
+                    location = str(resp.headers.get("Location") or "").strip()
+                    if not location:
+                        return None
+                    current = _validate_artwork_url(urljoin(current, location))
+                    continue
+                resp.raise_for_status()
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_ARTWORK_BYTES:
+                        return None
+                return bytes(buf)
+        return None
 
 
 def save_media_artwork(
@@ -241,6 +294,7 @@ def save_media_artwork(
     *,
     cache_dir: Path | str | None = None,
     output_dir: Path | str | None = None,
+    proxy: str | None = None,
     episode_folder_template: str = "",
     timeout: float = 10.0,
     log: Callable[[str], None] | None = None,
@@ -260,24 +314,12 @@ def save_media_artwork(
 
     if data is None:
         try:
-            with requests.get(
-                url,
-                timeout=timeout,
-                stream=True,
-                headers={"User-Agent": "UniDL-Artwork/1.0"},
-            ) as resp:
-                resp.raise_for_status()
-                buf = bytearray()
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > _MAX_ARTWORK_BYTES:
-                        return []
-                data = bytes(buf)
+            data = _fetch_artwork_bytes(url, timeout=timeout, proxy=proxy)
         except Exception as exc:
             if callable(log):
                 log(f"artwork export warning: {redact(str(exc))}")
+            return []
+        if not data:
             return []
 
     ext = _detect_image_ext(data)

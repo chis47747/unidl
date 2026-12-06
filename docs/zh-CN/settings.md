@@ -103,7 +103,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `drm_system` | 已注册的 DRM 系统 | 首个已注册系统 | 由 **DRM 与密钥库 → DRM 系统** 控制的兼容键。仅声明单一系统的服务会固定使用该系统；支持多系统的服务可暴露自己的覆盖选项。 |
 | `cdm_rules` | 分辨率到设备的映射规则 | 空 | 由 **DRM 与密钥库 → CDM 规则** 控制的兼容键。规则按输出分辨率选择全局 CDM，绝不会替代服务自身的 CDM 设置。 |
 | `theme` | `dark` / `light` / `tokyo_night` / `catppuccin` / `nord` / `gruvbox` / `high_contrast` | `dark` | 由 **界面与诊断 → 主题** 控制。浏览选项时支持实时预览（按 `Enter` / **应用** 保存；按 `Esc` 还原）。`ctrl+t` 可在深色与浅色主题间切换并立即重绘。 |
-| `accent_color` | `violet` / `colorful` / `blue` / `cyan` / `green` / `amber` / `orange` / `rose` / `mono` | `violet` | 由 **界面与诊断 → 强调色** 控制，支持实时预览。 |
+| `accent_color` | `default` / `violet` / `colorful` / `blue` / `cyan` / `green` / `amber` / `orange` / `rose` / `mono` | `default` | 由 **界面与诊断 → 系统配色** 控制（`default` 跟随当前主题原生强调色，`violet` 等选项显式覆盖，支持实时预览）。 |
 | `title_color` | `accent` / `rainbow` / `aurora` / `sunset` / `ocean` / `violet` / `blue` / `cyan` / `green` / `amber` / `orange` / `rose` / `mono` | `accent` | 由 **界面与诊断 → 主页标题颜色** 控制，支持实时预览；`accent` 表示跟随系统强调色。 |
 | `layout_density` | `auto` / `comfortable` / `compact` | `auto` | 由 **界面与诊断 → 界面密度** 控制，支持实时预览。`auto` 会按终端高度自适应间距；`compact` 在较高窗口下同样保持紧凑间距。 |
 | `semantic_colors` | `default` / `colorblind` | `default` | 由 **界面与诊断 → 状态语义色** 控制，支持实时预览。`colorblind` 使用 Okabe–Ito 高区分度色板来表示正常/警告/错误状态。 |
@@ -146,7 +146,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `http_timeout` | 秒 | `30` | 由 **下载行为** 控制的兼容键。原生分片请求的 HTTP 超时时间。 |
 | `max_speed` | 例如 `15M` | 空 | 由 **下载行为** 控制的兼容键。留空表示不限速。 |
 | `title_delay` | `off`、`30` 或 `20-40` | `off` | 由 **下载行为** 控制的兼容键。在自动排队的多个 VOD 标题之间增加固定或随机延迟，不会在单个标题的轨道之间或直播录制分片之间施加延迟。 |
-| `muxer` | `auto` / `ffmpeg` / `mkvmerge` / `mp4box` / `none` | `auto` | 由 **下载行为 → 混流器** 控制。需要 MP4 输出时可选择 **MP4Box (MP4)**；选择 **不混流（保留原始轨道）** 会分别保存合并并解密后的原始轨道，不执行音频/字幕转换或混合处理。3D VOD 会自动选用 MP4Box；其余情况由各服务的 **容器** 设置决定输出 MKV 还是 MP4。 |
+| `muxer` | `auto` / `ffmpeg` / `mkvmerge` / `mp4box` / `none` | `auto` | 由 **下载行为 → 混流器** 控制。需要 MP4 输出时可选择 **MP4Box (MP4)**；选择 **不混流（保留原始轨道）** 会分别保存合并并解密后的原始轨道，不执行音频/字幕转换或混合处理。3D VOD 会自动选用 MP4Box；其余情况由各服务的 **点播容器**（`mux_format`）设置决定输出 MKV 还是 MP4（直播录制使用 **直播录制容器** `live_mux_format`）。 |
 | `segment_downloader` | `python` / `aria2c` | `python` | 由 **下载行为** 控制的兼容键。仅当选中且系统已安装 `aria2c` 时才会调用它。 |
 | `decrypter` | `python` / `rust` | `python` | 由 **下载行为 → 解密器** 控制。可选内置 **纯 Python**（`python`）或 **Python + Rust（加速）**（`rust`）：在 Python 保留流调度与容器解析的同时，调用可选 `_unidl_crypto` PyO3/Rayon 原生内核加速 CENC/CBCS 与 BBTS 核心加解密循环。可在 **就绪检查 → 安装工具**（`i`）中查看并构建 `_unidl_crypto`。 |
 | `resume_parts` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。在失败或取消后复用已校验的分片与已完成轨道阶段的检查点；关闭则从头开始。 |
@@ -158,7 +158,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `live_real_time_merge` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。直播录制期间实时追加合并分片。 |
 | `live_keep_segments` | 开 / 关 | 关 | 由 **下载行为** 控制的兼容键。保留直播录制的单个分片文件。 |
 | `live_pipe_mux` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。直播录制期间将兼容的音视频通过管道实时混流到下载目录中一个可见、持续增长的文件。不可用或关闭时，会在录制正常结束后再执行混流。启用音频转码可能会导致管道混流被禁用。 |
-| `live_mux_format` | `ts` / `mkv` / `mp4` | `ts` | **下载行为 → 直播录制容器**。TS 和 MKV 可边录边写。选择 MP4 并启用直播管道混流时，录制期间写入持续增长的 MKV，正常停止后无损转封装为 MP4；若收尾失败，保留原录制。点播和以点播模式下载的 DVR 仍使用 `mux_format`。TS 不内嵌章节。 |
+| `live_mux_format` | `ts` / `mkv` / `mp4` | `ts` | **下载行为 → 直播录制容器**（全局默认值，也可在各服务的 **轨道与输出** 中单独覆盖）。TS 和 MKV 可边录边写。选择 MP4 并启用直播管道混流时，录制期间写入持续增长的 MKV，正常停止后无损转封装为 MP4；若收尾失败，保留原录制。点播和以点播模式下载的 DVR 仍使用 `mux_format`。TS 不内嵌章节。 |
 | `fetch_chapters` | 开 / 关 | 开 | 未显式配置章节策略的服务所使用的旧版全局默认值。请在 **服务 → 按服务设置章节元数据** 或对应服务自身的设置中按服务编辑。获取章节元数据与 **将章节写入最终文件** 相互独立。 |
 | `justwatch_search_region` | 单个 ISO 国家代码 | 首个内置地区 | 由 **JustWatch 搜索 → 标题目录** 控制的兼容键。JustWatch 搜索界面与即将上映雷达都会使用该地区。 |
 | `justwatch_regions` | 逗号分隔的 ISO 国家代码 | 内置地区列表 | 上架查询的地区顺序。每个地区对应一次独立请求；可在设置或地区选择器中修改。请参阅 [availability.md](availability.md)。 |
@@ -291,6 +291,7 @@ Firefox 只导入所选配置中的普通会话。容器和分区站点的 Cooki
 | `drop_video` | 正则表达式 | 带词边界的 `trick` / `trickplay` / `thumbnail` / `image` |
 | `sub_format` | `srt` / `vtt` / `ass` / `raw` | `srt` |
 | `mux_format` | `mkv` / `mp4` | `mkv` |
+| `live_mux_format` | 空（跟随全局）/ `ts` / `mkv` / `mp4` | 跟随全局（`ts`） |
 | `embed_chapters` | `on` / `off` | `on` |
 | `download_attachments` | `on` / `off` | `on` |
 | `audio_format` | `source`，以及受支持时的 `mp3`、`flac`、`alac` | 受支持时为 `mp3`，否则为 `source` |

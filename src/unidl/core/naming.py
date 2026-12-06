@@ -1014,27 +1014,67 @@ def release_suffix(
     return f"{style_fields['release_prefix']}{body}" if body else ""
 
 
-def release_base_name(save_name: str, *, platform: str = "") -> str:
+_QUALITY_PLATFORM_RE = re.compile(
+    r"[. -](?:\d{3,5}[pi](?:[. -]\d{2,3}fps)?|\d{2,3}fps)(?:[. -]\w+)?$",
+    flags=re.IGNORECASE,
+)
+
+
+def _find_release_marker(
+    save_name: str,
+    *,
+    platform: str = "",
+    allow_live_source: bool = True,
+) -> re.Match[str] | None:
+    """Locate the release-source token (``WEB-DL`` or technical-prefixed ``LIVE``/``DVR``)."""
+    web_markers = list(re.finditer(r"[. -]WEB-DL(?=[. -]|$)", save_name))
+    if web_markers:
+        return web_markers[-1]
+    if not allow_live_source:
+        return None
+    live_markers = list(re.finditer(r"[. -](?:LIVE|DVR)(?=[. -]|$)", save_name))
+    for match in reversed(live_markers):
+        prefix = save_name[: match.start()]
+        if _QUALITY_PLATFORM_RE.search(prefix):
+            return match
+        if platform and re.search(r"[. -]" + re.escape(platform) + r"$", prefix, flags=re.IGNORECASE):
+            return match
+    return None
+
+
+def release_base_name(save_name: str, *, platform: str = "", edition: str = "") -> str:
     """Recover the title half of an older conventional release name.
 
     New exports retain the exact base separately. Legacy dot/space/hyphen names
-    need their quality and platform removed together with the source suffix.
+    need their quality, prefix badges, and platform removed together with the
+    source suffix.
     """
-    markers = list(re.finditer(r"[. -](?:WEB-DL|LIVE|DVR)(?=[. -]|$)", save_name, flags=re.IGNORECASE))
-    if not markers:
+    marker = _find_release_marker(save_name, platform=platform, allow_live_source=True)
+    if marker is None:
         return save_name
-    prefix = save_name[:markers[-1].start()]
-    quality = re.search(
-        r"[. -](?:\d{3,5}[pi](?:[. -]\d{2,3}fps)?|\d{2,3}fps)(?:[. -]\w+)?$",
-        prefix,
-        flags=re.IGNORECASE,
-    )
+    prefix = save_name[: marker.start()]
+    quality = _QUALITY_PLATFORM_RE.search(prefix)
     if quality:
-        return prefix[:quality.start()]
-    if platform:
+        prefix = prefix[: quality.start()]
+    elif platform:
         service = re.search(r"[. -]" + re.escape(platform) + r"$", prefix, flags=re.IGNORECASE)
         if service:
-            return prefix[:service.start()]
+            prefix = prefix[: service.start()]
+    # Strip optional prefix badges added by release_suffix (REPACK / DUAL / MULTI / edition).
+    badge_tokens = ["REPACK", "DUAL", "MULTI"]
+    clean_ed = clean_part(edition)
+    if clean_ed:
+        badge_tokens.append(clean_ed)
+        badge_tokens.append(clean_ed.replace(".", " "))
+    changed = True
+    while changed:
+        changed = False
+        for badge in badge_tokens:
+            m = re.search(r"[. -]" + re.escape(badge) + r"$", prefix)
+            if m:
+                prefix = prefix[: m.start()]
+                changed = True
+                break
     return prefix
 
 
@@ -1069,11 +1109,8 @@ def with_release(
         if is_live_kind
         else SOURCE
     )
-    has_release = any(
-        marker in save_name
-        for tok in (SOURCE, "LIVE", "DVR")
-        for marker in (f".{tok}", f" {tok}", f"-{tok}")
-    )
+    resolved_edition = edition or str(getattr(title, "edition", "") or "")
+    has_release = _find_release_marker(save_name, platform=platform, allow_live_source=is_live_kind) is not None
     if base_name is not None:
         save_name = base_name
     elif has_release and not refresh:
@@ -1081,8 +1118,7 @@ def with_release(
         # too, so skipping is the right answer either way.
         return save_name
     elif has_release and refresh:
-        save_name = release_base_name(save_name, platform=platform)
-    resolved_edition = edition or str(getattr(title, "edition", "") or "")
+        save_name = release_base_name(save_name, platform=platform, edition=resolved_edition)
     suffix = release_suffix(
         quality=quality_of(streams),
         fps=fps_of(streams),

@@ -2414,6 +2414,8 @@ def _download_live_segment_parts(
             index = futures[future]
             try:
                 future.result()
+            except DownloadCancelled:
+                raise
             except Exception as exc:
                 failures[index] = exc
                 try:

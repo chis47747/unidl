@@ -327,6 +327,17 @@ class UnidlApp(App):
         Binding("question_mark", "show_shortcuts", "Shortcuts", show=False),
         Binding("f1", "show_shortcuts_force", "Shortcuts", show=False),
     ]
+    def get_driver_class(self):
+        if sys.platform != "win32" and os.environ.get("TEXTUAL_DRIVER") in (
+            None,
+            "",
+            "unidl.tui.linux_driver:UniDLLinuxDriver",
+        ):
+            from .linux_driver import UniDLLinuxDriver
+
+            return UniDLLinuxDriver
+        return super().get_driver_class()
+
     def __init__(self, config: Config | None = None):
         super().__init__()
         self.config = config or Config.load()
@@ -2527,6 +2538,7 @@ class UnidlApp(App):
             "ResourceManagerScreen",
             "ServicesManagerScreen",
             "JustWatchSettingsScreen",
+            "NotificationManagerScreen",
             "CdmScreen",
             "CdmRulesScreen",
         }

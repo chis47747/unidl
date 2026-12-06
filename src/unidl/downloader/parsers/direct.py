@@ -67,6 +67,16 @@ def _stream_from_probe(source: str, final_url: str, data: dict | None) -> Stream
     frame_rate = _frame_rate(primary.get("avg_frame_rate") or primary.get("r_frame_rate"))
     size = _int_or_none(fmt.get("size"))
     codec = primary.get("codec_name")
+    extra = {}
+    if video and audio:
+        # A direct MP4 is represented as one selectable video source, but the
+        # downloaded container may already carry its own audio.  Preserve that
+        # fact for the picker and mux layer instead of implying video-only.
+        extra["muxed_audio"] = True
+        extra["muxed_audio_codec"] = audio.get("codec_name") or audio.get("codec_tag_string")
+        if audio.get("channels"):
+            extra["muxed_audio_channels"] = str(audio["channels"])
+        extra["muxed_audio_sample_rate"] = audio.get("sample_rate")
 
     return StreamInfo(
         manifest_type="direct",
@@ -83,6 +93,7 @@ def _stream_from_probe(source: str, final_url: str, data: dict | None) -> Stream
         extension=_extension(source) or (fmt.get("format_name") or "").split(",", 1)[0] or None,
         duration=duration,
         size_bytes=size,
+        extra={key: value for key, value in extra.items() if value not in (None, "")},
     )
 
 
