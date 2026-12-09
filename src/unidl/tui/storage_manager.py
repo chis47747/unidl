@@ -37,7 +37,7 @@ from ..core.terminal_cells import fit_middle
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card, refresh_locale_widgets
 from .input import ClipboardInput as Input
-from .settings_layout import SettingRow, label_width, setting_row, stable_help
+from .settings_layout import SettingRow, bool_value_markup, label_width, setting_row, stable_help
 
 
 @dataclass(frozen=True)
@@ -612,10 +612,15 @@ class StorageManagerScreen(Screen[None]):
         state_cost = (2 + cell_width(state_text)) if show_state else 0
         available = max(12, value_col - state_cost)
         shown_value = self._short(value, available) if row.kind != "advanced" else value
+        value_markup = (
+            bool_value_markup(bool(self.globals.get(row.key)), shown_value)
+            if row.kind == "bool"
+            else f"[$accent]{escape_markup(shown_value)}[/]"
+        )
         return setting_row(
             option_list,
             label,
-            f"[$accent]{escape_markup(shown_value)}[/]{state}",
+            f"{value_markup}{state}",
             longest,
             indent=4,
         )

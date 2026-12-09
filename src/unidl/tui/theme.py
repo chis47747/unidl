@@ -2900,43 +2900,59 @@ ModalScreen {
     overflow-y: auto;
     text-wrap: wrap;
     overflow-x: hidden;
-    padding: 0 3 1 3;
+    padding: 0 3 0 3;
     color: $muted;
 }
 #settings-group-help-scroll {
     width: 1fr;
     max-width: 100%;
     box-sizing: border-box;
-    height: 4;
+    height: 3;
     min-height: 2;
-    max-height: 4;
-    padding: 0 3 1 3;
+    max-height: 3;
+    margin: 0 2 1 2;
+    padding: 0 2;
+    border-left: thick $accent;
     scrollbar-size: 1 1;
-    background: transparent;
+    background: $recessed;
 }
 #settings-group-help-scroll #settings-group-help {
     height: auto;
-    min-height: 100%;
+    min-height: 1;
     padding: 0;
     max-height: 999;
     overflow-y: hidden;
 }
-#resource-tabs, #storage-tabs, #proxy-tabs, #schedule-tabs {
+#settings-group-filter, #settings-filter {
+    width: 100%;
+    height: 1;
+    margin: 0 0 1 0;
+    padding: 0 1;
+    border: none;
+    border-left: thick $accent;
+    background: $recessed;
+    color: $foreground;
+    display: none;
+}
+#settings-group-filter.visible, #settings-filter.visible {
+    display: block;
+}
+#resource-tabs, #storage-tabs, #proxy-tabs, #schedule-tabs, #settings-group-tabs {
     height: 2;
     margin: 0 2;
     background: $base;
 }
-#resource-tabs Tab, #storage-tabs Tab, #proxy-tabs Tab, #schedule-tabs Tab {
+#resource-tabs Tab, #storage-tabs Tab, #proxy-tabs Tab, #schedule-tabs Tab, #settings-group-tabs Tab {
     color: $muted;
 }
-#resource-tabs Tab.-active, #storage-tabs Tab.-active, #proxy-tabs Tab.-active, #schedule-tabs Tab.-active {
+#resource-tabs Tab.-active, #storage-tabs Tab.-active, #proxy-tabs Tab.-active, #schedule-tabs Tab.-active, #settings-group-tabs Tab.-active {
     background: $highlight;
     color: $accent;
     text-style: bold;
 }
 #resource-manager-body {
     height: 1fr;
-    padding: 1 2 0 2;
+    padding: 0 2 0 2;
 }
 #resource-list {
     height: 1fr;
@@ -2945,7 +2961,7 @@ ModalScreen {
 }
 #storage-manager-body {
     height: 1fr;
-    padding: 1 2 0 2;
+    padding: 0 2 0 2;
 }
 #storage-list {
     height: 1fr;
@@ -2958,6 +2974,7 @@ ModalScreen {
     max-height: 4;
     margin: 0 0 1 0;
     padding: 0 1;
+    border-left: thick $accent;
     background: $recessed;
     color: $fg2;
 }
@@ -2971,14 +2988,14 @@ ModalScreen {
 }
 #proxy-manager-body, #justwatch-settings-body {
     height: 1fr;
-    padding: 1 2 0 2;
+    padding: 0 2 0 2;
 }
 #proxy-list, #justwatch-settings-list {
     height: 1fr;
     border: none;
     background: $base;
 }
-SettingsGroupScreen #body {
+SettingsGroupScreen #body, ServicesManagerScreen #body {
     padding: 0 2 0 2;
 }
 #settings-group-list {
@@ -2994,8 +3011,9 @@ SettingsGroupScreen #body {
     width: 100%;
     height: auto;
     max-height: 2;
-    margin: 0 0 1 0;
+    margin: 1 0 1 0;
     padding: 0 1;
+    border-left: thick $accent;
     background: $recessed;
     color: $fg2;
 }
@@ -3531,11 +3549,12 @@ SettingsGroupScreen #body {
 .short #settings-group-help-scroll {
     height: 3;
     max-height: 3;
-    padding: 0 3 0 3;
+    margin: 0 2 0 2;
+    padding: 0 2;
 }
 .short #settings-group-help-scroll #settings-group-help {
     height: auto;
-    min-height: 100%;
+    min-height: 1;
     padding: 0;
     max-height: 999;
 }
@@ -3551,7 +3570,7 @@ SettingsGroupScreen #body {
 }
 .short #proxy-preview {
     max-height: 1;
-    margin-bottom: 0;
+    margin: 0 0 1 0;
 }
 .short #resource-manager-actions, .short #proxy-manager-actions {
     height: 2;
@@ -4031,6 +4050,14 @@ JumpToBottom:hover {
 .rtl #resource-editor-fields TextArea {
     border-left: none;
     border-right: solid $rule;
+}
+.rtl #settings-group-help-scroll,
+.rtl #settings-group-filter,
+.rtl #settings-filter,
+.rtl #proxy-preview,
+.rtl #storage-preview {
+    border-left: none;
+    border-right: thick $accent;
 }
 .rtl #modal-card Input:focus,
 .rtl .proxy-editor-card Input:focus,

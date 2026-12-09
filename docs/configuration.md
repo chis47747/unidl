@@ -148,20 +148,30 @@ The TUI's DRM & CDM manager can discover devices under paths.cdm and configured
 search paths. A service may offer a service-specific CDM setting; that choice is
 kept separate from the app-wide default and from output-track settings.
 
-Remote CDMs are declared under remote_cdm and are selected by name. The endpoint
-receives only the challenge/parse operations supported by its DRM system. Use
-HTTPS and keep its token in a private configuration file. When editing an
-existing remote CDM in the TUI, saved tokens/passwords are masked with dots and
-can be revealed on demand with **Show**.
+Remote CDMs are declared under remote_cdm and are selected by name. Alongside
+standard pywidevine/pyplayready `serve` endpoints, Decrypt Labs **KeyXtractor**
+(`type: keyxtractor`, schemes `ChromeCDM`, `L1`, `L2`, `SL2`, `SL3`) is also
+supported with optional `service`, `service_map`, `service_certificate`, and
+`get_cached_keys` fields. The endpoint receives only the challenge/parse
+operations supported by its DRM system. Use HTTPS and keep its token in a private
+configuration file. When editing an existing remote CDM in the TUI, saved
+tokens/passwords are masked with dots and can be revealed on demand with **Show**.
+
+Services can opt into incomplete TLS chain recovery through
+`unidl.core.network.request_with_aia_fallback()`. It retries with intermediate
+certificates only when they chain to an already trusted CA. Certificate issuer
+requests run separately, without service credentials or redirects. It does
+not disable certificate or hostname checks on the service request.
 
 ## Vault entries
 
-Declare one or more local/remote vaults under key_vaults. The vault manager
-supports enable/disable, read/write policy, service filters and manual KID:key
-entry. The TUI can edit these resources without hand-editing YAML, masking saved
-tokens/passwords with dots (with a **Show** toggle) and guarding against
-accidentally overwriting an existing `unidl.yaml` that was not loaded into
-memory. Keep vault tokens and keys private.
+Declare one or more local/remote vaults under key_vaults (including `sqlite`,
+`HTTP`, `api`, and read-only Decrypt Labs **KeyVault** via `type: keyvault` /
+`decryptlabs`). The vault manager supports enable/disable, read/write policy,
+service filters and manual KID:key entry. The TUI can edit these resources
+without hand-editing YAML, masking saved tokens/passwords with dots (with a
+**Show** toggle) and guarding against accidentally overwriting an existing
+`unidl.yaml` that was not loaded into memory. Keep vault tokens and keys private.
 
 For HTTP vaults, keep any operator-required trailing slash in the endpoint URL;
 some routers distinguish `/vault` from `/vault/`. A `supported_services` list is

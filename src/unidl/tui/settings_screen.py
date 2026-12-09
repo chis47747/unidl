@@ -24,6 +24,7 @@ from typing import Any
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.events import Key
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Label, OptionList, Static
 from textual.widgets.option_list import Option
@@ -44,7 +45,15 @@ from . import banner
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card
 from .input import ClipboardInput as Input
-from .settings_layout import SettingRow, is_setting_modified, label_width, setting_row
+from .settings_layout import (
+    SettingRow,
+    format_setting_value,
+    is_setting_modified,
+    label_width,
+    section_header_markup,
+    setting_matches_query,
+    setting_row,
+)
 from .theme import (
     ACCENT_PRESETS,
     DEFAULT_ACCENT,
@@ -1046,15 +1055,82 @@ def _template_problems(spec: Setting, value: Any) -> list[str]:
     return template.validate(str(value or ""), allowed)
 
 
+_TRACK_SETTING_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "settings.section.selection_scope",
+        "Selection & scope",
+        ("track_mode", "output_scope", "output_types"),
+    ),
+    (
+        "settings.section.video",
+        "Video",
+        (
+            "video_selection",
+            "video_quality",
+            "video_codec",
+            "video_range",
+            "merge_video",
+            "require_video",
+            "drop_video",
+        ),
+    ),
+    (
+        "settings.section.audio",
+        "Audio",
+        (
+            "audio_selection",
+            "audio_langs",
+            "audio_codec",
+            "audio_profile",
+            "audio_quality",
+            "audio_channels",
+            "audio_codec_priority",
+            "default_audio",
+            "require_audio",
+        ),
+    ),
+    (
+        "settings.section.subtitles",
+        "Subtitles",
+        (
+            "subtitle_output",
+            "sub_langs",
+            "subtitle_kinds",
+            "subtitle_selection",
+            "subtitle_type_priority",
+            "default_subtitle",
+            "sub_format",
+            "require_subtitles",
+        ),
+    ),
+    (
+        "settings.section.output_perf",
+        "Output & performance",
+        (
+            "mux_format",
+            "live_mux_format",
+            "audio_format",
+            "embed_chapters",
+            "download_attachments",
+            "embed_lyrics",
+            "workers",
+            "concurrent_tracks",
+            "check_segments_count",
+        ),
+    ),
+)
+
+
 class SettingsScreen(Screen):
     BINDINGS = [
         Binding("b", "app.global_back", "Back", show=False),
         Binding("ctrl+b", "app.global_back", "Back", show=False),
         Binding("ctrl+f", "app.global_search", "Search", show=False),
         Binding("ctrl+s", "app.global_settings", "Settings", show=False),
-        Binding("escape", "app.global_quit", "Quit", show=False),
+        Binding("escape", "handle_escape", "Quit", show=False, priority=True),
         Binding("enter", "noop", "Change", show=True),
         Binding("r", "reset", "Reset", show=True),
+        Binding("/", "open_filter", "Filter", show=True),
         Binding("m", "toggle_modified", "Modified only", show=True),
     ]
 
@@ -1074,6 +1150,8 @@ class SettingsScreen(Screen):
         self._focus_key = focus_key
         self._search_key = focus_key
         self._modified_only = False
+        self._filter_query = ""
+        self._clearing_filter = False
 
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
@@ -1081,8 +1159,19 @@ class SettingsScreen(Screen):
         with Horizontal(id="statusline"):
             yield Static("", id="crumbs-pill", classes="pill")
         with Vertical(id="body"):
+            yield Input(
+                placeholder=tr("settings.filter.placeholder", default="Filter settings..."),
+                id="settings-filter",
+            )
             yield OptionList(id="settings-list")
-        yield KeyBar(("enter", "change"), ("r", "reset"), ("m", tr("settings.modified_only")), ("^b", "back"), ("esc", "quit"))
+        yield KeyBar(
+            ("enter", "change"),
+            ("r", "reset"),
+            ("/", tr("keys.filter", default="filter")),
+            ("m", tr("settings.modified_only")),
+            ("^b", "back"),
+            ("esc", "quit"),
+        )
 
     def _render_masthead(self, modified_count: int = 0) -> None:
         if self.service is None:
@@ -1091,6 +1180,8 @@ class SettingsScreen(Screen):
             title = f"{tr('settings.title')}  [$dim]{visual_markup(self.service.NAME)}[/]"
         if self._modified_only:
             title += f"  [$accent]{tr('settings.modified_filter_on', count=modified_count)}[/]"
+        if self._filter_query:
+            title += f"  [$accent]/{escape_markup(self._filter_query)}[/]"
         found = self.query("#masthead")
         if found:
             found.first(Static).update(title)
@@ -1109,14 +1200,75 @@ class SettingsScreen(Screen):
             bar.render_pairs(
                 ("enter", "change"),
                 ("r", "reset"),
+                ("/", tr("keys.filter", default="filter")),
                 ("m", mod_label),
                 ("^b", "back"),
                 ("esc", "quit"),
             )
 
+    def _clear_filter(self, *, rebuild: bool = True) -> bool:
+        found = self.query("#settings-filter")
+        had_filter = bool(self._filter_query)
+        was_visible = bool(found and found.first(Input).has_class("visible"))
+        if not had_filter and not was_visible:
+            return False
+        self._filter_query = ""
+        if found:
+            inp = found.first(Input)
+            self._clearing_filter = True
+            try:
+                inp.value = ""
+            finally:
+                self._clearing_filter = False
+            inp.remove_class("visible")
+        if rebuild:
+            self.rebuild()
+        return True
+
+    def action_open_filter(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        inp = self.query_one("#settings-filter", Input)
+        inp.add_class("visible")
+        inp.focus()
+        inp.cursor_position = len(inp.value)
+
+    def action_handle_escape(self) -> None:
+        if self._clear_filter(rebuild=True):
+            self.query_one("#settings-list", OptionList).focus()
+            return
+        self.app.action_global_quit()
+
     def action_toggle_modified(self) -> None:
+        if isinstance(self.focused, Input):
+            return
         self._modified_only = not self._modified_only
         self.rebuild()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "settings-filter":
+            return
+        event.stop()
+        if self._clearing_filter:
+            return
+        self._filter_query = event.value.strip()
+        self.rebuild()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "settings-filter":
+            return
+        event.stop()
+        self.query_one("#settings-list", OptionList).focus()
+
+    def on_key(self, event: Key) -> None:
+        if (
+            event.key == "down"
+            and isinstance(self.focused, Input)
+            and self.focused.id == "settings-filter"
+        ):
+            event.stop()
+            event.prevent_default()
+            self.query_one("#settings-list", OptionList).focus()
 
     def on_mount(self) -> None:
         self.set_hint("")
@@ -1128,6 +1280,12 @@ class SettingsScreen(Screen):
 
         for chrome in self.query(Chrome):
             chrome.refresh_locale()
+        found = self.query("#settings-filter")
+        if found:
+            found.first(Input).placeholder = tr(
+                "settings.filter.placeholder",
+                default="Filter settings...",
+            )
         self.set_hint("")
         self.rebuild()
 
@@ -1218,11 +1376,21 @@ class SettingsScreen(Screen):
                     spec for spec in visible_specs
                     if is_setting_modified(spec, scope)
                 ]
+            if self._filter_query:
+                visible_specs = [
+                    spec for spec in visible_specs
+                    if setting_matches_query(spec, self._filter_query)
+                ]
             if not visible_specs:
                 return
+            leading_blank = bool(self._rows) and not roomy
             self._rows.append(None)
-            suffix = f"  [$gutter]{visual_markup(note)}[/]" if note else ""
-            option_list.add_option(Option(f"  [$dim]{visual_markup(name.upper())}[/]{suffix}", disabled=True))
+            option_list.add_option(
+                Option(
+                    section_header_markup(name, note=note, leading_blank=leading_blank),
+                    disabled=True,
+                )
+            )
             for spec in visible_specs:
                 self._refresh_cookie_setting(spec, scope)
                 self._rows.append((spec, scope))
@@ -1237,7 +1405,7 @@ class SettingsScreen(Screen):
             scope = self.service.settings
             service_note = tr("settings.note.this_service")
             policy_keys = {
-                        "license_action", "license_after_tracks", "verify_content_keys", "dolby_vision_hybrid", "local_vault", "remote_vault",
+                "license_action", "license_after_tracks", "verify_content_keys", "dolby_vision_hybrid", "local_vault", "remote_vault",
                 "remote_vault_auto_lookup", "remote_vault_auto_store",
                 "vault_read_targets", "vault_write_targets",
             }
@@ -1272,20 +1440,39 @@ class SettingsScreen(Screen):
                 scope,
                 note=service_note,
             )
-            add_section(
-                tr("settings.section.tracks"),
-                scope.track_specs(),
-                scope,
-                note=service_note,
-            )
+            track_specs = list(scope.track_specs())
+            by_key = {spec.key: spec for spec in track_specs}
+            used_keys: set[str] = set()
+            for title_key, default_title, keys in _TRACK_SETTING_SECTIONS:
+                bucket = [by_key[key] for key in keys if key in by_key]
+                if bucket:
+                    used_keys.update(spec.key for spec in bucket)
+                    add_section(
+                        tr(title_key, default=default_title),
+                        bucket,
+                        scope,
+                        note=service_note,
+                    )
+            extras = [spec for spec in track_specs if spec.key not in used_keys]
+            if extras:
+                add_section(tr("settings.section.tracks"), extras, scope, note=service_note)
 
         settings_rows = [
             index for index, row in enumerate(self._rows) if row is not None
         ]
-        if not settings_rows and self._modified_only:
+        if not settings_rows and (self._filter_query or self._modified_only):
+            empty_msg = (
+                tr(
+                    "settings.filter.empty",
+                    query=self._filter_query,
+                    default=f"No settings match '{self._filter_query}' — press Esc to clear.",
+                )
+                if self._filter_query
+                else tr("settings.modified_empty")
+            )
             self._rows.append(None)
             option_list.add_option(
-                Option(f"  [$dim]{tr('settings.modified_empty')}[/]", disabled=True)
+                Option(f"  [$dim]{escape_markup(empty_msg)}[/]", disabled=True)
             )
         self._render_masthead(modified_total)
         self._refresh_keybar(modified_total)
@@ -1308,6 +1495,7 @@ class SettingsScreen(Screen):
             option_list.scroll_to_highlight()
         elif settings_rows:
             option_list.highlighted = settings_rows[0]
+            option_list.scroll_home(animate=False)
 
     def _row_markup(self, spec: Setting, scope: Settings) -> SettingRow:
         if spec.picker in {
@@ -1349,7 +1537,7 @@ class SettingsScreen(Screen):
         # unidl.yaml. A folder called "TV [new]" rendered as "TV " - and the editor
         # one keypress away showed the truth, so the row was the only thing lying.
         #
-        row = f"[$accent]{escape_markup(value)}[/]"
+        row = format_setting_value(spec, scope, value)
         if spec.inherit_global and scope.parent is not None:
             source = "settings.service_override" if scope.has_override(spec.key) else "settings.follows_global"
             service_default = (
@@ -1656,6 +1844,8 @@ class SettingsScreen(Screen):
         self.set_hint(note)
 
     def action_reset(self) -> None:
+        if isinstance(self.focused, Input):
+            return
         selected = self._selected()
         if selected is not None:
             spec, scope = selected

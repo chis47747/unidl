@@ -781,7 +781,10 @@ class Config:
         for entry in self.remote_cdms:
             if not include_disabled and not getattr(entry, "enabled", True):
                 continue
-            if wanted in (entry.name.lower(), entry.device_name.lower()):
+            names = [entry.name.lower()]
+            if entry.device_name:
+                names.append(entry.device_name.lower())
+            if wanted in names:
                 return entry
         return None
 

@@ -488,16 +488,60 @@ def _widevine_keys(exchange: Exchange) -> list[str]:
     ))
 
 
+def _maybe_fetch_keyxtractor_service_cert(exchange: Exchange) -> None:
+    """Ask the service's Widevine license endpoint for its service cert when needed by KeyXtractor L1/L2."""
+    remote = exchange.remote
+    if not getattr(remote, "is_keyxtractor", False):
+        return
+    if getattr(remote, "resolved_scheme", "") not in {"L1", "L2"}:
+        return
+    if exchange.drm.service_certificate or getattr(remote, "service_certificate", ""):
+        return
+    if not getattr(exchange.drm, "license_url", "") or not hasattr(exchange.service, "get_license"):
+        return
+    try:
+        from pywidevine.cdm import Cdm
+        from pywidevine.license_protocol_pb2 import SignedMessage
+
+        probe = exchange.service.get_license(Cdm.service_certificate_challenge, exchange.drm)
+        if isinstance(probe, (bytes, bytearray)) and probe:
+            msg = SignedMessage()
+            msg.ParseFromString(bytes(probe))
+            if msg.type == SignedMessage.MessageType.Value("SERVICE_CERTIFICATE") and msg.msg:
+                exchange.drm.service_certificate = bytes(probe)
+    except Exception:  # noqa: BLE001 - fall back to KeyXtractor common privacy cert
+        return
+
+
 def _widevine_remote_keys(exchange: Exchange) -> list[str]:
     from . import remotecdm
 
-    return _collect_widevine_keys(exchange, lambda init_data: remotecdm.widevine_keys(
-        exchange.remote,
-        init_data,
-        lambda challenge: exchange.service.get_license(challenge, exchange.drm),
-        certificate=exchange.drm.service_certificate,
-        log=exchange.log,
-    ))
+    def get_one(init_data: str) -> list[str]:
+        if getattr(exchange.remote, "is_keyxtractor", False):
+            _maybe_fetch_keyxtractor_service_cert(exchange)
+            wanted = {
+                str(kid).strip().lower()
+                for kid in (exchange.drm.context.get("license_track_kids") or [])
+                if kid
+            } or widevine_kids(init_data)
+            return remotecdm.widevine_keys(
+                exchange.remote,
+                init_data,
+                lambda challenge: exchange.service.get_license(challenge, exchange.drm),
+                certificate=exchange.drm.service_certificate,
+                log=exchange.log,
+                service=getattr(exchange.service, "ID", ""),
+                required_kids=wanted,
+            )
+        return remotecdm.widevine_keys(
+            exchange.remote,
+            init_data,
+            lambda challenge: exchange.service.get_license(challenge, exchange.drm),
+            certificate=exchange.drm.service_certificate,
+            log=exchange.log,
+        )
+
+    return _collect_widevine_keys(exchange, get_one)
 
 
 def widevine_kids(value: str) -> set[str]:
@@ -581,7 +625,10 @@ def _widevine_challenge(exchange: Exchange) -> bytes:
     if exchange.remote is not None:
         from . import remotecdm
 
+        _maybe_fetch_keyxtractor_service_cert(exchange)
         with remotecdm.RemoteCdm(exchange.remote, log=exchange.log) as cdm:
+            if getattr(exchange.remote, "is_keyxtractor", False) and exchange.drm.service_certificate:
+                cdm.set_service_certificate(exchange.drm.service_certificate)
             return cdm.challenge(exchange.init_data)
 
     from pywidevine.cdm import Cdm
@@ -836,13 +883,51 @@ def _collect_playready_keys(
     raise CdmError(f"No PlayReady header was accepted: {last}")
 
 
+def _playready_pssh_for_header(header: str, drm: DrmInfo) -> str:
+    """Resolve an original PlayReady PSSH box matching ``header``, or synthesize one."""
+    from . import playready
+
+    header_clean = str(header or "").strip()
+    header_kids = set(playready.key_ids_from_header(header_clean))
+    raw_blobs = _distinct([*(drm.context.get("playready_psshs") or []), drm.pssh])
+    normalized_blobs: list[str] = []
+    for blob in raw_blobs:
+        box = playready.normalize_playready_pssh(blob)
+        if box and box not in normalized_blobs:
+            normalized_blobs.append(box)
+    for box in normalized_blobs:
+        declared = (
+            playready.wrm_headers_from_pssh(box)
+            if playready.available()
+            else playready.extract_wrm_headers_from_pssh_bytes(box)
+        )
+        if any(item.strip() == header_clean for item in declared):
+            return box
+        if header_kids:
+            box_kids = {
+                kid
+                for item in declared
+                for kid in playready.key_ids_from_header(item)
+            }
+            if box_kids & header_kids:
+                return box
+    if len(normalized_blobs) == 1 and not header_kids:
+        return normalized_blobs[0]
+    return playready.pssh_box_from_wrm_header(header_clean)
+
+
 def _playready_challenge(exchange: Exchange) -> bytes:
     """A PlayReady challenge on its own. It is XML, so it comes back encoded."""
     if exchange.remote is not None:
         from . import remotecdm
 
         with remotecdm.RemoteCdm(exchange.remote, log=exchange.log) as cdm:
-            return cdm.challenge(exchange.init_data)
+            init_data = (
+                _playready_pssh_for_header(exchange.init_data, exchange.drm)
+                if getattr(exchange.remote, "is_keyxtractor", False)
+                else exchange.init_data
+            )
+            return cdm.challenge(init_data)
 
     from pyplayready.cdm import Cdm
     from pyplayready.device import Device
@@ -869,22 +954,32 @@ def _playready_challenge(exchange: Exchange) -> bytes:
 
 
 def _playready_remote_keys(exchange: Exchange) -> list[str]:
-    from . import remotecdm
+    from . import playready, remotecdm
 
     if exchange.drm.playready_custom_data:
         raise CdmError(
             "This PlayReady exchange requires signed CustomData and therefore a local PlayReady CDM"
         )
 
-    return _collect_playready_keys(
-        exchange,
-        lambda header: remotecdm.playready_keys(
+    def get_one(header: str) -> list[str]:
+        if getattr(exchange.remote, "is_keyxtractor", False):
+            return remotecdm.playready_keys(
+                exchange.remote,
+                header,
+                lambda challenge: exchange.service.get_license_soap(challenge, exchange.drm),
+                log=exchange.log,
+                service=getattr(exchange.service, "ID", ""),
+                required_kids=playready.key_ids_from_header(header),
+                init_pssh=_playready_pssh_for_header(header, exchange.drm),
+            )
+        return remotecdm.playready_keys(
             exchange.remote,
             header,
             lambda challenge: exchange.service.get_license_soap(challenge, exchange.drm),
             log=exchange.log,
-        ),
-    )
+        )
+
+    return _collect_playready_keys(exchange, get_one)
 
 
 def scope_playready_init_data(drm: DrmInfo) -> None:
@@ -937,7 +1032,11 @@ def _playready_extract(manifest: bytes | str, drm: DrmInfo, log) -> str | None:
     accepted_objects: list[str] = []
     for blob in _distinct(objects):
         try:
-            headers = playready.wrm_headers_from_pssh(blob)
+            headers = (
+                playready.wrm_headers_from_pssh(blob)
+                if playready.available()
+                else playready.extract_wrm_headers_from_pssh_bytes(blob)
+            )
             if selected:
                 headers = playready.headers_for_kids(
                     headers, drm.context.get("license_track_kids") or [], keep_unknown=True,

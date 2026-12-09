@@ -29,7 +29,14 @@ from ..core.settings import Settings
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card, refresh_locale_widgets
 from .input import ClipboardInput as Input
-from .settings_layout import SettingRow, StableHelp, label_width, setting_row, stable_help
+from .settings_layout import (
+    SettingRow,
+    StableHelp,
+    bool_value_markup,
+    label_width,
+    setting_row,
+    stable_help,
+)
 from .vault_targets import VaultCheckbox
 
 PROXY_ROUTING_ROWS = (
@@ -972,14 +979,15 @@ class ProxyManagerScreen(Screen[None]):
             value = str(self.globals.get("proxy") or "") or tr("proxy.direct")
             markup = f"[$accent]{escape_markup(value)}[/]"
         elif row.kind == "download":
-            value = tr("value.on") if self.globals.get("proxy_downloads") else tr("value.off")
-            markup = f"[$accent]{value}[/]"
+            enabled = bool(self.globals.get("proxy_downloads"))
+            value = tr("value.on") if enabled else tr("value.off")
+            markup = bool_value_markup(enabled, value)
         else:
             fallback = row.value.get("enable", True) if row.kind == "provider" and isinstance(row.value, dict) else True
             enabled = not isinstance(row.value, dict) or bool(row.value.get("enabled", fallback))
             state = tr("value.enabled") if enabled else tr("value.disabled")
             kind = tr("proxy.static") if row.kind == "endpoint" else tr("proxy.provider")
-            markup = f"[$accent]{state}[/]  [$dim]{kind}[/]"
+            markup = f"{bool_value_markup(enabled, state)}  [$dim]{escape_markup(kind)}[/]"
         return setting_row(
             self.query_one("#proxy-list", OptionList), self._row_label(row), markup,
             label_width(self._row_label(item) for item in self._rows),

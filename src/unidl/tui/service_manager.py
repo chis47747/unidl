@@ -27,7 +27,12 @@ from ..core.settings import Setting, Settings, service_license_settings
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card
 from .input import ClipboardInput as Input
-from .settings_layout import StableHelp, label_width, setting_row
+from .settings_layout import (
+    bool_value_markup,
+    label_width,
+    section_header_markup,
+    setting_row,
+)
 from .vault_targets import VaultCheckbox
 
 # Static declarations shared by the manager and Home's metadata-only search.
@@ -42,6 +47,16 @@ SERVICE_MANAGER_ITEMS = (
     ("export", "export_manifest_type"),
     ("repos", "service_repos"),
     ("cookies", "browser_cookies"),
+)
+
+_SERVICE_MANAGER_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("settings.section.catalog_home", "Catalog & home", ("register", "home")),
+    (
+        "settings.section.metadata_licensing",
+        "Metadata & licensing",
+        ("license", "hybrid", "chapters", "attachments", "bitrate", "export"),
+    ),
+    ("settings.section.external_sources", "External sources", ("repos", "cookies")),
 )
 
 
@@ -944,6 +959,7 @@ class ServicesManagerScreen(Screen[None]):
         super().__init__()
         self.globals = globals_scope
         self._rows = tuple(ident for ident, _key in SERVICE_MANAGER_ITEMS)
+        self._row_ids: list[str | None] = []
         self._focus_key = focus_key
         self._sources = []
         self._help_peers: tuple[Content, ...] = ()
@@ -951,8 +967,10 @@ class ServicesManagerScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
         yield Static(tr("settings.services.title"), id="masthead")
-        yield Static(tr("settings.services.help"), id="settings-group-help")
-        yield OptionList(id="settings-group-list")
+        with VerticalScroll(id="settings-group-help-scroll", can_focus=False):
+            yield Static(tr("settings.services.help"), id="settings-group-help")
+        with Vertical(id="body"):
+            yield OptionList(id="settings-group-list")
         yield KeyBar(("enter", "change"), ("^b", "back"), ("esc", "quit"))
 
     def on_mount(self) -> None:
@@ -960,10 +978,11 @@ class ServicesManagerScreen(Screen[None]):
         self.rebuild()
         self._fit_help()
         self.query_one("#settings-group-list", OptionList).focus()
-        if self._focus_key in self._rows:
+        if self._focus_key in self._row_ids:
             options = self.query_one("#settings-group-list", OptionList)
-            options.highlighted = self._rows.index(self._focus_key)
+            options.highlighted = self._row_ids.index(self._focus_key)
             options.scroll_to_highlight()
+            self._show_help(self._focus_key)
 
     def on_resize(self) -> None:
         self._fit_help()
@@ -976,15 +995,22 @@ class ServicesManagerScreen(Screen[None]):
         self.rebuild()
 
     def _fit_help(self) -> None:
-        """Give wrapped help all available rows while preserving all choices."""
+        """Keep the top inspector card compact while allowing long notes to scroll."""
 
-        found = self.query("#settings-group-help")
+        found = self.query("#settings-group-help-scroll")
         if not found:
             return
-        # Reserve room for Chrome, masthead, option rows and the key bar.
-        # The rest can belong to the selected setting's prose, up to a
-        # readable twelve-row panel.
-        found.first(Static).styles.max_height = max(2, min(12, self.app.size.height - len(self._rows) - 4))
+        height = self.size.height or self.app.size.height
+        target = 2 if height < 18 else 3
+        scroller = found.first(VerticalScroll)
+        scroller.styles.height = target
+        scroller.styles.max_height = target
+
+    def _selected_id(self) -> str:
+        index = self.query_one("#settings-group-list", OptionList).highlighted
+        if index is None or index < 0 or index >= len(self._row_ids):
+            return ""
+        return self._row_ids[index] or ""
 
     def _refresh_sources(self) -> None:
         self._sources = service_catalog.merge_registry_sources(
@@ -997,8 +1023,9 @@ class ServicesManagerScreen(Screen[None]):
 
     def rebuild(self) -> None:
         options = self.query_one("#settings-group-list", OptionList)
-        previous = options.highlighted
+        previous_id = self._selected_id()
         options.clear_options()
+        self._row_ids = []
         registered = service_catalog.registered_ids(self.app.settings_store)
         home = service_catalog.home_ids(self.app.settings_store)
         count = len(registered)
@@ -1031,11 +1058,31 @@ class ServicesManagerScreen(Screen[None]):
             ),
             "cookies": tr("service.cookies.summary", default="Import from Firefox"),
         }
-        rows = [(ident, tr(f"service.{ident}.action"), f"[$dim]{summaries[ident]}[/]")
-                for ident, _key in SERVICE_MANAGER_ITEMS]
-        longest = label_width(label for _, label, _ in rows)
-        for ident, label, value in rows:
-            options.add_option(Option(setting_row(options, label, value, longest), id=ident))
+        longest = label_width(tr(f"service.{ident}.action") for ident in self._rows)
+        for sec_key, sec_default, idents in _SERVICE_MANAGER_SECTIONS:
+            options.add_option(
+                Option(
+                    section_header_markup(
+                        tr(sec_key, default=sec_default),
+                        leading_blank=bool(self._row_ids),
+                    ),
+                    disabled=True,
+                )
+            )
+            self._row_ids.append(None)
+            for ident in idents:
+                label = tr(f"service.{ident}.action")
+                if ident == "hybrid":
+                    value = bool_value_markup(
+                        bool(self.globals.get("dolby_vision_hybrid")),
+                        summaries[ident],
+                    )
+                elif ident == "license":
+                    value = f"[$accent]{escape_markup(summaries[ident])}[/]"
+                else:
+                    value = f"[$dim]{escape_markup(summaries[ident])}[/]"
+                options.add_option(Option(setting_row(options, label, value, longest), id=ident))
+                self._row_ids.append(ident)
         self._help_peers = tuple(
             Content(text)
             for text in (
@@ -1043,15 +1090,22 @@ class ServicesManagerScreen(Screen[None]):
                 *(tr(f"service.{ident}.help") for ident in self._rows),
             )
         )
-        options.highlighted = min(previous or 0, len(rows) - 1)
-        self._show_help(self._rows[options.highlighted or 0])
+        first_interactive = next((i for i, item in enumerate(self._row_ids) if item is not None), 0)
+        target = self._row_ids.index(previous_id) if previous_id in self._row_ids else first_interactive
+        options.highlighted = target
+        if target == first_interactive:
+            options.scroll_home(animate=False)
+        self._show_help(self._row_ids[target] or self._rows[0])
 
     def _show_help(self, ident: str) -> None:
         help_widget = self.query_one("#settings-group-help", Static)
-        active = Content(tr(f"service.{ident}.help"))
-        peers = self._help_peers or (active,)
-        help_widget.update(StableHelp(active, peers))
-        help_widget.scroll_y = 0
+        label = tr(f"service.{ident}.action")
+        body = tr(f"service.{ident}.help")
+        markup = f"[$foreground bold]{escape_markup(label)}[/]\n[$muted]{escape_markup(body)}[/]"
+        help_widget.update(Content.from_markup(markup))
+        scrollers = self.query("#settings-group-help-scroll")
+        if scrollers:
+            scrollers.first(VerticalScroll).scroll_home(animate=False)
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         event.stop()
@@ -1063,8 +1117,9 @@ class ServicesManagerScreen(Screen[None]):
         self.action_activate()
 
     def action_activate(self) -> None:
-        options = self.query_one("#settings-group-list", OptionList)
-        ident = str(options.get_option_at_index(options.highlighted or 0).id or "")
+        ident = self._selected_id()
+        if not ident:
+            return
         if ident == "chapters":
             self.app.push_screen(_ChapterPolicyScreen(self.app), lambda _result: self.rebuild())
             return

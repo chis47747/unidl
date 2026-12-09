@@ -40,13 +40,13 @@ from textual.widgets.option_list import Option
 from ..core import cdmrules, vaults
 from ..core.drm import all_systems
 from ..core.i18n import phrase, tr
-from ..core.remotecdm import parse_entry
+from ..core.remotecdm import DEFAULT_KEYXTRACTOR_HOST, parse_entry, resolve_scheme_info
 from ..core.settings import Settings
 from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, refresh_locale_widgets
 from .input import ClipboardInput as Input
 from .input import ClipboardTextArea as TextArea
-from .settings_layout import SettingRow, label_width, setting_row, stable_help
+from .settings_layout import SettingRow, label_width, section_header_markup, setting_row, stable_help
 from .vault_targets import VaultCheckbox, VaultTargetResult, VaultTargetScreen
 
 _NAME_RE = re.compile(r"^[^\s][^\n\r]*$")
@@ -214,8 +214,11 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
     ]
 
     _KNOWN = {
-        "name", "system", "device_name", "device", "device_type", "system_id",
-        "security_level", "host", "secret", "token", "key", "timeout", "enabled",
+        "name", "type", "provider", "protocol", "system", "device_name", "device",
+        "device_type", "scheme", "service", "service_map", "service_certificate",
+        "get_cached_keys", "get_cached_keys_if_exists", "cached_keys", "system_id",
+        "security_level", "host", "uri", "url", "secret", "api_key", "token", "key",
+        "password", "timeout", "enabled",
     }
 
     def __init__(self, existing: dict[str, Any] | None = None):
@@ -226,9 +229,11 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
     def compose(self) -> ComposeResult:
         systems = [(system.label, system.id) for system in all_systems() if system.remote_capable]
         parsed = parse_entry(self.existing) if self.existing else None
+        provider = "keyxtractor" if parsed is not None and parsed.is_keyxtractor else "serve"
         default_system = parsed.system if parsed is not None else (_text(self.existing.get("system")) or "widevine")
         if default_system not in {value for _label, value in systems}:
             systems.append((tr("resource.configured", system=default_system), default_system))
+        scheme_value = _text(self.existing.get("scheme")) or (parsed.scheme if provider == "keyxtractor" and parsed else "")
         title = tr("resource.edit_cdm") if self.editing else tr("resource.add_cdm")
         with Vertical(id="resource-editor-card"):
             with Horizontal(classes="modal-head"):
@@ -238,6 +243,17 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
             with VerticalScroll(id="resource-editor-fields"):
                 yield Label(tr("resource.field.name"), classes="resource-field-label")
                 yield Input(value=_text(self.existing.get("name")), id="resource-name")
+                yield Label(tr("resource.field.provider"), classes="resource-field-label")
+                yield Select(
+                    [
+                        (tr("resource.cdm_provider.serve"), "serve"),
+                        (tr("resource.cdm_provider.keyxtractor"), "keyxtractor"),
+                    ],
+                    value=provider,
+                    allow_blank=False,
+                    compact=True,
+                    id="resource-cdm-provider",
+                )
                 yield Label(tr("resource.field.system"), classes="resource-field-label")
                 yield Select(
                     systems,
@@ -245,6 +261,12 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
                     allow_blank=False,
                     compact=True,
                     id="resource-cdm-system",
+                )
+                yield Label(tr("resource.field.scheme"), classes="resource-field-label")
+                yield Input(
+                    value=scheme_value,
+                    placeholder=tr("resource.placeholder.scheme"),
+                    id="resource-cdm-scheme",
                 )
                 yield Label(tr("resource.field.device_name"), classes="resource-field-label")
                 yield Input(
@@ -254,14 +276,21 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
                 )
                 yield Label(tr("resource.field.address"), classes="resource-field-label")
                 yield Input(
-                    value=_text(self.existing.get("host")),
+                    value=_text(
+                        self.existing.get("host")
+                        or self.existing.get("uri")
+                        or self.existing.get("url")
+                        or (DEFAULT_KEYXTRACTOR_HOST if provider == "keyxtractor" else "")
+                    ),
                     placeholder=tr("resource.placeholder.address"),
                     id="resource-address",
                 )
                 existing_secret = _text(
                     self.existing.get("secret")
+                    or self.existing.get("api_key")
                     or self.existing.get("token")
                     or self.existing.get("key")
+                    or self.existing.get("password")
                 )
                 yield Label(
                     tr("resource.field.secret_cdm"),
@@ -292,6 +321,34 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
                     placeholder=tr("resource.placeholder.level"),
                     id="resource-security-level",
                 )
+                yield Label(tr("resource.field.service"), classes="resource-field-label")
+                yield Input(
+                    value=_text(self.existing.get("service")),
+                    placeholder=tr("resource.placeholder.service"),
+                    id="resource-cdm-service",
+                )
+                yield Label(tr("resource.field.service_cert"), classes="resource-field-label")
+                yield Input(
+                    value=_text(self.existing.get("service_certificate")),
+                    id="resource-cdm-service-cert",
+                )
+                yield Label(tr("resource.field.map"), classes="resource-field-label")
+                yield TextArea(
+                    _map_text(self.existing.get("service_map")),
+                    soft_wrap=False,
+                    tab_behavior="focus",
+                    id="resource-cdm-service-map",
+                )
+                yield VaultCheckbox(
+                    tr("resource.cached_keys"),
+                    value=_bool(
+                        self.existing.get("get_cached_keys_if_exists")
+                        if "get_cached_keys_if_exists" in self.existing
+                        else self.existing.get("get_cached_keys", True),
+                        True,
+                    ),
+                    id="resource-cdm-cached-keys",
+                )
                 yield Label(tr("resource.field.timeout"), classes="resource-field-label")
                 yield Input(value=_text(self.existing.get("timeout") or "30"), id="resource-timeout")
             yield Static("", id="resource-editor-error")
@@ -309,15 +366,29 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
         self.query_one("#resource-editor-error", Static).update(f"[$bad]{visual_markup(message)}[/]")
         self.query_one(selector).focus()
 
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "resource-cdm-provider" and event.value == "keyxtractor":
+            address = self.query_one("#resource-address", Input)
+            if not address.value.strip():
+                address.value = DEFAULT_KEYXTRACTOR_HOST
+            scheme = self.query_one("#resource-cdm-scheme", Input)
+            if not scheme.value.strip():
+                system = str(self.query_one("#resource-cdm-system", Select).value)
+                scheme.value = "SL2" if system == "playready" else "ChromeCDM"
+
     def action_save(self) -> None:
         name = self._field("#resource-name")
+        provider = str(self.query_one("#resource-cdm-provider", Select).value)
+        selected_system = str(self.query_one("#resource-cdm-system", Select).value)
         device_name = self._field("#resource-device-name")
         address = self._field("#resource-address").rstrip("/")
+        if provider == "keyxtractor" and not address:
+            address = DEFAULT_KEYXTRACTOR_HOST
         secret = self._field("#resource-secret")
         if not _NAME_RE.match(name):
             self._fail(tr("resource.need_name_cdm"))
             return
-        if not device_name:
+        if provider == "serve" and not device_name:
             self._fail(tr("resource.need_device"), "#resource-device-name")
             return
         if not _valid_url(address):
@@ -333,12 +404,39 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
         except ValueError as exc:
             self._fail(str(exc))
             return
+        mapping: dict[str, str] = {}
+        if provider == "keyxtractor":
+            try:
+                mapping = _pairs(self.query_one("#resource-cdm-service-map", TextArea).text)
+            except ValueError as exc:
+                self._fail(str(exc), "#resource-cdm-service-map")
+                return
+            scheme_text = self._field("#resource-cdm-scheme")
+            if scheme_text:
+                info = resolve_scheme_info(scheme_text)
+                if info is None:
+                    self._fail(tr("resource.invalid_scheme"), "#resource-cdm-scheme")
+                    return
+            else:
+                if selected_system == "playready":
+                    info = ("SL3", "playready", 3000) if (level or 0) >= 3000 else ("SL2", "playready", 2000)
+                elif level == 1:
+                    info = ("L1", "widevine", 1)
+                elif level == 2:
+                    info = ("L2", "widevine", 2)
+                else:
+                    info = ("ChromeCDM", "widevine", 3)
+            canonical_scheme, resolved_system, default_level = info
+            if level is None:
+                level = default_level
+        else:
+            canonical_scheme = ""
+            resolved_system = selected_system
         result = {key: value for key, value in self.existing.items() if key not in self._KNOWN}
         result.update(
             {
                 "name": name,
-                "system": str(self.query_one("#resource-cdm-system", Select).value),
-                "device_name": device_name,
+                "system": resolved_system,
                 "host": address,
                 "secret": secret,
                 # Availability is toggled by the manager row, so the form has
@@ -346,6 +444,24 @@ class _RemoteCdmEditor(ModalScreen[dict[str, Any] | None]):
                 "enabled": _bool(self.existing.get("enabled"), True),
             }
         )
+        if provider == "keyxtractor":
+            result["type"] = "keyxtractor"
+            result["scheme"] = canonical_scheme
+            if device_name:
+                result["device_name"] = device_name
+            service = self._field("#resource-cdm-service")
+            if service:
+                result["service"] = service
+            cert = self._field("#resource-cdm-service-cert")
+            if cert:
+                result["service_certificate"] = cert
+            if mapping:
+                result["service_map"] = mapping
+            cached_checked = self.query_one("#resource-cdm-cached-keys", Checkbox).value
+            if not cached_checked:
+                result["get_cached_keys"] = False
+        else:
+            result["device_name"] = device_name
         device_type = self._field("#resource-device-type")
         if device_type:
             result["device_type"] = device_type
@@ -390,9 +506,9 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
     ]
 
     _KNOWN = {
-        "type", "name", "host", "uri", "password", "api_key", "token", "secret", "username",
-        "api_mode", "searchable", "search_keys", "supported_services", "service_map", "no_push",
-        "timeout", "enabled",
+        "type", "name", "host", "uri", "password", "api_key", "token", "secret", "key", "service",
+        "username", "api_mode", "searchable", "search_keys", "supported_services", "service_map",
+        "no_push", "timeout", "enabled",
     }
 
     def __init__(self, existing: dict[str, Any] | None = None):
@@ -401,8 +517,8 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
         self.editing = bool(existing)
 
     def compose(self) -> ComposeResult:
-        raw_type = _text(self.existing.get("type")).lower()
-        vault_type = "api" if raw_type == "api" else "http"
+        raw_type = vaults.vault_kind(self.existing) if self.existing else "http"
+        vault_type = raw_type if raw_type in {"api", "keyvault"} else "http"
         title = tr("resource.edit_vault") if self.editing else tr("resource.add_vault")
         services = self.existing.get("supported_services") or []
         services_text = ", ".join(str(value) for value in services) if isinstance(services, list) else _text(services)
@@ -416,7 +532,11 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
                 yield Input(value=_text(self.existing.get("name")), id="resource-name")
                 yield Label(tr("resource.field.backend"), classes="resource-field-label")
                 yield Select(
-                    [(tr("resource.backend.http"), "http"), (tr("resource.backend.api"), "api")],
+                    [
+                        (tr("resource.backend.http"), "http"),
+                        (tr("resource.backend.api"), "api"),
+                        (tr("resource.backend.keyvault"), "keyvault"),
+                    ],
                     value=vault_type,
                     allow_blank=False,
                     compact=True,
@@ -424,13 +544,18 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
                 )
                 yield Label(tr("resource.field.address"), classes="resource-field-label")
                 yield Input(
-                    value=_text(self.existing.get("host") or self.existing.get("uri")),
+                    value=_text(
+                        self.existing.get("host")
+                        or self.existing.get("uri")
+                        or (vaults.DEFAULT_KEYVAULT_URL if vault_type == "keyvault" else "")
+                    ),
                     placeholder=tr("resource.placeholder.vault_url"),
                     id="resource-address",
                 )
                 existing_secret = _text(
                     self.existing.get("password")
                     or self.existing.get("api_key")
+                    or self.existing.get("key")
                     or self.existing.get("token")
                     or self.existing.get("secret")
                 )
@@ -476,7 +601,7 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
                 yield Input(value=_text(self.existing.get("timeout") or "15"), id="resource-timeout")
                 yield VaultCheckbox(
                     tr("resource.read_only"),
-                    value=_bool(self.existing.get("no_push"), False),
+                    value=_bool(self.existing.get("no_push"), False) or vault_type == "keyvault",
                     id="resource-read-only",
                 )
             yield Static("", id="resource-editor-error")
@@ -494,6 +619,13 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
         self.query_one("#resource-editor-error", Static).update(f"[$bad]{visual_markup(message)}[/]")
         self.query_one(selector).focus()
 
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "resource-vault-type" and event.value == "keyvault":
+            address = self.query_one("#resource-address", Input)
+            if not address.value.strip():
+                address.value = vaults.DEFAULT_KEYVAULT_URL
+            self.query_one("#resource-read-only", Checkbox).value = True
+
     def action_save(self) -> None:
         name = self._field("#resource-name")
         kind = str(self.query_one("#resource-vault-type", Select).value)
@@ -505,6 +637,8 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
         address = self._field("#resource-address")
         if kind == "api":
             address = address.rstrip("/")
+        elif kind == "keyvault" and not address:
+            address = vaults.DEFAULT_KEYVAULT_URL
         mode = str(self.query_one("#resource-api-mode", Select).value)
         secret = self._field("#resource-secret")
         if not _NAME_RE.match(name):
@@ -522,7 +656,7 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
             return
         searchable = self.query_one("#resource-searchable", Checkbox).value
         services = _service_list(self._field("#resource-supported-services"))
-        if searchable and kind != "http":
+        if searchable and kind not in {"http", "keyvault"}:
             self._fail(tr("resource.search_http_only"))
             return
         if searchable and not services:
@@ -541,15 +675,22 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
         result = {key: value for key, value in self.existing.items() if key not in self._KNOWN}
         result.update(
             {
-                "type": "api" if kind == "api" else "HTTP",
+                "type": "api" if kind == "api" else "keyvault" if kind == "keyvault" else "HTTP",
                 "name": name,
                 # The list's Toggle action is the single enable/disable control.
                 "enabled": _bool(self.existing.get("enabled"), True),
-                "no_push": self.query_one("#resource-read-only", Checkbox).value,
+                "no_push": True if kind == "keyvault" else self.query_one("#resource-read-only", Checkbox).value,
             }
         )
         if kind == "api":
             result.update({"uri": address, "token": secret})
+        elif kind == "keyvault":
+            result.update({"host": address, "api_key": secret})
+            if searchable:
+                result["searchable"] = True
+                result["supported_services"] = services
+            elif services:
+                result["supported_services"] = services
         else:
             result.update({"host": address, "password": secret, "api_mode": mode})
             if username:
@@ -942,10 +1083,13 @@ class ResourceManagerScreen(Screen[None]):
                 name = _text(entry.get("name") or entry.get("device_name") or "remote cdm")
                 parsed = parse_entry(entry)
                 system = parsed.system if parsed is not None else (_text(entry.get("system")) or tr("resource.automatic_system"))
-                level = _text(entry.get("security_level"))
-                host = urlparse(_text(entry.get("host"))).netloc or _text(entry.get("host"))
+                scheme = f"KeyXtractor ({parsed.resolved_scheme})" if parsed is not None and parsed.is_keyxtractor else ""
+                level = _text(entry.get("security_level")) or (
+                    str(parsed.security_level) if parsed is not None and parsed.security_level is not None else ""
+                )
+                host = urlparse(_text(entry.get("host")) or (parsed.host if parsed is not None else "")).netloc or _text(entry.get("host")) or (parsed.host if parsed is not None else "")
                 detail = " · ".join(
-                    bit for bit in (system, tr("resource.level", level=level) if level else "", host) if bit
+                    bit for bit in (system, scheme, tr("resource.level", level=level) if level else "", host) if bit
                 )
                 rows.append(ResourceRow("cdm-remote", name, detail, _bool(entry.get("enabled"), True), entry))
         return rows
@@ -957,17 +1101,20 @@ class ResourceManagerScreen(Screen[None]):
         local: list[ResourceRow] = []
         remote: list[ResourceRow] = []
         for entry in entries:
-            kind = _text(entry.get("type")).lower() or "sqlite"
+            kind = vaults.vault_kind(entry)
             name = _text(entry.get("name")) or kind
             enabled = _bool(entry.get("enabled"), True)
-            is_remote = kind in {"http", "httpapi", "api"}
+            is_remote = vaults.is_remote_kind(kind)
             if is_remote:
-                address = _text(entry.get("host") or entry.get("uri"))
+                address = _text(entry.get("host") or entry.get("uri")) or (
+                    vaults.DEFAULT_KEYVAULT_URL if kind == "keyvault" else ""
+                )
                 host = urlparse(address).netloc or address
-                flags = [kind.upper(), host]
+                label = "KEYVAULT" if kind == "keyvault" else kind.upper()
+                flags = [label, host]
                 if _bool(entry.get("searchable") or entry.get("search_keys"), False):
                     flags.append(tr("targets.flag.search"))
-                if _bool(entry.get("no_push"), False):
+                if _bool(entry.get("no_push"), False) or kind == "keyvault":
                     flags.append(tr("targets.flag.readonly"))
                 remote.append(ResourceRow("vault-remote", name, " · ".join(flag for flag in flags if flag), enabled, entry))
             else:
@@ -1037,10 +1184,15 @@ class ResourceManagerScreen(Screen[None]):
                 headers.append(tr("resource.section.local_vaults"))
             if any(row is not None and row.kind == "vault-remote" for row in self._rows):
                 headers.append(tr("resource.section.remote_vaults"))
-        for row in self._rows:
+        for idx, row in enumerate(self._rows):
             if row is None:
                 title = headers.pop(0) if headers else section
-                option_list.add_option(Option(f"  [$dim]{title}[/]", disabled=True))
+                option_list.add_option(
+                    Option(
+                        section_header_markup(title, uppercase=False, leading_blank=idx > 0),
+                        disabled=True,
+                    )
+                )
                 continue
             option_list.add_option(Option(self._row_markup(row)))
         self._highlight(wanted)

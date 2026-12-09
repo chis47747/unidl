@@ -42,6 +42,7 @@ INSTALL_HINT = (
 
 #: PlayReady's system id in a DASH manifest
 PLAYREADY_SCHEME_ID = "urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95"
+PLAYREADY_SYSTEM_UUID = uuid.UUID(PLAYREADY_SCHEME_ID.rsplit(":", 1)[-1])
 _WRM_HEADER = re.compile(
     r"<WRMHEADER.*?</WRMHEADER>", re.IGNORECASE | re.DOTALL
 )
@@ -545,20 +546,132 @@ def get_keys(
             pass
 
 
+def _wrap_pro_as_pssh(pro: bytes) -> str:
+    """Wrap a PlayReady Object payload in an ISO-BMFF v0 ``pssh`` box."""
+    payload = bytes(pro)
+    box_size = 12 + 16 + 4 + len(payload)
+    box = (
+        box_size.to_bytes(4, "big")
+        + b"pssh"
+        + b"\x00\x00\x00\x00"
+        + PLAYREADY_SYSTEM_UUID.bytes
+        + len(payload).to_bytes(4, "big")
+        + payload
+    )
+    return base64.b64encode(box).decode("ascii")
+
+
+def pssh_box_from_wrm_header(wrm_header: str) -> str:
+    """Build a standard base64 PlayReady v0 PSSH box from a WRMHEADER XML string."""
+    xml = str(wrm_header or "").strip()
+    if not xml:
+        raise ValueError("WRM header must not be empty")
+    xml_bytes = xml.encode("utf-16-le")
+    # PlayReady record: uint16 type (1 = RM header), uint16 length, UTF-16LE XML.
+    record = (1).to_bytes(2, "little") + len(xml_bytes).to_bytes(2, "little") + xml_bytes
+    pro_size = 4 + 2 + len(record)
+    pro = pro_size.to_bytes(4, "little") + (1).to_bytes(2, "little") + record
+    return _wrap_pro_as_pssh(pro)
+
+
+def _pssh_payload(raw: bytes) -> bytes | None:
+    """Return the system data bytes of a PlayReady ``pssh`` box, or None."""
+    if len(raw) < 32 or raw[4:8] != b"pssh":
+        return None
+    header_size = 16 if int.from_bytes(raw[:4], "big") == 1 else 8
+    version_pos = header_size
+    if version_pos + 20 > len(raw):
+        return None
+    version = raw[version_pos]
+    system_pos = version_pos + 4
+    if raw[system_pos : system_pos + 16] != PLAYREADY_SYSTEM_UUID.bytes:
+        return None
+    pos = system_pos + 16
+    if version == 1:
+        if pos + 4 > len(raw):
+            return None
+        kid_count = int.from_bytes(raw[pos : pos + 4], "big")
+        pos += 4 + kid_count * 16
+    if pos + 4 > len(raw):
+        return None
+    data_size = int.from_bytes(raw[pos : pos + 4], "big")
+    pos += 4
+    if pos + data_size > len(raw):
+        return None
+    return raw[pos : pos + data_size]
+
+
+def normalize_playready_pssh(blob: str) -> str | None:
+    """Normalize a PlayReady PSSH box, bare PRO object, or WRM XML into base64 PSSH."""
+    text = str(blob or "").strip()
+    if not text:
+        return None
+    if text.lstrip().startswith("<") and "<wrmheader" in text.lower():
+        return pssh_box_from_wrm_header(text)
+    compact = re.sub(r"\s+", "", text)
+    try:
+        raw = base64.b64decode(compact + "=" * (-len(compact) % 4))
+    except (ValueError, binascii.Error):
+        return None
+    if not raw:
+        return None
+    if _pssh_payload(raw) is not None:
+        return base64.b64encode(raw).decode("ascii")
+    if len(raw) >= 10 and int.from_bytes(raw[:4], "little") == len(raw):
+        return _wrap_pro_as_pssh(raw)
+    return None
+
+
+def extract_wrm_headers_from_pssh_bytes(blob: str) -> list[str]:
+    """Pure-Python WRM header extraction from PlayReady PSSH/PRO without pyplayready."""
+    text = str(blob or "").strip()
+    if not text:
+        return []
+    compact = re.sub(r"\s+", "", text)
+    try:
+        raw = base64.b64decode(compact + "=" * (-len(compact) % 4))
+    except (ValueError, binascii.Error):
+        return []
+    payload = _pssh_payload(raw)
+    candidates = [payload if payload is not None else raw]
+    found: list[str] = []
+    for data in candidates:
+        if not data:
+            continue
+        decoded = data.decode("utf-16-le", "ignore")
+        for match in _WRM_HEADER.findall(decoded):
+            cleaned = match.strip()
+            if cleaned and cleaned not in found:
+                found.append(cleaned)
+        if not found:
+            utf8 = data.decode("utf-8", "ignore")
+            for match in _WRM_HEADER.findall(utf8):
+                cleaned = match.strip()
+                if cleaned and cleaned not in found:
+                    found.append(cleaned)
+    if found:
+        return found
+    return wrm_headers_from_kid_only_pssh(compact)
+
+
 __all__ = [
     "INSTALL_HINT",
     "PLAYREADY_SCHEME_ID",
+    "PLAYREADY_SYSTEM_UUID",
     "SOAP_ACTION",
     "PlayReadyUnavailable",
     "available",
     "canonical_kid",
+    "extract_wrm_headers_from_pssh_bytes",
     "get_keys",
     "dash_manifest_for_tracks",
     "headers_for_kids",
     "is_device",
     "key_ids_from_header",
+    "normalize_playready_pssh",
     "playready_objects_from_manifest",
     "playready_pssh_from_mpd",
+    "pssh_box_from_wrm_header",
     "require",
     "soap_headers",
     "wrm_header_from_mpd",

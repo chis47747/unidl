@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.8.6] - 2026-12-09
+
+### Settings
+
+- Reorganized settings into tabs and sections, with search and a detail panel.
+- Added per-service control of segment-count verification while retaining the app-wide default.
+
+### Remote CDM and key vaults
+
+- Added Decrypt Labs KeyXtractor support alongside standard remote CDMs.
+- Added read-only Decrypt Labs KeyVault lookups and improved service-name mapping.
+- Prevented the new integrations from following redirects with API credentials and masked reflected API keys in errors.
+
+### Network compatibility
+
+- Added opt-in recovery for incomplete TLS certificate chains without sending service credentials to certificate issuers.
+
 ## [2.8.5] - 2026-12-07
 
 ### Live recording and downloads

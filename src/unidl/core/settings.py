@@ -1943,6 +1943,18 @@ TRACK_SETTINGS: list[Setting] = [
     _audio_format_setting(),
     Setting("workers", "Download workers", "int", default=16),
     Setting("concurrent_tracks", "Download tracks in parallel", "bool", default=True),
+    Setting(
+        "check_segments_count",
+        "Verify segment count",
+        "bool",
+        default=True,
+        inherit_global=True,
+        help=(
+            "Fail a track when the number of downloaded parts does not match "
+            "the manifest. Follows the global setting until this service saves "
+            "an override."
+        ),
+    ),
 ]
 
 

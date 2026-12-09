@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import ssl
 import threading
 import time
+import warnings
+from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlsplit
 
 import requests
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.serialization import pkcs7
 from requests.adapters import HTTPAdapter, TimeoutSauce
 
 _active: ContextVar[tuple[NetworkCancellation, ...]] = ContextVar("unidl_network_cancellation", default=())
@@ -309,3 +319,642 @@ def network_get(url, **kwargs):
         return requests.get(url, **kwargs)
     with NetworkSession() as session:
         return session.get(url, **kwargs)
+
+
+# Public Sectigo intermediate CA sometimes omitted by servers with incomplete
+# TLS chains (chains to "Sectigo Public Server Authentication Root R46" in
+# certifi; always verified against the active root store at runtime before use).
+SECTIGO_PUBLIC_SERVER_AUTH_OV_R36_PEM = (
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIGTDCCBDSgAwIBAgIQLBo8dulD3d3/GRsxiQrtcTANBgkqhkiG9w0BAQwFADBf\n"
+    "MQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQD\n"
+    "Ey1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYw\n"
+    "HhcNMjEwMzIyMDAwMDAwWhcNMzYwMzIxMjM1OTU5WjBgMQswCQYDVQQGEwJHQjEY\n"
+    "MBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTcwNQYDVQQDEy5TZWN0aWdvIFB1Ymxp\n"
+    "YyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gQ0EgT1YgUjM2MIIBojANBgkqhkiG9w0B\n"
+    "AQEFAAOCAY8AMIIBigKCAYEApkMtJ3R06jo0fceI0M52B7K+TyMeGcv2BQ5AVc3j\n"
+    "lYt76TvHIu/nNe22W/RJXX9rWUD/2GE6GF5x0V4bsY7K3IeJ8E7+KzG/TGboySfD\n"
+    "u+F52jqQBbY62ofhYjMeiAbLI02+FqwHeM8uIrUtcX8b2RCxF358TB0NHVccAXZc\n"
+    "FYgZndZCeXxjuca7pJJ20LLUnXtgXcjAE1vY4WvbReW0W6mkeZyNGdmpTcFs5Y+s\n"
+    "yy6LtE5Zocji9J9NlNnReox2RWVyEXpA1ChZ4gqN+ZpVSIQ0HBorVFbBKyhdZyEX\n"
+    "gZgNSNtBRwxqwIzJePJhYd4ZUhO1vk+/uP3nwDk0p95q/j7naXNCSvESnrHPypaB\n"
+    "WRK066nKfPRPi9m9kIOhMdYfS8giFRTcdgL24Ycilj7ecAK9Trh0VbjwouJ4WH+x\n"
+    "bt47u68ZFCD/ac55I0DNHkCpaPruj6e9Rmr7K46wZDAYXuEAqB7tGG/jd6JAA+H2\n"
+    "O44CV98NRsU213f1kScIZntNAgMBAAGjggGBMIIBfTAfBgNVHSMEGDAWgBRWc1hk\n"
+    "lfmSGrASKgRieaFAFYghSTAdBgNVHQ4EFgQU42Z0u3BojSxdTg6mSo+bNyKcgpIw\n"
+    "DgYDVR0PAQH/BAQDAgGGMBIGA1UdEwEB/wQIMAYBAf8CAQAwHQYDVR0lBBYwFAYI\n"
+    "KwYBBQUHAwEGCCsGAQUFBwMCMBsGA1UdIAQUMBIwBgYEVR0gADAIBgZngQwBAgIw\n"
+    "VAYDVR0fBE0wSzBJoEegRYZDaHR0cDovL2NybC5zZWN0aWdvLmNvbS9TZWN0aWdv\n"
+    "UHVibGljU2VydmVyQXV0aGVudGljYXRpb25Sb290UjQ2LmNybDCBhAYIKwYBBQUH\n"
+    "AQEEeDB2ME8GCCsGAQUFBzAChkNodHRwOi8vY3J0LnNlY3RpZ28uY29tL1NlY3Rp\n"
+    "Z29QdWJsaWNTZXJ2ZXJBdXRoZW50aWNhdGlvblJvb3RSNDYucDdjMCMGCCsGAQUF\n"
+    "BzABhhdodHRwOi8vb2NzcC5zZWN0aWdvLmNvbTANBgkqhkiG9w0BAQwFAAOCAgEA\n"
+    "BZXWDHWC3cubb/e1I1kzi8lPFiK/ZUoH09ufmVOrc5ObYH/XKkWUexSPqRkwKFKr\n"
+    "7r8OuG+p7VNB8rifX6uopqKAgsvZtZsq7iAFw04To6vNcxeBt1Eush3cQ4b8nbQR\n"
+    "MQLChgEAqwhuXp9P48T4QEBSksYav7+aFjNySsLYlPzNqVM3RNwvBdvp6vgDtGwc\n"
+    "xlKQZVuuNVIaoYyls8swhxDeSHKpRdxRauTLZ+pl+wGvy0pnrLEJGSz9mOEmfbod\n"
+    "e/XopR2NGqaHJ6bIjyxPu6UtyQGI26En7UAEozACrHz06Nx2jTAY9E6NeB6XuobE\n"
+    "wLK025ZRmvglcURG1BrV24tGHHTgxCe8M3oGlpUSMTKQ2dkgljZVYt+gKdFtWELZ\n"
+    "MuRdi+X3XsrR8LFz+aLUiDRfQqhmw3RxjIyVKvvu9UPYY1nsvxYmFnUSeM+2q1z/\n"
+    "iPUry+xDY9MC6+IhleKT094VKdFVp7LXH42+wvU+17lRolQ2mK2N/nBLVBwaIhib\n"
+    "QXw4VYKwB86Bc6eS6iqsc94KEgD/U4VsjmgfhK+Xp4NM+VYzTTa3QeV3p8xOM0cw\n"
+    "q1p8oZFA+OBcz3FYWpDIe5j0NWKlw9hXsTyPY/HeZUV59akskSOSRSmDfe8wJDPX\n"
+    "58uB9/7lud0G3x0pxQAcffP0ayKavNwDTw4UfJ34cEw=\n"
+    "-----END CERTIFICATE-----\n"
+)
+
+_MAX_AIA_DEPTH = 3
+_MAX_AIA_FETCHES = 6
+_MAX_AIA_CERT_BYTES = 64 * 1024
+_SCOPED_ADAPTER_CACHE: dict[type[HTTPAdapter], type[HTTPAdapter]] = {}
+_SCOPED_ADAPTER_LOCK = threading.Lock()
+_AIA_INTERMEDIATE_CACHE: dict[tuple[str, int, str], tuple[str, ...]] = {}
+_AIA_CACHE_LOCK = threading.Lock()
+
+
+def _dispatch_session_request(session: Any, method: str, url: str, **kwargs: Any) -> requests.Response:
+    if isinstance(session, requests.Session) or callable(getattr(session, "request", None)):
+        return session.request(method, url, **kwargs)
+    if method.upper() == "GET" and callable(getattr(session, "get", None)):
+        return session.get(url, **kwargs)
+    return session.request(method, url, **kwargs)
+
+
+def _is_missing_issuer_ssl_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current).lower()
+        if "unable to get local issuer certificate" in text or "unable to verify the first certificate" in text:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _probe_timeout(timeout: Any) -> float:
+    if isinstance(timeout, TimeoutSauce):
+        candidate = timeout.connect_timeout if isinstance(timeout.connect_timeout, (int, float)) else timeout.total
+        return min(float(candidate), 10.0) if isinstance(candidate, (int, float)) and candidate > 0 else 10.0
+    if isinstance(timeout, tuple) and timeout:
+        candidate = timeout[0]
+        return min(float(candidate), 10.0) if isinstance(candidate, (int, float)) and candidate > 0 else 10.0
+    if isinstance(timeout, (int, float)) and timeout > 0:
+        return min(float(timeout), 10.0)
+    return 10.0
+
+
+def _build_base_ssl_context(verify: bool | str = True) -> ssl.SSLContext:
+    if isinstance(verify, str):
+        if os.path.isdir(verify):
+            return ssl.create_default_context(capath=verify)
+        return ssl.create_default_context(cafile=verify)
+    context = ssl.create_default_context()
+    try:
+        import certifi
+
+        ca_file = certifi.where()
+        if ca_file:
+            context.load_verify_locations(cafile=ca_file)
+    except Exception:
+        pass
+    return context
+
+
+def _parse_certificates(data: bytes) -> list[x509.Certificate]:
+    if not data:
+        return []
+    certs: list[x509.Certificate] = []
+    if b"-----BEGIN CERTIFICATE-----" in data:
+        try:
+            certs.extend(x509.load_pem_x509_certificates(data))
+        except Exception:
+            pass
+    if not certs:
+        try:
+            certs.append(x509.load_der_x509_certificate(data))
+        except Exception:
+            pass
+    if not certs:
+        try:
+            certs.extend(pkcs7.load_der_pkcs7_certificates(data))
+        except Exception:
+            pass
+    return certs
+
+
+def _is_valid_ca_candidate(cert: x509.Certificate, now: datetime) -> bool:
+    if cert.issuer == cert.subject:
+        return False
+    if not (cert.not_valid_before_utc <= now <= cert.not_valid_after_utc):
+        return False
+    try:
+        bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except x509.ExtensionNotFound:
+        return False
+    if not bc.ca:
+        return False
+    try:
+        ku = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound:
+        return True
+    return bool(ku.key_cert_sign)
+
+
+def _trusted_roots_by_subject(base_context: ssl.SSLContext) -> dict[x509.Name, list[x509.Certificate]]:
+    by_subject: dict[x509.Name, list[x509.Certificate]] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for der in base_context.get_ca_certs(binary_form=True):
+            try:
+                cert = x509.load_der_x509_certificate(der)
+            except Exception:
+                continue
+            by_subject.setdefault(cert.subject, []).append(cert)
+    return by_subject
+
+
+def _chains_to_trusted_root(
+    cert: x509.Certificate,
+    candidates_by_subject: dict[x509.Name, list[x509.Certificate]],
+    roots_by_subject: dict[x509.Name, list[x509.Certificate]],
+    now: datetime,
+    visited: frozenset[bytes],
+) -> bool:
+    if not _is_valid_ca_candidate(cert, now):
+        return False
+    for root in roots_by_subject.get(cert.issuer, ()):
+        if not (root.not_valid_before_utc <= now <= root.not_valid_after_utc):
+            continue
+        try:
+            cert.verify_directly_issued_by(root)
+            return True
+        except Exception:
+            continue
+    for parent in candidates_by_subject.get(cert.issuer, ()):
+        parent_fp = parent.fingerprint(hashes.SHA256())
+        if parent_fp in visited:
+            continue
+        try:
+            cert.verify_directly_issued_by(parent)
+        except Exception:
+            continue
+        if _chains_to_trusted_root(parent, candidates_by_subject, roots_by_subject, now, visited | {parent_fp}):
+            return True
+    return False
+
+
+def _verified_intermediate_pems(
+    candidates: Sequence[x509.Certificate],
+    base_context: ssl.SSLContext,
+) -> tuple[str, ...]:
+    if not candidates:
+        return ()
+    now = datetime.now(timezone.utc)
+    roots_by_subject = _trusted_roots_by_subject(base_context)
+    deduped: dict[bytes, x509.Certificate] = {}
+    for cert in candidates:
+        fp = cert.fingerprint(hashes.SHA256())
+        if fp not in deduped:
+            deduped[fp] = cert
+    candidates_by_subject: dict[x509.Name, list[x509.Certificate]] = {}
+    for cert in deduped.values():
+        candidates_by_subject.setdefault(cert.subject, []).append(cert)
+    verified: list[str] = []
+    for fp, cert in deduped.items():
+        if _chains_to_trusted_root(cert, candidates_by_subject, roots_by_subject, now, frozenset({fp})):
+            verified.append(cert.public_bytes(serialization.Encoding.PEM).decode("ascii"))
+    return tuple(verified)
+
+
+def _aia_ca_issuer_urls(cert: x509.Certificate) -> list[str]:
+    try:
+        aia = cert.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value
+    except x509.ExtensionNotFound:
+        return []
+    urls: list[str] = []
+    for desc in aia:
+        if desc.access_method != x509.AuthorityInformationAccessOID.CA_ISSUERS:
+            continue
+        if isinstance(desc.access_location, x509.UniformResourceIdentifier):
+            uri = str(desc.access_location.value).strip()
+            try:
+                target = urlsplit(uri)
+                _ = target.port
+            except ValueError:
+                continue
+            if (
+                target.scheme.lower() in {"http", "https"}
+                and target.hostname
+                and target.username is None
+                and target.password is None
+                and not any(ord(ch) < 33 or ord(ch) == 127 for ch in uri)
+            ):
+                urls.append(uri)
+    return urls
+
+
+def _probe_peer_cert(
+    session: requests.Session,
+    url: str,
+    *,
+    proxies: dict[str, str] | None,
+    timeout: float,
+) -> bytes | None:
+    prep = requests.Request("GET", url).prepare()
+    target_url = prep.url or url
+    adapter = session.get_adapter(target_url)
+    temp_adapter: HTTPAdapter | None = None
+    if hasattr(adapter, "get_connection_with_tls_context"):
+        pool = adapter.get_connection_with_tls_context(prep, verify=False, proxies=proxies)
+    else:
+        class _ProbeAdapter(HTTPAdapter):
+            def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+                kwargs["cert_reqs"] = ssl.CERT_NONE
+                super().init_poolmanager(*args, **kwargs)
+
+            def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+                proxy_kwargs["cert_reqs"] = ssl.CERT_NONE
+                return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+        temp_adapter = _ProbeAdapter()
+        pool = temp_adapter.get_connection(target_url, proxies=proxies)
+    conn = None
+    try:
+        conn = pool._get_conn(timeout=timeout)
+        conn.timeout = timeout
+        if getattr(pool, "proxy", None) is not None and conn.is_closed:
+            pool._prepare_proxy(conn)
+        elif conn.is_closed:
+            conn.connect()
+        if conn.sock is None:
+            return None
+        return conn.sock.getpeercert(binary_form=True)
+    finally:
+        if conn is not None:
+            conn.close()
+            pool._put_conn(None)
+        if temp_adapter is not None:
+            temp_adapter.close()
+
+
+def _fetch_aia_intermediates(
+    leaf_der: bytes,
+    *,
+    base_context: ssl.SSLContext,
+    proxies: dict[str, str] | None,
+    timeout: float,
+) -> tuple[str, ...]:
+    try:
+        leaf = x509.load_der_x509_certificate(leaf_der)
+    except Exception:
+        return ()
+    roots_by_subject = _trusted_roots_by_subject(base_context)
+    candidates: list[x509.Certificate] = []
+    seen_urls: set[str] = set()
+    seen_fps: set[bytes] = set()
+    queue: list[tuple[x509.Certificate, int]] = [(leaf, 0)]
+    fetches = 0
+
+    while queue and fetches < _MAX_AIA_FETCHES:
+        current, depth = queue.pop(0)
+        if depth >= _MAX_AIA_DEPTH:
+            continue
+        for uri in _aia_ca_issuer_urls(current):
+            if uri in seen_urls or fetches >= _MAX_AIA_FETCHES:
+                continue
+            seen_urls.add(uri)
+            fetches += 1
+            try:
+                # AIA points to a CA, not the authenticated service. Isolate
+                # cookies, auth, client certs, headers, and netrc credentials.
+                with NetworkSession() as issuer_session:
+                    issuer_session.trust_env = False
+                    with issuer_session.request(
+                        "GET",
+                        uri,
+                        proxies=proxies,
+                        timeout=timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    ) as resp:
+                        if resp.status_code != 200:
+                            continue
+                        buf = bytearray()
+                        for chunk in resp.iter_content(8192):
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if len(buf) > _MAX_AIA_CERT_BYTES:
+                                buf.clear()
+                                break
+                        raw = bytes(buf)
+            except NetworkStopped:
+                raise
+            except requests.RequestException:
+                continue
+            for cert in _parse_certificates(raw):
+                fp = cert.fingerprint(hashes.SHA256())
+                if fp in seen_fps:
+                    continue
+                seen_fps.add(fp)
+                candidates.append(cert)
+                if cert.issuer in roots_by_subject or not _is_valid_ca_candidate(cert, datetime.now(timezone.utc)):
+                    continue
+                try:
+                    current.verify_directly_issued_by(cert)
+                except Exception:
+                    continue
+                queue.append((cert, depth + 1))
+
+    return _verified_intermediate_pems(candidates, base_context)
+
+
+class _ScopedSslMixin:
+    """Attach a per-adapter SSLContext across both direct and proxied urllib3 pools."""
+
+    _scoped_ssl_base_cls: type[HTTPAdapter]
+
+    def __init__(self, *args: Any, ssl_context: ssl.SSLContext, **kwargs: Any) -> None:
+        self._scoped_ssl_context = ssl_context
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+        if not hasattr(HTTPAdapter, "build_connection_pool_key_attributes"):
+            kwargs.setdefault("ssl_context", self._scoped_ssl_context)
+        return super().init_poolmanager(*args, **kwargs)  # type: ignore[misc]
+
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        if not hasattr(HTTPAdapter, "build_connection_pool_key_attributes"):
+            proxy_kwargs.setdefault("ssl_context", self._scoped_ssl_context)
+        return super().proxy_manager_for(proxy, **proxy_kwargs)  # type: ignore[misc]
+
+    def build_connection_pool_key_attributes(
+        self,
+        request: requests.PreparedRequest,
+        verify: Any,
+        cert: Any = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)  # type: ignore[misc]
+        if verify:
+            pool_kwargs.pop("ca_certs", None)
+            pool_kwargs.pop("ca_cert_dir", None)
+            pool_kwargs["ssl_context"] = self._scoped_ssl_context
+        else:
+            pool_kwargs["ssl_context"] = None
+        return host_params, pool_kwargs
+
+    def cert_verify(self, conn: Any, url: str, verify: Any, cert: Any) -> None:
+        super().cert_verify(conn, url, verify, cert)  # type: ignore[misc]
+        if verify and getattr(conn, "conn_kw", {}).get("ssl_context") is self._scoped_ssl_context:
+            conn.ca_certs = None
+            conn.ca_cert_dir = None
+
+
+def _wrap_adapter_with_ssl_context(existing: HTTPAdapter, ssl_context: ssl.SSLContext) -> HTTPAdapter:
+    base_cls = getattr(type(existing), "_scoped_ssl_base_cls", type(existing))
+    with _SCOPED_ADAPTER_LOCK:
+        wrapped_cls = _SCOPED_ADAPTER_CACHE.get(base_cls)
+        if wrapped_cls is None:
+            wrapped_cls = type(
+                f"_ScopedSsl{base_cls.__name__}",
+                (_ScopedSslMixin, base_cls),
+                {"_scoped_ssl_base_cls": base_cls},
+            )
+            _SCOPED_ADAPTER_CACHE[base_cls] = wrapped_cls
+    try:
+        return wrapped_cls(
+            ssl_context=ssl_context,
+            pool_connections=getattr(existing, "_pool_connections", 10),
+            pool_maxsize=getattr(existing, "_pool_maxsize", 10),
+            max_retries=getattr(existing, "max_retries", 0),
+            pool_block=getattr(existing, "_pool_block", False),
+        )
+    except TypeError:
+        return wrapped_cls(ssl_context=ssl_context)
+
+
+def _mount_scoped_ssl_context(
+    session: requests.Session,
+    origin: str,
+    verify: bool | str,
+    intermediate_pems: Sequence[str],
+) -> None:
+    context = _build_base_ssl_context(verify)
+    # Added intermediates must not become independent trust anchors.
+    context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    for pem in intermediate_pems:
+        context.load_verify_locations(cadata=pem)
+    previous = session.adapters.get(origin)
+    base_adapter = previous if isinstance(previous, HTTPAdapter) else session.get_adapter(origin)
+    if not isinstance(base_adapter, HTTPAdapter):
+        base_adapter = HTTPAdapter()
+    replacement = _wrap_adapter_with_ssl_context(base_adapter, context)
+    session.mount(origin, replacement)
+    if isinstance(previous, HTTPAdapter) and issubclass(type(previous), _ScopedSslMixin):
+        previous.close()
+
+
+def reset_session_pools(session: Any) -> None:
+    """Drop pooled connections on a requests session without discarding config or cookies."""
+    if not isinstance(session, requests.Session):
+        return
+    for adapter in tuple(session.adapters.values()):
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _contains_network_stopped(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, NetworkStopped):
+            return True
+        current = current.__cause__ or current.__context__ or (current.args[0] if current.args and isinstance(current.args[0], BaseException) else None)
+    return False
+
+
+def _is_cert_verify_ssl_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError) or "certificate_verify_failed" in str(current).lower():
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    if _contains_network_stopped(exc):
+        return False
+    if isinstance(exc, requests.exceptions.SSLError):
+        return not _is_cert_verify_ssl_error(exc)
+    return isinstance(
+        exc,
+        (
+            requests.exceptions.ProxyError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+        ),
+    )
+
+
+def _request_with_aia_once(
+    session: Any,
+    method: str,
+    url: str,
+    *,
+    fallback_ca_pems: Sequence[str] = (),
+    **kwargs: Any,
+) -> requests.Response:
+    try:
+        return _dispatch_session_request(session, method, url, **kwargs)
+    except requests.exceptions.SSLError as exc:
+        if not isinstance(session, requests.Session) or not _is_missing_issuer_ssl_error(exc):
+            raise
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise
+        verify_arg = kwargs.get("verify", session.verify)
+        if verify_arg is False:
+            raise
+        settings = session.merge_environment_settings(
+            url,
+            kwargs.get("proxies") or {},
+            None,
+            verify_arg,
+            None,
+        )
+        effective_verify = settings.get("verify", verify_arg)
+        if effective_verify is False:
+            raise
+        origin = f"https://{parsed.netloc}/"
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or 443
+        trust_key = effective_verify if isinstance(effective_verify, str) else ""
+        cache_key = (host, port, trust_key)
+        base_context = _build_base_ssl_context(effective_verify)
+        proxies = settings.get("proxies")
+        timeout = _probe_timeout(kwargs.get("timeout"))
+        last_exc: requests.exceptions.SSLError = exc
+
+        with _AIA_CACHE_LOCK:
+            cached_pems = _AIA_INTERMEDIATE_CACHE.get(cache_key)
+        if cached_pems:
+            _mount_scoped_ssl_context(session, origin, effective_verify, cached_pems)
+            try:
+                return _dispatch_session_request(session, method, url, **kwargs)
+            except requests.exceptions.SSLError as retry_exc:
+                if not _is_missing_issuer_ssl_error(retry_exc):
+                    raise
+                last_exc = retry_exc
+                with _AIA_CACHE_LOCK:
+                    if _AIA_INTERMEDIATE_CACHE.get(cache_key) == cached_pems:
+                        _AIA_INTERMEDIATE_CACHE.pop(cache_key, None)
+
+        if fallback_ca_pems:
+            fallback_certs: list[x509.Certificate] = []
+            for pem_text in fallback_ca_pems:
+                fallback_certs.extend(_parse_certificates(pem_text.encode("utf-8")))
+            verified_fallback = _verified_intermediate_pems(fallback_certs, base_context)
+            if verified_fallback and verified_fallback != cached_pems:
+                _mount_scoped_ssl_context(session, origin, effective_verify, verified_fallback)
+                try:
+                    response = _dispatch_session_request(session, method, url, **kwargs)
+                except requests.exceptions.SSLError as retry_exc:
+                    if not _is_missing_issuer_ssl_error(retry_exc):
+                        raise
+                    last_exc = retry_exc
+                else:
+                    with _AIA_CACHE_LOCK:
+                        _AIA_INTERMEDIATE_CACHE[cache_key] = verified_fallback
+                    return response
+
+        try:
+            leaf_der = _probe_peer_cert(session, url, proxies=proxies, timeout=timeout)
+        except NetworkStopped:
+            raise
+        except Exception:
+            leaf_der = None
+
+        if leaf_der:
+            aia_pems = _fetch_aia_intermediates(
+                leaf_der,
+                base_context=base_context,
+                proxies=proxies,
+                timeout=timeout,
+            )
+            if aia_pems:
+                _mount_scoped_ssl_context(session, origin, effective_verify, aia_pems)
+                try:
+                    response = _dispatch_session_request(session, method, url, **kwargs)
+                except requests.exceptions.SSLError as retry_exc:
+                    last_exc = retry_exc
+                else:
+                    with _AIA_CACHE_LOCK:
+                        _AIA_INTERMEDIATE_CACHE[cache_key] = aia_pems
+                    return response
+
+        if last_exc is exc:
+            raise
+        raise last_exc from None
+
+
+def request_with_aia_fallback(
+    session: Any,
+    method: str,
+    url: str,
+    *,
+    fallback_ca_pems: Sequence[str] = (),
+    retry_delays: Sequence[float] = (),
+    **kwargs: Any,
+) -> requests.Response:
+    """Send an HTTP request, recovering missing intermediate CA chains strictly via verified roots.
+
+    Runs the request normally first. Only when a real ``requests.Session`` fails
+    TLS verification with an incomplete chain error (``unable to get local issuer
+    certificate`` / ``unable to verify the first certificate``) and verification is
+    enabled, it retries with verified intermediate CAs from ``fallback_ca_pems``
+    or the server's AIA ``CA Issuers`` URLs — always verifying that intermediates
+    cryptographically chain to a trusted root CA in the active store. Issuer
+    downloads use a separate session without application credentials or redirects.
+
+    When ``retry_delays`` is provided, bounded transient transport drops (such as
+    local HTTP proxy ``503 Service Unavailable`` tunnel drops or EOF resets) also
+    clear pooled connections and retry after each delay.
+    """
+    delays = tuple(retry_delays)
+    for attempt in range(len(delays) + 1):
+        try:
+            response = _request_with_aia_once(
+                session,
+                method,
+                url,
+                fallback_ca_pems=fallback_ca_pems,
+                **kwargs,
+            )
+        except requests.RequestException as exc:
+            if attempt >= len(delays) or not _is_transient_transport_error(exc):
+                raise
+            reset_session_pools(session)
+            network_retry_delay(delays[attempt])
+            continue
+        if (
+            attempt < len(delays)
+            and method.upper() in {"GET", "HEAD"}
+            and getattr(response, "status_code", None) in {502, 503, 504}
+        ):
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+            reset_session_pools(session)
+            network_retry_delay(delays[attempt])
+            continue
+        return response
+    raise AssertionError("unreachable")

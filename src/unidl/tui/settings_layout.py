@@ -8,8 +8,8 @@ from textual.strip import Strip
 from textual.visual import Visual
 from textual.widgets import OptionList
 
-from ..core.i18n import is_rtl_locale
-from .bidi import shape_strip, visual_text
+from ..core.i18n import is_rtl_locale, option_label, setting_help, setting_label, tr
+from .bidi import escape_markup, shape_strip, visual_markup, visual_text
 
 
 def label_width(labels: Iterable[str]) -> int:
@@ -273,3 +273,90 @@ def is_setting_modified(spec, scope) -> bool:
     if getattr(spec, "inherit_global", False) and getattr(scope, "parent", None) is not None:
         return bool(scope.has_override(spec.key))
     return current != spec.coerce(spec.default)
+
+
+def section_header_markup(
+    title: str,
+    *,
+    note: str = "",
+    uppercase: bool = True,
+    leading_blank: bool = False,
+) -> str:
+    """Consistent muted section divider heading for settings lists."""
+    text = str(title or "")
+    heading = visual_markup(text.upper() if uppercase else text)
+    suffix = f"  [$gutter]{visual_markup(note)}[/]" if note else ""
+    line = f"  [$dim]──[/] [$muted bold]{heading}[/]{suffix}"
+    return f"\n{line}" if leading_blank else line
+
+
+def bool_value_markup(enabled: bool, label: str) -> str:
+    """Visual on/off toggle pill using theme semantic colors."""
+    safe = escape_markup(label)
+    if enabled:
+        return f"[$ok]● {safe}[/]"
+    return f"[$dim]○ {safe}[/]"
+
+
+def format_setting_value(
+    spec,
+    scope,
+    raw_value: str,
+    *,
+    swatch: str = "",
+    show_modified_dot: bool = True,
+) -> str:
+    """Format one setting row's value column with unified toggle and modified cues."""
+    if getattr(spec, "kind", "") == "bool":
+        body = bool_value_markup(bool(scope.get(spec.key)), raw_value)
+    else:
+        body = f"[$accent]{escape_markup(raw_value)}[/]"
+        if swatch:
+            body = f"{swatch}  {body}"
+    has_inheritance_badge = bool(
+        getattr(spec, "inherit_global", False) and getattr(scope, "parent", None) is not None
+    )
+    if (
+        show_modified_dot
+        and not has_inheritance_badge
+        and getattr(spec, "kind", "") != "action"
+        and is_setting_modified(spec, scope)
+    ):
+        body += "  [$accent]•[/]"
+    return body
+
+
+def setting_default_text(spec) -> str:
+    """Localized display string for ``spec.default`` shown in inspector headers."""
+    kind = getattr(spec, "kind", "")
+    default = getattr(spec, "default", None)
+    if kind == "bool":
+        return tr("value.on") if default else tr("value.off")
+    if getattr(spec, "inherit_global", False) and default in (None, ""):
+        return tr("settings.app_wide", default="app-wide")
+    options = getattr(spec, "options", ()) or ()
+    if kind == "multi":
+        chosen = tuple(default or ())
+        labels = [option_label(spec, opt) for opt in options if opt.value in chosen]
+        return ", ".join(labels) if labels else tr("value.none")
+    for opt in options:
+        if opt.value == default:
+            return option_label(spec, opt)
+    text = str("" if default is None else default).strip()
+    return text or tr("value.not_set")
+
+
+def setting_matches_query(spec, query: str) -> bool:
+    """Match a settings filter query against localized label, English label, key, and help."""
+    terms = [term for term in str(query or "").casefold().split() if term]
+    if not terms:
+        return True
+    haystack = " ".join(
+        (
+            setting_label(spec),
+            str(getattr(spec, "label", "") or ""),
+            str(getattr(spec, "key", "") or ""),
+            setting_help(spec),
+        )
+    ).casefold()
+    return all(term in haystack for term in terms)

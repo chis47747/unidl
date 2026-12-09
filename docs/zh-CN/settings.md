@@ -150,7 +150,7 @@ UniDL 的设置刻意划分为三个独立层级。在任意界面点击“设�
 | `segment_downloader` | `python` / `aria2c` | `python` | 由 **下载行为** 控制的兼容键。仅当选中且系统已安装 `aria2c` 时才会调用它。 |
 | `decrypter` | `python` / `rust` | `python` | 由 **下载行为 → 解密器** 控制。可选内置 **纯 Python**（`python`）或 **Python + Rust（加速）**（`rust`）：在 Python 保留流调度与容器解析的同时，调用可选 `_unidl_crypto` PyO3/Rayon 原生内核加速 CENC/CBCS 与 BBTS 核心加解密循环。可在 **就绪检查 → 安装工具**（`i`）中查看并构建 `_unidl_crypto`。 |
 | `resume_parts` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。在失败或取消后复用已校验的分片与已完成轨道阶段的检查点；关闭则从头开始。 |
-| `check_segments_count` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。当已下载分片数量与 manifest 不一致时判定该轨道失败。 |
+| `check_segments_count` | 开 / 关 | 开 | **下载行为 → 校验分段数量**（全局默认值，也可在各服务的 **输出与性能** 中单独覆盖）。当已下载分片数量与 manifest 不一致时判定该轨道失败。 |
 | `keep_temp` | 开 / 关 | 关 | 由 **下载行为** 控制的兼容键。开启调试模式（`debug`）时也会保留临时文件。 |
 | `keep_failed_intermediates` | 开 / 关 | 关 | 由 **下载行为** 控制的兼容键。保留失败 VOD 任务的轨道与混流暂存文件以便排查。有效的断点续传检查点与之独立，受 `resume_parts` 控制；下载成功后的留存策略由 `keep_temp` 控制。无论此项如何设置，直播录制在退出（Quit）或失败时都会保留已捕获的内容。 |
 | `delete_temp_after_done` | 开 / 关 | 开 | 由 **下载行为** 控制的兼容键。标题成功完成后删除临时目录。 |
@@ -297,6 +297,7 @@ Firefox 只导入所选配置中的普通会话。容器和分区站点的 Cooki
 | `audio_format` | `source`，以及受支持时的 `mp3`、`flac`、`alac` | 受支持时为 `mp3`，否则为 `source` |
 | `workers` | 整数 | `16` |
 | `concurrent_tracks` | 开 / 关 | 开 |
+| `check_segments_count` | 开 / 关 | 跟随全局（开） |
 
 `track_mode` 决定解析完阶梯后是弹出界面等待确认，还是静默直接应用。在 `interactive` 模式下，打开选择器时已按自动规则预先勾选，直接按 `enter` 即可接受。这些勾选框依然只控制交给原生下载器核心输出的轨道。在默认 DRM 顺序下，选轨界面出现在获取密钥之后；开启显式兼容开关（选轨后获取许可）时，Core 也会根据最终勾选出的轨道对象定位各自的 KID/初始化数据，但绝不会把任何勾选框变成服务档位选择。
 

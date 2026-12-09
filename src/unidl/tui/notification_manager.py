@@ -25,7 +25,7 @@ from ..core.notifications import (
 from .bidi import escape_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card
 from .input import ClipboardInput as Input
-from .settings_layout import label_width, setting_row
+from .settings_layout import bool_value_markup, label_width, section_header_markup, setting_row
 from .vault_targets import VaultCheckbox
 
 _CHANNEL_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
@@ -374,19 +374,19 @@ class NotificationManagerScreen(Screen[None]):
             lbl = tr(f"notifications.channel.{cid}", default=_CHANNEL_NAMES.get(cid, cid))
             channel_rows.append((f"ch:{cid}", lbl, val, role))
 
-        event_rows: list[tuple[str, str, str, str]] = []
+        event_rows: list[tuple[str, str, str, bool]] = []
         for ev in EVENT_KEYS:
             on = bool(self._cfg["events"].get(ev, False))
             lbl = tr(f"notifications.event.{ev}", default=_EVENT_DEFAULTS.get(ev, ev))
             val = tr("common.on", default="On") if on else tr("common.off", default="Off")
-            event_rows.append((f"ev:{ev}", lbl, val, "$ok" if on else "$muted"))
+            event_rows.append((f"ev:{ev}", lbl, val, on))
 
-        all_labels = [lbl for _id, lbl, _val, _role in (*channel_rows, *event_rows)]
+        all_labels = [lbl for _id, lbl, _val, _extra in (*channel_rows, *event_rows)]
         width = max(28, label_width(all_labels))
 
         ch_hdr = tr("notifications.section.channels", default="CHANNELS")
         self._row_ids.append("__hdr_channels__")
-        opt_list.add_option(Option(f"[$dim]{escape_markup(ch_hdr.upper())}[/]", id="__hdr_channels__", disabled=True))
+        opt_list.add_option(Option(section_header_markup(ch_hdr), id="__hdr_channels__", disabled=True))
         for row_id, lbl, val, role in channel_rows:
             self._row_ids.append(row_id)
             prompt = setting_row(opt_list, lbl, f"[{role}]{escape_markup(val)}[/]", width)
@@ -394,10 +394,12 @@ class NotificationManagerScreen(Screen[None]):
 
         ev_hdr = tr("notifications.section.events", default="EVENTS")
         self._row_ids.append("__hdr_events__")
-        opt_list.add_option(Option(f"[$dim]{escape_markup(ev_hdr.upper())}[/]", id="__hdr_events__", disabled=True))
-        for row_id, lbl, val, role in event_rows:
+        opt_list.add_option(
+            Option(section_header_markup(ev_hdr, leading_blank=True), id="__hdr_events__", disabled=True)
+        )
+        for row_id, lbl, val, on in event_rows:
             self._row_ids.append(row_id)
-            prompt = setting_row(opt_list, lbl, f"[{role}]{escape_markup(val)}[/]", width)
+            prompt = setting_row(opt_list, lbl, bool_value_markup(on, val), width)
             opt_list.add_option(Option(prompt, id=row_id))
 
         target_idx = next(

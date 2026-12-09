@@ -88,11 +88,15 @@ Core 会按需创建目录，并在操作系统支持的平台上自动为凭据
 
 TUI 的 **DRM 与密钥库**管理器会自动扫描 `paths.cdm` 以及配置的搜索路径中的设备。各服务可以单独提供专属 CDM 设置，该配置与全局默认 CDM 以及输出轨道设置彼此独立。
 
-远程 CDM 在 `remote_cdm` 下声明，并按名称选用。远程端点仅接收其对应 DRM 系统支持的质询（challenge）与解析操作。请务必使用 HTTPS，并将访问令牌保存在私有配置文件中。在 TUI 中编辑已有远程 CDM 时，已保存的令牌/密码默认以圆点掩码展示，可点击**显示**查看原值。
+远程 CDM 在 `remote_cdm` 下声明，并按名称选用。除标准 pywidevine/pyplayready 的 `serve` 协议外，也兼容 Decrypt Labs **KeyXtractor**（设置 `type: keyxtractor` 或别名 `decryptlabs`，支持 `ChromeCDM`、`L1`、`L2`、`SL2`、`SL3` 方案及 `service`、`service_map`、`service_certificate`、`get_cached_keys` 字段）。远程端点仅接收其对应 DRM 系统支持的质询（challenge）与解析操作。请务必使用 HTTPS，并将访问令牌/API Key 保存在私有配置文件中。在 TUI 中编辑已有远程 CDM 时，已保存的令牌/密码默认以圆点掩码展示，可点击**显示**查看原值。
+
+服务可调用 `unidl.core.network.request_with_aia_fallback()` 处理不完整的 TLS 证书链。
+只有中间证书能链接到已有的可信 CA 时才重试。证书签发方的请求单独进行，不携带服务凭据，
+也不跟随重定向。对服务本身的请求仍会校验证书和主机名。
 
 ## 密钥库配置项
 
-可在 `key_vaults` 下声明一个或多个本地及远程密钥库。密钥库管理器支持启停切换、读写策略、服务过滤以及手动录入 `KID:key`。这些资源均可直接在 TUI 中编辑，无需手改 YAML；编辑已有远程密钥库时同样会对已保存令牌/密码做圆点掩码并提供**显示**开关，同时配置写入路径具备防覆盖保护，避免将未加载到内存中的现有 `unidl.yaml` 意外覆盖。请妥善保管密钥库令牌与内容密钥。
+可在 `key_vaults` 下声明一个或多个本地及远程密钥库（支持 `sqlite`、`HTTP`、`api`，以及只读的 Decrypt Labs **KeyVault** `type: keyvault` / `decryptlabs`，默认端点 `https://keyvault.decryptlabs.com/get-cached-keys`，按批每次最多 10 个 KID 查询）。密钥库管理器支持启停切换、读写策略、服务过滤以及手动录入 `KID:key`。这些资源均可直接在 TUI 中编辑，无需手改 YAML；编辑已有远程密钥库时同样会对已保存令牌/密码做圆点掩码并提供**显示**开关，同时配置写入路径具备防覆盖保护，避免将未加载到内存中的现有 `unidl.yaml` 意外覆盖。请妥善保管密钥库令牌与内容密钥。
 
 配置 HTTP 密钥库时，请保留服务端要求的末尾斜杠，因为部分路由会区分 `/vault` 与 `/vault/`。`supported_services` 列表是用于主页远程搜索的显式能力声明。自动查库与入库直接使用当前活跃服务 ID，而 `service_map` 别名映射仅作用于显式搜索。
 

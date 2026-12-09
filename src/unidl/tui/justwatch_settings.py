@@ -20,11 +20,11 @@ from ..core.upcoming import (
     UPCOMING_SOURCES,
     normalize_upcoming_sources,
 )
-from .bidi import escape_markup, visual_markup
+from .bidi import escape_markup
 from .chrome import Chrome, CloseMark, KeyBar, refresh_locale_widgets
 from .input import ClipboardInput as Input
 from .justwatch_screen import RegionScreen, SearchRegionScreen, regions_from, search_region_from
-from .settings_layout import label_width, setting_row
+from .settings_layout import bool_value_markup, label_width, section_header_markup, setting_row
 
 JUSTWATCH_SETTING_ROWS = (
     ("justwatch_search_region", "justwatch.catalogue"),
@@ -488,7 +488,7 @@ class JustWatchSettingsScreen(Screen[None]):
             (
                 "upcoming_installed_only",
                 tr("schedule.setting.installed_only", default="Installed services only"),
-                f"[$accent]{escape_markup(installed_only_val)}[/]",
+                bool_value_markup(bool(self.globals.get("upcoming_installed_only")), installed_only_val),
                 tr(
                     "schedule.setting.installed_only_help",
                     default="Filter Upcoming radar to titles matching a service currently installed in UniDL.",
@@ -512,8 +512,11 @@ class JustWatchSettingsScreen(Screen[None]):
         longest = label_width(label for _key, label, _val, _help in (*search_rows, *schedule_rows))
 
         def _add_section(title: str, rows: list[tuple[str, str, str, str]]) -> None:
+            leading_blank = bool(self._row_keys)
             self._row_keys.append(None)
-            options.add_option(Option(f"  [$dim]{visual_markup(title.upper())}[/]", disabled=True))
+            options.add_option(
+                Option(section_header_markup(title, leading_blank=leading_blank), disabled=True)
+            )
             for key, label, val_markup, help_text in rows:
                 self._row_keys.append(key)
                 options.add_option(

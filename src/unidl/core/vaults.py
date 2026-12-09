@@ -24,14 +24,17 @@ vault being down means "no cached key", not "the download fails".
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from .i18n import tr
 from .network import NetworkSession
+from .redact import MASK, redact
 from .secureio import private_directory
 from .vault import (
     KeyRecord,
@@ -207,8 +210,103 @@ class ApiVault:
 
 # ------------------------------------------------------------------- http
 
+DEFAULT_KEYVAULT_URL = "https://keyvault.decryptlabs.com/get-cached-keys"
+KEYVAULT_TYPES = ("keyvault", "decryptlabs", "decrypt_labs", "decrypt-labs")
+_KEYVAULT_MAX_BATCH = 10
 
-class HttpVault:
+
+def _normalize_services(values: Iterable[str] | None) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            str(value).strip().lower()
+            for value in (values or ())
+            if str(value).strip()
+        )
+    )
+
+
+def _normalize_service_map(mapping: Mapping[str, str] | None) -> dict[str, str]:
+    return {
+        str(source).strip().lower(): str(target).strip().lower()
+        for source, target in (mapping or {}).items()
+        if str(source).strip() and str(target).strip()
+    }
+
+
+def _resolve_keyvault_url(host: str) -> str:
+    url = str(host or "").strip()
+    if not url:
+        return DEFAULT_KEYVAULT_URL
+    parsed = urlparse(url)
+    if parsed.scheme in {"http", "https"} and (parsed.path or "") in {"", "/"}:
+        return f"{url.rstrip('/')}/get-cached-keys"
+    return url
+
+
+def vault_kind(spec: Mapping[str, Any] | None) -> str:
+    """Resolve canonical vault backend kind, auto-detecting Decrypt Labs KeyVault URLs."""
+    if not isinstance(spec, Mapping):
+        return "sqlite"
+    kind = str(spec.get("type") or "").strip().lower()
+    host = str(spec.get("host") or spec.get("uri") or "").strip().lower()
+    if kind in KEYVAULT_TYPES or (
+        kind in ("", "http", "httpapi") and "keyvault.decryptlabs.com" in host
+    ):
+        return "keyvault"
+    return kind or "sqlite"
+
+
+def is_remote_kind(kind_or_spec: str | Mapping[str, Any] | None) -> bool:
+    """Return True if a backend type or vault entry reaches a remote service."""
+    kind = (
+        vault_kind(kind_or_spec)
+        if isinstance(kind_or_spec, Mapping)
+        else str(kind_or_spec or "").strip().lower()
+    )
+    return kind in ("http", "httpapi", "api", "keyvault", *KEYVAULT_TYPES)
+
+
+class _ServiceScopedVault:
+    """Shared service filtering/mapping for remote vaults that support explicit search."""
+
+    name: str
+    searchable: bool
+    supported_services: tuple[str, ...]
+    service_map: dict[str, str]
+
+    def _init_service_scope(
+        self,
+        *,
+        supported_services: Iterable[str] | None,
+        service_map: Mapping[str, str] | None,
+        searchable: bool,
+    ) -> None:
+        self.supported_services = _normalize_services(supported_services)
+        self.service_map = _normalize_service_map(service_map)
+        # Global search is deliberately opt-in per backend. ``get_keys`` being
+        # available is not enough: the home screen has no service tag, so a
+        # backend must also publish a finite supported-service list that can be
+        # searched explicitly without inventing requests it never promised.
+        self.searchable = bool(searchable and self.supported_services)
+
+    @property
+    def search_services(self) -> tuple[str, ...]:
+        """Service tags that may narrow an explicit home-screen key search."""
+        return self.supported_services if self.searchable else ()
+
+    def _service_tag(self, service: str | None) -> str | None:
+        raw = str(service or "").strip().lower()
+        return self.service_map.get(raw, raw) or None
+
+    def _search_service_tag(self, service: str | None) -> str | None:
+        """Map a service for explicit remote search, enforcing its scope."""
+        tag = self._service_tag(service)
+        if tag is None or (self.supported_services and tag not in self.supported_services):
+            return None
+        return tag
+
+
+class HttpVault(_ServiceScopedVault):
     """A vault behind unshackle's ``HTTP`` backend, in either of its two modes.
 
     A different protocol from :class:`ApiVault` despite both being HTTP, which is
@@ -269,23 +367,11 @@ class HttpVault:
         self.no_push = no_push
         self.enabled = enabled
         self.timeout = timeout
-        self.supported_services = tuple(
-            dict.fromkeys(
-                str(value).strip().lower()
-                for value in (supported_services or ())
-                if str(value).strip()
-            )
+        self._init_service_scope(
+            supported_services=supported_services,
+            service_map=service_map,
+            searchable=searchable,
         )
-        self.service_map = {
-            str(source).strip().lower(): str(target).strip().lower()
-            for source, target in (service_map or {}).items()
-            if str(source).strip() and str(target).strip()
-        }
-        # Global search is deliberately opt-in per backend. ``get_keys`` being
-        # available is not enough: the home screen has no service tag, so a
-        # backend must also publish a finite supported-service list that can be
-        # searched explicitly without inventing requests it never promised.
-        self.searchable = bool(searchable and self.supported_services)
         #: the server may hand out a session id to carry between calls. This one
         #: answers ``null``; keeping it costs nothing and one that uses it works.
         self.session_id: Any = None
@@ -319,11 +405,6 @@ class HttpVault:
                     found[kid_hex] = key
                     break
         return found
-
-    @property
-    def search_services(self) -> tuple[str, ...]:
-        """Service tags that may narrow an explicit home-screen key search."""
-        return self.supported_services if self.searchable else ()
 
     def search_keys(
         self,
@@ -384,22 +465,6 @@ class HttpVault:
                 added += 1
         return added
 
-    def _service_tag(self, service: str | None) -> str | None:
-        raw = str(service or "").strip().lower()
-        return self.service_map.get(raw, raw) or None
-
-    def _search_service_tag(self, service: str | None) -> str | None:
-        """Map a service for explicit remote search, enforcing its scope.
-
-        Unlike automatic key lookup and storage, home-screen search has no
-        server-side service context unless the user explicitly narrows it.  It
-        therefore may only query the finite ``supported_services`` declaration.
-        """
-        tag = self._service_tag(service)
-        if tag is None or (self.supported_services and tag not in self.supported_services):
-            return None
-        return tag
-
     # -------------------------------------------------------------- plumbing
     def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.api_mode == "query":
@@ -447,6 +512,179 @@ class HttpVault:
         if message.get("session_id"):
             self.session_id = message["session_id"]
         return message
+
+
+class DecryptLabsVault(_ServiceScopedVault):
+    """Read-only remote cached-key lookup backed by Decrypt Labs KeyVault."""
+
+    remote = True
+    no_push = True
+
+    def __init__(
+        self,
+        host: str = DEFAULT_KEYVAULT_URL,
+        api_key: str = "",
+        name: str = "decryptlabs",
+        timeout: float = 15.0,
+        supported_services: Iterable[str] | None = None,
+        service_map: Mapping[str, str] | None = None,
+        searchable: bool = False,
+        service: str = "",
+        enabled: bool = True,
+    ):
+        self.url = _resolve_keyvault_url(host)
+        self.api_key = str(api_key or "").strip()
+        if not self.api_key:
+            raise ValueError("a Decrypt Labs KeyVault needs an api_key")
+        self.name = name
+        self.timeout = timeout
+        self.default_service = str(service or "").strip().lower()
+        self.enabled = enabled
+        self._init_service_scope(
+            supported_services=supported_services,
+            service_map=service_map,
+            searchable=searchable,
+        )
+        self.session = NetworkSession()
+        self.session.headers.update(
+            {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "decrypt-labs-api-key": self.api_key,
+                "User-Agent": "unidl",
+            }
+        )
+
+    def describe(self) -> str:
+        return f"{self.name}  keyvault  {self.url}  read-only"
+
+    def _service_tag(self, service: str | None) -> str | None:
+        raw = str(service or "").strip().lower()
+        return self.service_map.get(raw, raw) or self.default_service or None
+
+    def get_keys(
+        self,
+        kids: Iterable[str],
+        service: str | None = None,
+        *,
+        pssh: Iterable[str] | None = None,
+    ) -> dict[str, str]:
+        tag = self._service_tag(service) or "generic"
+        wanted = tuple(dict.fromkeys(kid for kid in (normalize_hex(k) for k in kids) if kid))
+        pssh_list = tuple(dict.fromkeys(str(item).strip() for item in (pssh or ()) if str(item).strip()))
+        if not wanted and not pssh_list:
+            return {}
+        found: dict[str, str] = {}
+        # API limits: max 10 KIDs or max 10 PSSHs alone; max 5 of each when paired.
+        if wanted and pssh_list:
+            batch_size = 5
+            batches = max(
+                (len(wanted) + batch_size - 1) // batch_size,
+                (len(pssh_list) + batch_size - 1) // batch_size,
+            )
+            for idx in range(batches):
+                kid_chunk = wanted[idx * batch_size : (idx + 1) * batch_size]
+                pssh_chunk = pssh_list[idx * batch_size : (idx + 1) * batch_size]
+                found.update(self._query_batch(tag, kid_chunk, pssh_chunk))
+        elif wanted:
+            for start in range(0, len(wanted), _KEYVAULT_MAX_BATCH):
+                chunk = wanted[start : start + _KEYVAULT_MAX_BATCH]
+                if not any(kid not in found for kid in chunk):
+                    continue
+                found.update(self._query_batch(tag, chunk, ()))
+        else:
+            for start in range(0, len(pssh_list), _KEYVAULT_MAX_BATCH):
+                chunk = pssh_list[start : start + _KEYVAULT_MAX_BATCH]
+                found.update(self._query_batch(tag, (), chunk))
+        return found
+
+    def search_keys(
+        self,
+        kids: Iterable[str],
+        *,
+        service: str | None = None,
+    ) -> list[VaultSearchResult]:
+        if not self.searchable:
+            return []
+        candidates = tuple(
+            dict.fromkeys(kid for kid in (normalize_hex(v) for v in kids) if kid)
+        )
+        if not candidates:
+            return []
+        requested = self._search_service_tag(service) if service else None
+        if service and requested is None:
+            return []
+        services = (requested,) if requested else self.supported_services
+        for service_tag in services:
+            found = self.get_keys(candidates, service_tag)
+            hits = [
+                VaultSearchResult(self.name, kid, found[kid], service_tag)
+                for kid in candidates
+                if kid in found and not is_null_key(found[kid])
+            ]
+            if hits:
+                return hits
+        return []
+
+    def add_pairs(self, service: str, pairs: Iterable[str], **meta: Any) -> int:
+        del service, pairs, meta
+        return 0
+
+    def _query_batch(
+        self,
+        tag: str,
+        kids: tuple[str, ...],
+        pssh: tuple[str, ...],
+    ) -> dict[str, str]:
+        payload: dict[str, Any] = {"service": tag}
+        if kids:
+            payload["kid"] = list(kids)
+        if pssh:
+            payload["pssh"] = list(pssh)
+        response = self.session.post(self.url, json=payload, timeout=self.timeout, allow_redirects=False)
+        if 300 <= response.status_code < 400:
+            raise VaultError(f"{self.name}: returned a redirect ({response.status_code})")
+        if response.status_code == 404:
+            return {}
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise VaultError(
+                f"{self.name}: answered {response.status_code} with something that is not JSON"
+            ) from exc
+        if not isinstance(data, dict):
+            raise VaultError(f"{self.name}: answered with a {type(data).__name__}")
+        message = str(data.get("message") or "").strip()
+        error = str(data.get("Error") or data.get("error") or data.get("details") or "").strip()
+        combined = f"{error} {message}".lower()
+        if any(phrase in combined for phrase in ("no cached key", "no keys found", "not found")):
+            return {}
+        if response.status_code >= 400 or error or message.lower() not in {"success", "ok"}:
+            detail = error or message or response.reason or f"HTTP {response.status_code}"
+            raise VaultError(f"{self.name}: refused ({redact(detail.replace(self.api_key, MASK))})")
+        return _parse_cached_key_list(data.get("cached_keys"))
+
+
+def _parse_cached_key_list(entries: Any) -> dict[str, str]:
+    found: dict[str, str] = {}
+    if isinstance(entries, str):
+        items: Iterable[Any] = entries.splitlines()
+    elif isinstance(entries, (list, tuple, set)):
+        items = entries
+    else:
+        return found
+    for entry in items:
+        if isinstance(entry, dict):
+            kid = normalize_hex(entry.get("kid") or entry.get("key_id"))
+            key = normalize_hex(entry.get("key"))
+            if kid and key and not is_null_key(key):
+                found.setdefault(kid, key)
+            continue
+        cleaned = re.sub(r"^(?:--key|-k)\s+", "", str(entry or "").strip(), flags=re.IGNORECASE)
+        parsed = split_pair(cleaned)
+        if parsed and not is_null_key(parsed[1]):
+            found.setdefault(parsed[0], parsed[1])
+    return found
 
 
 def _key_for(kid: str, keys: Any) -> str | None:
@@ -558,25 +796,26 @@ def _vault_definitions(config) -> list[tuple[dict[str, Any] | None, VaultDescrip
     found: list[tuple[dict[str, Any] | None, VaultDescriptor]] = []
     used: set[str] = set()
     for spec in specs:
-        kind = str(spec.get("type") or "").strip().lower()
+        kind = vault_kind(spec)
         name = str(spec.get("name") or kind or "vault").strip() or "vault"
         if name.casefold() in used:
             raise ValueError(
                 f"key_vaults names must be unique; {name!r} appears more than once"
             )
         used.add(name.casefold())
-        remote = kind in ("http", "httpapi", "api")
-        writable = not bool(spec.get("no_push"))
+        remote = is_remote_kind(kind)
+        writable = False if kind == "keyvault" else not bool(spec.get("no_push"))
         enabled = bool(spec.get("enabled", True))
         searchable = not remote or bool(
-            kind in ("http", "httpapi")
+            kind in ("http", "httpapi", "keyvault")
             and (spec.get("searchable") or spec.get("search_keys"))
             and spec.get("supported_services")
         )
         timeout = _vault_timeout(spec)
         if remote:
             suffix = f" · {timeout:g}s" if timeout != 15.0 else ""
-            detail = f"{kind.upper()} · remote{suffix}"
+            label = "KEYVAULT" if kind == "keyvault" else kind.upper()
+            detail = f"{label} · remote{suffix}"
             local_path = None
         else:
             configured_path = spec.get("path")
@@ -1189,7 +1428,7 @@ def build(config, local: KeyVault | None = None, log: LineSink | None = None) ->
     for spec, descriptor in definitions:
         if spec is None:
             continue
-        kind = str(spec.get("type") or "").strip().lower()
+        kind = vault_kind(spec)
         name = descriptor.name
         no_push = bool(spec.get("no_push"))
         enabled = bool(spec.get("enabled", True))
@@ -1224,6 +1463,27 @@ def build(config, local: KeyVault | None = None, log: LineSink | None = None) ->
                         enabled=enabled,
                     )
                 )
+            elif kind == "keyvault":
+                built.append(
+                    DecryptLabsVault(
+                        host=str(spec.get("host") or spec.get("uri") or DEFAULT_KEYVAULT_URL),
+                        api_key=str(
+                            spec.get("api_key")
+                            or spec.get("key")
+                            or spec.get("password")
+                            or spec.get("token")
+                            or spec.get("secret")
+                            or ""
+                        ),
+                        name=name,
+                        timeout=_vault_timeout(spec),
+                        supported_services=spec.get("supported_services"),
+                        service_map=spec.get("service_map"),
+                        searchable=descriptor.searchable,
+                        service=str(spec.get("service") or ""),
+                        enabled=enabled,
+                    )
+                )
             elif kind == "api":
                 built.append(
                     ApiVault(
@@ -1246,7 +1506,10 @@ def build(config, local: KeyVault | None = None, log: LineSink | None = None) ->
 
 __all__ = [
     "ApiVault",
+    "DEFAULT_KEYVAULT_URL",
+    "DecryptLabsVault",
     "HttpVault",
+    "KEYVAULT_TYPES",
     "LocalVault",
     "Vault",
     "VaultError",
@@ -1257,6 +1520,8 @@ __all__ = [
     "build",
     "configured_vaults",
     "discovered_local_vaults",
+    "is_remote_kind",
     "parse_targets",
     "serialize_targets",
+    "vault_kind",
 ]

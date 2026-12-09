@@ -351,13 +351,14 @@ for SQLite files with a UniDL `keys` table. It shows those files as
 before they become configured vaults, so a backup or unrelated database never
 joins licence lookups or writes by accident.
 
-Three backends, because three is what the shapes are:
+Four backends, because four is what the shapes are:
 
 | Type | Where | Interface |
 |------|-------|-----------|
 | `sqlite`, `local` | a file on disk | the `KeyVault` above |
 | `HTTP`, `httpapi` | an HTTP service | one URL, the operation in the body: `{"method": "GetKey"\|"InsertKey", "params": {...}, "token": ...}`. `api_mode: query` puts the same fields in a GET query string and needs a `username` too |
 | `api` | an HTTP service | `GET`/`POST {uri}/{service}/{kid}`, `Authorization: Bearer` |
+| `keyvault`, `decryptlabs` | Decrypt Labs KeyVault | read-only `POST /get-cached-keys` with header `decrypt-labs-api-key` and batched `kid` lists (max 10 KIDs, or 5 KIDs + 5 PSSHs when paired) |
 
 `HTTP` and `api` are both HTTP and are still separate backends, because they are
 separate protocols — one names the operation in the body against a single URL, the

@@ -206,13 +206,14 @@ key_vaults:
 
 每个条目都必须拥有大小写不敏感唯一的 `name`，因为两个目标设置保存的正是这个稳定标识。每个新增的 SQLite 条目都应指定各自的 `path`；相对路径会相对于 `unidl.yaml` 所在目录解析，其父目录会以私密权限自动创建。TUI 可以扫描项目 `db/` 目录（若已配置的主目录 `db/` 与其不同，也会一并扫描），找出包含 UniDL `keys` 表的 SQLite 文件，并将它们列为**已发现**（discovered）候选；用户必须显式导入所选文件，它们才会成为已配置密钥库，从而避免备份文件或无关数据库意外参与许可证查询或写入。
 
-系统支持三种后端类型，对应现实中常见的三种接口形态：
+系统支持四类后端类型，对应常见的四类接口形态：
 
 | 类型 | 位置 | 接口形态 |
 |------|------|----------|
 | `sqlite`、`local` | 磁盘文件 | 上文所述的 `KeyVault` |
 | `HTTP`、`httpapi` | HTTP 服务 | 单一 URL，在请求体中指定操作：`{"method": "GetKey"\|"InsertKey", "params": {...}, "token": ...}`。`api_mode: query` 则将同样字段放入 GET 查询参数，且需额外提供 `username` |
 | `api` | HTTP 服务 | `GET`/`POST {uri}/{service}/{kid}`，使用 `Authorization: Bearer` 鉴权 |
+| `keyvault`、`decryptlabs` | Decrypt Labs KeyVault | 只读接口，使用请求头 `decrypt-labs-api-key` 调用 `POST /get-cached-keys`，按批最多提交 10 个 KID（同时携带 PSSH 时每批最多各 5 个） |
 
 `HTTP` 与 `api` 虽然都基于 HTTP，但仍划分为不同后端，因为二者协议结构不同：前者面向单一 URL 并在请求体中指明操作，后者把服务名和 KID 放在请求路径中。
 

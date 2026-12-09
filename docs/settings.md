@@ -320,7 +320,7 @@ heartbeat interval is part of the shared settings contract.
 | `segment_downloader` | `python` / `aria2c` | `python` | Compatibility key controlled by **Download behavior**. `aria2c` is used only when chosen and installed. |
 | `decrypter` | `python` / `rust` | `python` | Controlled by **Download behavior → Decrypter**. Choose built-in **Pure Python** (`python`) or **Python + Rust (accelerated)** (`rust`), which uses the optional `_unidl_crypto` PyO3/Rayon kernel (for CENC/CBCS and BBTS) while keeping container and streaming orchestration in Python. Build/inspect `_unidl_crypto` from **Readiness → Install tools** (`i`). |
 | `resume_parts` | on / off | on | Compatibility key controlled by **Download behavior**. Reuse verified segments and completed track-stage checkpoints after failure or cancellation. Off starts fresh. |
-| `check_segments_count` | on / off | on | Compatibility key controlled by **Download behavior**. Fail a track whose downloaded part count does not match the manifest. |
+| `check_segments_count` | on / off | on | **Download behavior → Verify segment count** (app-wide default; can also be overridden per service in **Output & performance**). Fail a track whose downloaded part count does not match the manifest. |
 | `keep_temp` | on / off | off | Compatibility key controlled by **Download behavior**. Debug mode also keeps temp files. |
 | `keep_failed_intermediates` | on / off | off | Compatibility key controlled by **Download behavior**. Keeps failed VOD track/mux staging for debugging. Valid resume checkpoints are separate and follow `resume_parts`; `keep_temp` controls retention after success. Captured live recordings are preserved on Quit or failure regardless of this setting. |
 | `delete_temp_after_done` | on / off | on | Compatibility key controlled by **Download behavior**. Remove temp directories after a successful title. |
@@ -649,6 +649,7 @@ compatibility and DASH/HLS/ISM scope.
 | `audio_format` | `source` plus `mp3`, `flac`, and `alac` when supported | `mp3` when supported, otherwise `source` |
 | `workers` | integer | `16` |
 | `concurrent_tracks` | on / off | on |
+| `check_segments_count` | on / off | inherits global (`on`) |
 
 `track_mode` decides whether the ladder is shown for confirmation or applied
 silently. In `interactive` mode the picker arrives with the automatic selection
