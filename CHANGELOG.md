@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.8.7] - 2026-12-12
+
+### Settings
+
+- Unified settings search on Home and in Settings. Results opened the matching control directly, including notification and storage settings.
+- Kept the previous settings when saving failed and showed an error instead of reporting success.
+
+### Downloads and live recording
+
+- Respected a retry limit of zero and kept parallel and serial recovery attempts within the configured download retry budget.
+- Made aria2c validate downloaded parts before assembly, skip declared HLS gaps, and restart only interrupted parts.
+
 ## [2.8.6] - 2026-12-09
 
 ### Settings

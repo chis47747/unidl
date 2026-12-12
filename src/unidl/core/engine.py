@@ -4030,7 +4030,7 @@ class Engine:
         policy = DownloadPolicy(
             verify_keys=bool(settings.get("verify_content_keys", False)),
             workers=int(settings.get("workers", 16) or 16),
-            retries=int(settings.get("retries", 5) or 5),
+            retries=max(0, int(settings.get("retries", 5))),
             concurrent_tracks=bool(settings.get("concurrent_tracks", True)),
             max_speed=max_speed,
             http_timeout=max(1, int(settings.get("http_timeout", 30) or 30)),
@@ -4326,7 +4326,7 @@ class Engine:
                 ),
             },
             workers=int(settings.get("workers", 16) or 16),
-            retries=int(settings.get("retries", 5) or 5),
+            retries=max(0, int(settings.get("retries", 5))),
             concurrent_tracks=bool(settings.get("concurrent_tracks", True)),
             max_speed=str(settings.get("max_speed", "") or "").strip() or None,
             # A direct MP3 with an attached picture is reported as video by

@@ -433,7 +433,7 @@ def record_live_stream_group(
                             workers,
                             _should_prefer_curl(plan.state.stream),
                             options.hls_crypto,
-                            live_media_retry_attempts(plan.state.stream, options.retries),
+                            live_media_retry_attempts(plan.state.stream, max(0, options.retries) + 1),
                             max(1, int(options.request_timeout or 30)),
                             _batch_progress_callback(
                                 options,
@@ -649,7 +649,7 @@ def record_live_stream(
                     workers=options.workers,
                     prefer_curl=_should_prefer_curl(stream),
                     hls_crypto=options.hls_crypto,
-                    retries=live_media_retry_attempts(stream, options.retries),
+                    retries=live_media_retry_attempts(stream, max(0, options.retries) + 1),
                     request_timeout=max(1, int(options.request_timeout or 30)),
                     progress=_batch_progress_callback(
                         options,

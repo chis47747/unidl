@@ -246,9 +246,21 @@ _MANAGER_GROUP_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+def report_save_error(app, label: str) -> bool:
+    problem = app.settings_store.problem
+    if not problem:
+        return False
+    app.notify(problem, title=tr("settings.not_saved", label=label), severity="error", timeout=10)
+    return True
+
+
 def is_setting_modified(spec, scope) -> bool:
     """Return True when ``spec`` differs from its default/inherited baseline."""
     picker = getattr(spec, "picker", "") or ""
+    if picker == "notifications_manager":
+        from ..core.notifications import default_notifications_config, load_notifications_config
+
+        return load_notifications_config(scope) != default_notifications_config()
     if picker in {"download_behavior", "interface"}:
         from .settings_group import SETTINGS_GROUPS
 

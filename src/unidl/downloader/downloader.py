@@ -464,6 +464,9 @@ def download_stream(
     gate: Callable[[], None] | None = None,
     diagnostic: Callable[[str], None] | None = None,
 ) -> DownloadResult:
+    # Public options count *retries*. The part, curl and aria2 backends
+    # take a total attempt budget, including the initial request.
+    retries = max(0, retries) + 1
     headers = source_request_headers(stream.extra, headers)
     output_path = _output_path(stream, output_dir, filename)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -593,10 +596,13 @@ def download_stream(
                 request_timeout=request_timeout,
                 gate=gate,
                 assemble_output=assemble_output,
+                check_segments_count=check_segments_count,
             )
         except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
             if not (keep_temp or resume) and temp_root.exists():
                 shutil.rmtree(windows_long_path(temp_root), ignore_errors=True)
+            if isinstance(exc, DownloadCancelled):
+                raise
             raise DownloadError(f"aria2c download failed: {_error_text(exc)}") from exc
         part_paths = [temp_root / f"{index:08d}.part" for index in range(len(urls))]
         size = output_path.stat().st_size if assemble_output and output_path.exists() else _downloaded_part_paths_size(part_paths)
@@ -689,7 +695,7 @@ def download_stream(
         pool_wait = True
         futures = {}
         try:
-            if _should_hedge_segment_downloads(stream, urls, workers):
+            if retries > 1 and _should_hedge_segment_downloads(stream, urls, workers):
                 completed, downloaded_bytes = _download_parts_with_hedging(
                     urls=urls,
                     part_paths=part_paths,
@@ -712,6 +718,10 @@ def download_stream(
                 )
                 pool_wait = False
             else:
+                # Reserve the last attempt for serialized recovery instead of
+                # starting a second retry budget after a parallel failure.
+                serial_recovery = workers > 1 and retries > 1
+                parallel_attempts = retries - int(serial_recovery)
                 for index, segment in enumerate(urls):
                     cached_size = _cached_part_size(part_paths[index], segment)
                     if cached_size is not None:
@@ -732,7 +742,7 @@ def download_stream(
                             segment,
                             part_paths[index],
                             headers,
-                            retries,
+                            parallel_attempts,
                             limiter,
                             hls_crypto,
                             request_timeout,
@@ -747,12 +757,11 @@ def download_stream(
                         size = future.result()
                     except DownloadError as exc:
                         segment = urls[index]
-                        if _should_retry_failed_parallel_part_serially(segment, exc):
+                        if serial_recovery and _should_retry_failed_parallel_part_serially(segment, exc):
                             size = _retry_failed_parallel_part_serially(
                                 segment,
                                 part_paths[index],
                                 headers,
-                                retries,
                                 limiter,
                                 hls_crypto,
                                 request_timeout,
@@ -2440,6 +2449,10 @@ def _cached_part_size(path: Path, segment: SegmentInfo | None = None) -> int | N
 
 
 def _cached_part_is_complete(path: Path, size: int, segment: SegmentInfo | None = None) -> bool:
+    # A stopped aria2 transfer can leave a full-sized sparse file. Do not
+    # reuse it, even when migrating a previous task to a new cache.
+    if path.suffix == ".part" and path.with_suffix(".part.aria2").exists():
+        return False
     if segment and segment.byte_range:
         start, end = segment.byte_range
         if size != end - start + 1:
@@ -2923,7 +2936,6 @@ def _retry_failed_parallel_part_serially(
     segment: SegmentInfo,
     out: Path,
     headers: dict[str, str] | None,
-    retries: int,
     limiter: RateLimiter | None,
     hls_crypto: HlsCrypto | None,
     request_timeout: int,
@@ -2935,7 +2947,6 @@ def _retry_failed_parallel_part_serially(
 ) -> int:
     if progress_bytes:
         progress_bytes.discard_part(str(out))
-    extra_retries = max(2, int(retries or 1))
     _runtime_sleep(_retry_delay(0))
     if gate is not None:
         gate()
@@ -2943,7 +2954,7 @@ def _retry_failed_parallel_part_serially(
         segment,
         out,
         headers,
-        extra_retries,
+        1,
         limiter,
         hls_crypto,
         request_timeout,
@@ -3830,6 +3841,7 @@ def _fetch_bytes(
         while True:
             request_headers = _segment_request_headers(current_segment, base_headers)
             permit = host_limiter.acquire(current_segment.url) if host_limiter else None
+            non_retryable_crypto_error: DownloadError | None = None
             try:
                 data, response = _native_fetch_bytes(current_segment.url, request_headers, request_timeout, limiter)
                 redirect_url = (
@@ -3852,7 +3864,6 @@ def _fetch_bytes(
                 expected_size = _expected_response_size(response)
                 if expected_size is not None and len(data) != expected_size:
                     raise DownloadError(f"Incomplete segment {_segment_label(current_segment)}: got {len(data)} of {expected_size} bytes.", url=current_segment.url)
-                non_retryable_crypto_error: DownloadError | None = None
                 try:
                     output = _apply_hls_crypto(data, current_segment, hls_crypto, headers=request_headers, retries=retries, request_timeout=request_timeout)
                     if permit:
@@ -4370,6 +4381,7 @@ def _download_with_aria2c(
     request_timeout: int = 30,
     gate: Callable[[], None] | None = None,
     assemble_output: bool = True,
+    check_segments_count: bool = True,
 ) -> None:
     executable = shutil.which("aria2c") or shutil.which("aria2")
     if not executable:
@@ -4383,7 +4395,17 @@ def _download_with_aria2c(
     for index, segment in enumerate(segments):
         if gate is not None:
             gate()
-        if _cached_part_size(part_paths[index]) is not None:
+        part = part_paths[index]
+        control = part.with_suffix(".part.aria2")
+        if control.exists():
+            # Restart only the interrupted segment, even on servers without
+            # Range support. Discard the data before its control file.
+            part.unlink(missing_ok=True)
+            control.unlink()
+        if _is_declared_hls_gap_segment(segment):
+            _write_empty_part(part)
+            continue
+        if _cached_part_size(part, segment) is not None:
             continue
         if segment.data is not None or not is_url(segment.url):
             _download_part(segment, part_paths[index], headers, retries, request_timeout=request_timeout)
@@ -4396,13 +4418,16 @@ def _download_with_aria2c(
         input_path.write_text(input_text, encoding="utf-8")
         args = [
             executable,
+            "--no-conf",
             "-c",
+            f"--max-tries={max(1, retries)}",
+            "--retry-wait=1",
             "-x",
-            str(workers),
+            str(max(1, min(workers, 16))),
             "-j",
-            str(workers),
+            str(max(1, workers)),
             "-s",
-            str(workers),
+            str(max(1, min(workers, 16))),
             "--allow-overwrite=true",
             "--auto-file-renaming=false",
             "--file-allocation=none",
@@ -4449,6 +4474,11 @@ def _download_with_aria2c(
 
     if gate is not None:
         gate()
+    if check_segments_count:
+        _check_downloaded_parts_count(part_paths, len(segments))
+    for part, segment in zip(part_paths, segments, strict=True):
+        if not _is_declared_hls_gap_segment(segment) and _cached_part_size(part, segment) is None:
+            raise DownloadError(f"aria2c did not complete segment {_segment_label(segment)}")
     if assemble_output:
         with output_path.open("wb") as output:
             for part, segment in zip(part_paths, segments, strict=True):

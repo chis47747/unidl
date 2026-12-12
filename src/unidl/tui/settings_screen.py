@@ -54,6 +54,7 @@ from .settings_layout import (
     setting_matches_query,
     setting_row,
 )
+from .settings_search import MANAGER_LABELS, SettingHit, find_settings, open_setting_target, setting_index
 from .theme import (
     ACCENT_PRESETS,
     DEFAULT_ACCENT,
@@ -1149,6 +1150,8 @@ class SettingsScreen(Screen):
         self._label_width = 0
         self._focus_key = focus_key
         self._search_key = focus_key
+        self._global_index: list[SettingHit] | None = None
+        self._search_targets: dict[str, tuple[str, str]] = {}
         self._modified_only = False
         self._filter_query = ""
         self._clearing_filter = False
@@ -1252,6 +1255,7 @@ class SettingsScreen(Screen):
         if self._clearing_filter:
             return
         self._filter_query = event.value.strip()
+        self.query_one("#settings-list", OptionList).highlighted = None
         self.rebuild()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -1287,6 +1291,7 @@ class SettingsScreen(Screen):
                 default="Filter settings...",
             )
         self.set_hint("")
+        self._global_index = None
         self.rebuild()
 
     def refresh_after_settings(self) -> None:
@@ -1397,7 +1402,38 @@ class SettingsScreen(Screen):
                 option_list.add_option(Option(self._row_markup(spec, scope)))
                 add_spacer()
 
-        if self.service is None:
+        self._search_targets.clear()
+        if self.service is None and self._filter_query:
+            # Match manager entries too, without constructing service clients.
+            if self._global_index is None:
+                self._global_index = setting_index(self.app, global_only=True)
+            modified = {
+                spec.key for spec in self.globals.specs
+                if spec.visible and is_setting_modified(spec, self.globals)
+            }
+            modified_total = len(modified)
+            hits = find_settings(self._global_index, self._filter_query)
+            self._label_width = label_width(hit.label for hit in hits)
+            for hit in hits:
+                spec = self.globals.spec_by_key.get(hit.key)
+                if hit.target:
+                    if self._modified_only and not self._target_modified(hit.target, spec):
+                        continue
+                    # A search result navigates; Enter and Reset must never
+                    # toggle an underlying boolean from the results list.
+                    self._search_targets[hit.key] = hit.target
+                    spec = Setting(hit.key, hit.label, kind="action")
+                    category = tr(MANAGER_LABELS[hit.target[0]])
+                    value = f"[$dim]{escape_markup(category)} · {escape_markup(hit.key)}[/]"
+                    prompt = setting_row(option_list, hit.label, value, self._label_width, indent=4)
+                elif spec is not None and spec.visible and (not self._modified_only or hit.key in modified):
+                    prompt = self._row_markup(spec, self.globals)
+                else:
+                    continue
+                self._rows.append((spec, self.globals))
+                option_list.add_option(Option(prompt))
+                add_spacer()
+        elif self.service is None:
             # opened from the main screen: application-wide behaviour only
             add_section(tr("settings.section.global"), list(self.globals.specs), self.globals)
         else:
@@ -1496,6 +1532,15 @@ class SettingsScreen(Screen):
         elif settings_rows:
             option_list.highlighted = settings_rows[0]
             option_list.scroll_home(animate=False)
+
+    def _target_modified(self, target: tuple[str, str], spec: Setting | None) -> bool:
+        if target[0] == "notifications":
+            from ..core.notifications import default_notifications_config, load_notifications_config
+
+            prefix, key = target[1].split(":", 1)
+            group = "events" if prefix == "ev" else "channels"
+            return load_notifications_config(self.globals)[group][key] != default_notifications_config()[group][key]
+        return spec is not None and is_setting_modified(spec, self.globals)
 
     def _row_markup(self, spec: Setting, scope: Settings) -> SettingRow:
         if spec.picker in {
@@ -1603,6 +1648,9 @@ class SettingsScreen(Screen):
         if selected is None:
             return
         spec, scope = selected
+        if target := self._search_targets.get(spec.key):
+            open_setting_target(self.app, target, lambda _result: self.rebuild())
+            return
         self._refresh_cookie_setting(spec, scope)
 
         if spec.kind == "bool":

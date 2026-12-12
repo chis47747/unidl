@@ -832,6 +832,8 @@ class StorageManagerScreen(Screen[None]):
         if row.kind == "bool":
             try:
                 self.globals.set(row.key, bool(value))
+                if self.globals.store.problem:
+                    raise OSError(self.globals.store.problem)
             except (OSError, ValueError) as exc:
                 self.notify(
                     tr(
@@ -883,6 +885,8 @@ class StorageManagerScreen(Screen[None]):
                 self.app.config.paths.ensure()
             else:
                 self.globals.set(row.key, text)
+                if self.globals.store.problem:
+                    raise OSError(self.globals.store.problem)
         except (OSError, ValueError) as exc:
             self.notify(
                 tr(

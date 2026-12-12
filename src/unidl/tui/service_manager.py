@@ -30,6 +30,7 @@ from .input import ClipboardInput as Input
 from .settings_layout import (
     bool_value_markup,
     label_width,
+    report_save_error,
     section_header_markup,
     setting_row,
 )
@@ -125,6 +126,7 @@ class _ChapterPolicyScreen(ModalScreen[None]):
             return
         settings = self.scopes[index]
         settings.set("fetch_chapters", not bool(settings.get("fetch_chapters")))
+        report_save_error(self.app, tr("service.chapters.action"))
         self.rebuild()
 
     def action_cancel(self) -> None:
@@ -192,6 +194,7 @@ class _AttachmentPolicyScreen(ModalScreen[None]):
         if 0 <= index < len(self.services):
             settings = self.scopes[index]
             settings.set("fetch_attachments", not bool(settings.get("fetch_attachments")))
+            report_save_error(self.app, tr("service.attachments.action"))
             self.rebuild()
 
     def action_cancel(self) -> None:
@@ -276,6 +279,7 @@ class _BitratePolicyScreen(ModalScreen[None]):
         if 0 <= index <= len(self.services):
             settings = self.globals if index == 0 else self.scopes[index - 1]
             settings.set("fetch_actual_bitrate", not bool(settings.get("fetch_actual_bitrate")))
+            report_save_error(self.app, tr("service.bitrate.action"))
             self.rebuild()
 
     def action_reset(self) -> None:
@@ -283,6 +287,7 @@ class _BitratePolicyScreen(ModalScreen[None]):
         if index is not None and 0 <= index <= len(self.services):
             settings = self.globals if index == 0 else self.scopes[index - 1]
             settings.clear("fetch_actual_bitrate")
+            report_save_error(self.app, tr("service.bitrate.action"))
             self.rebuild()
 
     def action_cancel(self) -> None:
@@ -467,6 +472,8 @@ class _ExportManifestEditor(ModalScreen[None]):
             )
             self.rebuild()
             self.query_one("#service-export-list", OptionList).highlighted = index
+            if report_save_error(self.app, tr("service.export.action")):
+                return
             self.app.notify(
                 tr(
                     "service.export.changed",
@@ -1137,6 +1144,7 @@ class ServicesManagerScreen(Screen[None]):
             def license_done(value) -> None:
                 if value is not None:
                     self.globals.set(spec.key, value)
+                    report_save_error(self.app, setting_label(spec))
                     self.rebuild()
 
             self.app.push_screen(_ChoiceEditor(spec, self.globals.get(spec.key)), license_done)
@@ -1144,6 +1152,9 @@ class ServicesManagerScreen(Screen[None]):
         if ident == "hybrid":
             spec = self.globals.spec_by_key["dolby_vision_hybrid"]
             self.globals.set("dolby_vision_hybrid", not bool(self.globals.get("dolby_vision_hybrid")))
+            if report_save_error(self.app, setting_label(spec)):
+                self.rebuild()
+                return
             self.app.notify(
                 tr("settings.changed", label=setting_label(spec), value=setting_value(spec, self.globals)),
                 timeout=4,
@@ -1159,6 +1170,8 @@ class ServicesManagerScreen(Screen[None]):
                     return
                 source = next((item for item in self._sources if item.service_id == service_id), None)
                 service_catalog.update_registration(self.app.settings_store, service_id, True)
+                if report_save_error(self.app, tr("service.register.action")):
+                    return
                 name = source.name if source else service_id
                 self.app.notify(tr("service.register.done", name=name), title=tr("service.register.title"), timeout=10)
                 self.rebuild()
@@ -1175,6 +1188,8 @@ class ServicesManagerScreen(Screen[None]):
                 if value is None:
                     return
                 service_catalog.update_home(self.app.settings_store, value)
+                if report_save_error(self.app, tr("service.home.action")):
+                    return
                 self.app.set_home_services(value)
                 self.rebuild()
 

@@ -1987,6 +1987,8 @@ class SettingsStore:
         #: delta separate prevents a stale in-memory value from overwriting a
         #: different key another process changed.
         self._dirty: set[tuple[str, str]] = set()
+        # Keep only the scopes touched since the last successful transaction.
+        self._before_edit: dict[str, dict[str, Any]] = {}
         #: keys removed since the last save, so a merge does not resurrect them
         self._removed: set[tuple[str, str]] = set()
         #: empty when the file is healthy; a sentence for the interface when not
@@ -2003,6 +2005,7 @@ class SettingsStore:
         with self._lock:
             self.problem = ""
             self._data = {}
+            self._before_edit.clear()
             self._dirty.clear()
             self._removed.clear()
             if not self.path.exists():
@@ -2063,10 +2066,17 @@ class SettingsStore:
                         atomic_write_text(self.backup_path, previous)
                     atomic_write_text(self.path, text)
             except OSError as exc:
+                # A rejected edit must not be displayed as active or silently
+                # ride along with the next unrelated save.
+                self._data.update(self._before_edit)
+                self._before_edit.clear()
+                self._dirty.clear()
+                self._removed.clear()
                 self.problem = f"could not save settings to {self.path}: {exc}"
                 return
             self.problem = ""
             self._data = merged
+            self._before_edit.clear()
             self._dirty.clear()
             self._removed.clear()
 
@@ -2076,12 +2086,16 @@ class SettingsStore:
 
     def put(self, service_id: str, key: str, value: Any) -> None:
         with self._lock:
+            if service_id not in self._before_edit:
+                self._before_edit[service_id] = self.values_for(service_id)
             self._data.setdefault(service_id, {})[key] = value
             self._dirty.add((service_id, key))
             self._removed.discard((service_id, key))
 
     def clear(self, service_id: str, key: str) -> None:
         with self._lock:
+            if service_id not in self._before_edit:
+                self._before_edit[service_id] = self.values_for(service_id)
             self._data.get(service_id, {}).pop(key, None)
             self._dirty.discard((service_id, key))
             self._removed.add((service_id, key))
@@ -2281,6 +2295,7 @@ class Settings:
         """Store a value. Returns True when the change should reset the session."""
         spec = self.spec_by_key.get(key)
         previous = self.get(key)
+        previous_overrides = self._overrides.copy()
         if key == "license_action":
             self.clear(key, persist=False)
         coerced = spec.coerce(value) if spec else value
@@ -2297,10 +2312,14 @@ class Settings:
         self._store.put(self.service_id, key, coerced)
         if persist:
             self._store.save()
+            if self._store.problem:
+                self._overrides = previous_overrides
+                return False
         return bool(spec and spec.resets_session and coerced != previous)
 
     def clear(self, key: str, *, persist: bool = True) -> None:
         """Remove a service override so an inheriting setting uses its parent."""
+        previous_overrides = self._overrides.copy()
         if key == "license_action":
             self.clear("license_after_tracks", persist=False)
         self._overrides.pop(key, None)
@@ -2310,6 +2329,8 @@ class Settings:
             self._store.clear(legacy_id, key)
         if persist:
             self._store.save()
+            if self._store.problem:
+                self._overrides = previous_overrides
 
     def has_override(self, key: str) -> bool:
         """Whether this scope explicitly chooses a value, including false/empty."""

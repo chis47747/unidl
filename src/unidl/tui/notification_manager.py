@@ -25,7 +25,7 @@ from ..core.notifications import (
 from .bidi import escape_markup
 from .chrome import Chrome, CloseMark, KeyBar, fit_modal_card
 from .input import ClipboardInput as Input
-from .settings_layout import bool_value_markup, label_width, section_header_markup, setting_row
+from .settings_layout import bool_value_markup, label_width, report_save_error, section_header_markup, setting_row
 from .vault_targets import VaultCheckbox
 
 _CHANNEL_FIELDS: dict[str, tuple[tuple[str, str, bool, str], ...]] = {
@@ -351,8 +351,19 @@ class NotificationManagerScreen(Screen[None]):
         self.rebuild()
         self.query_one("#notify-list", OptionList).focus()
 
+    def focus_setting(self, key: str) -> None:
+        if key not in self._row_ids:
+            return
+        options = self.query_one("#notify-list", OptionList)
+        options.highlighted = self._row_ids.index(key)
+        options.scroll_to_highlight()
+        options.focus()
+
     def _save(self) -> None:
-        self._cfg = save_notifications_config(self.app.settings_store, self._cfg)
+        save_notifications_config(self.app.settings_store, self._cfg)
+        # Keep the editable form independent of the persisted nested mapping.
+        self._cfg = load_notifications_config(self.app.settings_store)
+        report_save_error(self.app, tr("notifications.title"))
 
     def rebuild(self) -> None:
         opt_list = self.query_one("#notify-list", OptionList)
