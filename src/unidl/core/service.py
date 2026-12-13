@@ -389,7 +389,8 @@ class Service:
     #: more than one and the service gets its own DRM choice in its own settings,
     #: applying to it alone; declare one and that one is used whatever the
     #: app-wide setting says. Empty means "whatever is set app-wide", which is
-    #: right for the services that only ever see Widevine.
+    #: right for services that rely on the global setting. In the home DRM
+    #: view it means "not declared", not a guarantee of DRM-free content.
     DRM_SYSTEMS: tuple[str, ...] = ()
     #: This service can be signed in with browser cookies. Declare it when the
     #: account state a person needs is carried by cookies - which is most web

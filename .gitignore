@@ -9,6 +9,8 @@ src/unidl/services/*/*.so
 src/unidl/services/*/*.pyd
 src/unidl/downloader/_unidl_crypto*.so
 src/unidl/downloader/_unidl_crypto*.pyd
+binaries/*
+!binaries/.gitkeep
 rust/*/target/
 src/unidl/services/amc/
 dist/

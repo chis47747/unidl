@@ -43,6 +43,7 @@ _CACHED_MODULE: Any | None = None
 _CACHED_LOADED = False
 _CACHED_ERROR: str | None = None
 _CACHED_STATUS: RustCryptoStatus | None = None
+_PROJECT_HOME: Path | None = None
 
 
 class CryptoBackendError(RuntimeError):
@@ -127,11 +128,30 @@ def _abi3_runtime_error() -> str | None:
     return None
 
 
-def user_crypto_install_dir() -> Path:
-    """Return the user-writable directory storing downloaded prebuilt kernels."""
-    override = str(os.environ.get("UNIDL_CRYPTO_DIR") or "").strip()
-    if override:
-        return Path(override).expanduser()
+def configure_crypto_home(project_home: str | Path | None) -> Path:
+    """Register the active UniDL home directory so ``binaries/`` is used for the Rust kernel."""
+    global _PROJECT_HOME
+    if project_home is None or not str(project_home).strip():
+        _PROJECT_HOME = None
+    else:
+        _PROJECT_HOME = Path(project_home).expanduser()
+    return user_crypto_install_dir()
+
+
+def _source_checkout_root() -> Path | None:
+    try:
+        root = Path(__file__).resolve().parents[3]
+    except IndexError:
+        return None
+    if (root / "pyproject.toml").is_file() and (
+        root / "src" / "unidl" / "downloader" / "crypto_backend.py"
+    ).is_file():
+        return root
+    return None
+
+
+def legacy_user_crypto_install_dir() -> Path:
+    """Return the legacy OS user-data directory kept as a read-only compatibility fallback."""
     tag = runtime_crypto_platform() or f"{platform.system().lower()}-{platform.machine().lower()}"
     if os.name == "nt" or platform.system().lower().startswith("win"):
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
@@ -140,6 +160,72 @@ def user_crypto_install_dir() -> Path:
     if xdg:
         return Path(xdg).expanduser() / "unidl" / "crypto" / tag
     return Path.home() / ".local" / "share" / "unidl" / "crypto" / tag
+
+
+def user_crypto_install_dir() -> Path:
+    """Return the user-writable directory storing the optional Rust crypto kernel.
+
+    Defaults to UniDL's own ``binaries/`` directory so auto-installed and
+    manually dropped prebuilt binaries live alongside ``ffmpeg`` and ``mkvmerge``.
+    """
+    override = str(os.environ.get("UNIDL_CRYPTO_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if _PROJECT_HOME is not None and _PROJECT_HOME.exists():
+        return _PROJECT_HOME / "binaries"
+    env_home = str(os.environ.get("UNIDL_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "binaries"
+    checkout = _source_checkout_root()
+    if checkout is not None:
+        return checkout / "binaries"
+    cwd_bin = Path.cwd() / "binaries"
+    if cwd_bin.is_dir():
+        return cwd_bin
+    return Path.home() / ".unidl" / "binaries"
+
+
+def _accepted_extension_filenames() -> tuple[str, ...]:
+    """Return accepted extension filenames in priority order for the current platform."""
+    names: list[str] = [target_extension_filename()]
+    asset = prebuilt_asset_filename()
+    if asset and asset not in names:
+        names.append(asset)
+    if not (os.name == "nt" or platform.system().lower().startswith("win")):
+        plain_so = f"{RUST_EXTENSION_BASENAME}.so"
+        if plain_so not in names:
+            names.append(plain_so)
+    return tuple(names)
+
+
+def crypto_search_directories() -> tuple[Path, ...]:
+    """Return directories searched for the Rust crypto kernel in priority order."""
+    override = str(os.environ.get("UNIDL_CRYPTO_DIR") or "").strip()
+    if override:
+        return (Path(override).expanduser(),)
+    raw: list[Path] = [user_crypto_install_dir()]
+    if _PROJECT_HOME is not None and _PROJECT_HOME.exists():
+        raw.append(_PROJECT_HOME / "binaries")
+    env_home = str(os.environ.get("UNIDL_HOME") or "").strip()
+    if env_home:
+        raw.append(Path(env_home).expanduser() / "binaries")
+    raw.append(Path.cwd() / "binaries")
+    checkout = _source_checkout_root()
+    if checkout is not None:
+        raw.append(checkout / "binaries")
+    raw.append(Path.home() / ".unidl" / "binaries")
+    raw.append(legacy_user_crypto_install_dir())
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for directory in raw:
+        try:
+            key = os.path.normcase(str(directory.resolve()))
+        except OSError:
+            key = os.path.normcase(str(directory.absolute()))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(directory)
+    return tuple(deduped)
 
 
 def rust_crate_dir() -> Path | None:
@@ -157,14 +243,24 @@ def rust_crate_dir() -> Path | None:
 
 
 def compiled_extension_candidates() -> list[Path]:
-    """Return existing native extension artifacts in package and user cache directories."""
+    """Return existing native extension artifacts across UniDL binaries, legacy cache, and package dirs."""
     found: list[Path] = []
+    seen: set[str] = set()
     package_dir = Path(__file__).resolve().parent
-    for directory in (user_crypto_install_dir(), package_dir):
+    accepted = _accepted_extension_filenames()
+    for directory in (*crypto_search_directories(), package_dir):
         if not directory.is_dir():
             continue
-        found.extend(sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.so")))
-        found.extend(sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.pyd")))
+        direct = [directory / name for name in accepted if (directory / name).is_file()]
+        globs = [
+            *sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.so")),
+            *sorted(directory.glob(f"{RUST_EXTENSION_BASENAME}*.pyd")),
+        ]
+        for candidate in (*direct, *globs):
+            key = os.path.normcase(str(candidate))
+            if key not in seen:
+                seen.add(key)
+                found.append(candidate)
     return found
 
 
@@ -195,6 +291,19 @@ def _cargo_cdylib_filename() -> str:
     return f"lib{RUST_EXTENSION_BASENAME}.so"
 
 
+def _find_extension_file() -> Path | None:
+    """Find the highest-priority platform-matching kernel file on disk, activating staged updates."""
+    target_name = target_extension_filename()
+    accepted = _accepted_extension_filenames()
+    for directory in crypto_search_directories():
+        _activate_pending_kernel(directory / target_name)
+        for filename in accepted:
+            candidate = directory / filename
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def _import_extension_module() -> Any:
     abi_err = _abi3_runtime_error()
     if abi_err:
@@ -203,9 +312,8 @@ def _import_extension_module() -> Any:
     fullname = f"{package}.{RUST_EXTENSION_BASENAME}"
     if fullname in sys.modules:
         return sys.modules[fullname]
-    user_ext = user_crypto_install_dir() / target_extension_filename()
-    _activate_pending_kernel(user_ext)
-    if not user_ext.is_file():
+    user_ext = _find_extension_file()
+    if user_ext is None:
         return importlib.import_module(f".{RUST_EXTENSION_BASENAME}", package=package)
     spec = importlib.util.spec_from_file_location(fullname, user_ext)
     if spec is None or spec.loader is None:

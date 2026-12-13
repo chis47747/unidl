@@ -61,6 +61,7 @@ UniDL 会优先查找操作系统的 `PATH`。如果某个命令未在系统 `PA
 - **mkvmerge**：可选。在用户显式选择或可产出更佳 Matroska 封装结果时使用；在可行场景下 FFmpeg 会作为回退方案。
 - **MP4Box**（GPAC）：可选。选择 MP4Box 封装或输出立体 3D 点播内容时使用。
 - **dovi_tool**：可选。用于 Dolby Vision + HDR10 混合输出（含自动 L5 黑边裁切与 L6 亮度元数据写入）以及 HDR10+ 转 DV Profile 8.1 生成。
+- **Rust 加密加速内核（`_unidl_crypto`）**：可选。用于加速 CENC/CBCS、BBTS 与 ChinaDRM 解密。可在 **就绪检查 → 安装工具** 中自动下载安装，也可从 GitHub Releases 手动下载对应平台文件（如 `unidl_crypto-windows-amd64.pyd`、`unidl_crypto-macos-arm64.abi3.so`、`unidl_crypto-linux-x86_64.abi3.so`）**直接放入 `binaries/` 目录即可（无需改名**，改名为 `_unidl_crypto.pyd` / `_unidl_crypto.abi3.so` 同样支持）。
 - **hdr10plus_tool**：可选。仅在开启 `generate_dv_from_hdr10p` 时用于提取 HDR10+ 动态元数据并合成为 Dolby Vision Profile 8.1。
 - **shaka-packager**：可选。供相关封装/解密流程或声明依赖的服务使用。
 - **aria2c**：可选。仅在用户选择该分段下载后端时使用。

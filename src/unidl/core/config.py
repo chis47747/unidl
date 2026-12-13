@@ -482,6 +482,9 @@ class Config:
         self._in_memory_only = bool(data) and source is None and missing_config is None
         self.paths = self._read_paths()
         configure_binary_path(self.paths.home)
+        from ..downloader.crypto_backend import configure_crypto_home
+
+        configure_crypto_home(self.paths.home)
         self._devices = self._read_devices()
         #: chosen in the UI rather than written in the file. The YAML stays the
         #: "set it once" surface; this is the "flipped while browsing" surface,

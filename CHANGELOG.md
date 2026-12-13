@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.8.8] - 2026-12-13
+
+### Home and service views
+
+- Added a DRM view on Home (`ctrl+g` / `v`) that groups platforms by declared DRM system (such as Widevine, PlayReady, or FairPlay) without changing the active DRM or CDM.
+- Displayed multi-DRM services under each matching section with a single shared jump number and kept pinned services visible alongside DRM groups.
+- Shaped Home section headings for right-to-left locales and scrolled number jumps to the first matching entry.
+
+### Rust crypto kernel and setup
+
+- Moved the default `_unidl_crypto` install and lookup folder to UniDL's `binaries/` directory alongside `ffmpeg`, `mkvmerge`, and `dovi_tool`.
+- Supported dropping unrenamed prebuilt platform files (such as `unidl_crypto-windows-amd64.pyd` or `unidl_crypto-macos-arm64.abi3.so`) directly into `binaries/`, while keeping legacy OS user-data directories as a fallback.
+- Updated Readiness hints and requirements documentation with the `binaries/` manual drop-in path.
+
 ## [2.8.7] - 2026-12-12
 
 ### Settings

@@ -58,7 +58,15 @@ from .input import ClipboardInput as Input
 #: worth caring about costs no columns compared to leaving the tag out.
 CELL_WIDTH = 28
 MAX_COLUMNS = 6
-SERVICE_VIEWS = ("alphabetical", "country", "type")
+SERVICE_VIEWS = ("alphabetical", "country", "type", "drm")
+# These labels are also used when a service declares a system that isn't
+# registered as a global CDM option in this build.
+_DRM_GROUP_LABELS = {
+    "widevine": "Widevine (WV)",
+    "playready": "PlayReady (PR)",
+    "fairplay": "FairPlay (FPS)",
+    "nagra": "Nagra PRM",
+}
 
 # ``GEOFENCE`` is stored as ISO-3166-1 alpha-2 codes in service declarations.
 # The short code keeps grouping deterministic; the readable name makes the
@@ -259,7 +267,7 @@ class HomeScreen(Screen):
             groups = self._groups_for_view(list(self.app.home_services))
             for head, (title, note, _group) in zip(self._heads, groups, strict=False):
                 if head is not None:
-                    head.update(f"[$muted]{title.upper()}[/]  [$dim]{note}[/]")
+                    head.update(f"[$muted]{visual_markup(title.upper())}[/]  [$dim]{note}[/]")
         self.refresh_env()
         self._render_setup_note()
         found = self.query("#filter")
@@ -753,7 +761,7 @@ class HomeScreen(Screen):
         chip.tooltip = plain
 
     async def action_cycle_service_view(self) -> None:
-        """Cycle the home list between name, country and media-type groupings."""
+        """Cycle the home list between name, country, media type and DRM."""
         current = self._service_view()
         view = SERVICE_VIEWS[(SERVICE_VIEWS.index(current) + 1) % len(SERVICE_VIEWS)]
         self.app.globals.set("service_list_view", view)
@@ -920,7 +928,6 @@ class HomeScreen(Screen):
         self._sections = []
         self._heads = []
         self._grids = []
-        self._numbered = {}
         self._columns = self._column_count()
 
         services = list(self.app.home_services)
@@ -932,14 +939,18 @@ class HomeScreen(Screen):
         groups = self._groups_for_view(services)
         show_group_heading = self._service_view() != "alphabetical" or len(groups) > 1
 
-        number = 1
+        # A DRM view may show the same service in several sections (and in
+        # Pinned). Assign one address to the service, not to each cell.
+        unique_services = dict.fromkeys(service for _, _, group in groups for service in group)
+        numbers = {service: number for number, service in enumerate(unique_services, start=1)}
+        self._numbered = {number: service for service, number in numbers.items()}
         for title, note, group in groups:
-            number = self._add_section(
+            self._add_section(
                 area,
                 title,
                 note,
                 group,
-                number,
+                numbers,
                 show_heading=show_group_heading,
             )
 
@@ -975,8 +986,9 @@ class HomeScreen(Screen):
             by_id = {service.ID: service for service in services}
             pinned_list = [by_id[sid] for sid in pinned_ids if sid in by_id]
             if pinned_list:
-                pinned_set = {service.ID for service in pinned_list}
-                services = [service for service in services if service.ID not in pinned_set]
+                if view != "drm":
+                    pinned_set = {service.ID for service in pinned_list}
+                    services = [service for service in services if service.ID not in pinned_set]
                 pinned_section.append(
                     (
                         f"★ {tr('home.section.pinned', default='Pinned')}",
@@ -998,6 +1010,9 @@ class HomeScreen(Screen):
                 else []
             )
             return [*pinned_section, *base]
+
+        if view == "drm":
+            return [*pinned_section, *self._drm_groups(alphabetical(services))]
 
         buckets: dict[str, list[type[Service]]] = {}
         for service in services:
@@ -1045,6 +1060,36 @@ class HomeScreen(Screen):
             ],
         ]
 
+    @staticmethod
+    def _drm_groups(
+        services: list[type[Service]],
+    ) -> list[tuple[str, str, list[type[Service]]]]:
+        """Group by declared capability, independent of the active DRM or CDM."""
+        buckets: dict[str, list[type[Service]]] = {}
+        for service in services:
+            declared = dict.fromkeys(
+                system.strip().lower()
+                for system in service.DRM_SYSTEMS
+                if isinstance(system, str) and system.strip()
+            )
+            for system in declared or ("",):
+                buckets.setdefault(system, []).append(service)
+
+        registered = {system.id: system.label for system in drm_registry.all_systems()}
+        order = [system for system in registered if system in buckets]
+        order.extend(sorted(system for system in buckets if system and system not in registered))
+        if "" in buckets:
+            order.append("")
+        groups = []
+        for system in order:
+            label = (
+                _DRM_GROUP_LABELS.get(system, registered.get(system, system))
+                if system else tr("home.drm.undeclared")
+            )
+            group = buckets[system]
+            groups.append((label, tr("home.count_available", count=len(group)), group))
+        return groups
+
     def action_toggle_pin_service(self) -> None:
         """Pin or unpin the currently highlighted service on the classic grid."""
         if not self.USES_SERVICE_GRID or not self._visible:
@@ -1089,16 +1134,16 @@ class HomeScreen(Screen):
         title: str,
         note: str,
         services: list[type[Service]],
-        start: int,
+        numbers: dict[type[Service], int],
         *,
         show_heading: bool = True,
-    ) -> int:
+    ) -> None:
         if not services:
-            return start
+            return
         head: Static | None = None
         if show_heading:
             head = Static(
-                f"[$muted]{title.upper()}[/]  [$dim]{note}[/]", classes="section-head"
+                f"[$muted]{visual_markup(title.upper())}[/]  [$dim]{note}[/]", classes="section-head"
             )
             area.mount(head)
 
@@ -1106,18 +1151,15 @@ class HomeScreen(Screen):
         area.mount(grid)
         grid.styles.grid_size_columns = self._columns
 
-        cells: list[ServiceCell] = []
-        number = start
-        for service in services:
-            self._numbered[number] = service
-            cells.append(ServiceCell(service, self._label(service, number), index=len(cells)))
-            number += 1
+        cells = [
+            ServiceCell(service, self._label(service, numbers[service]), index=index)
+            for index, service in enumerate(services)
+        ]
         grid.mount_all(cells)
 
         self._sections.append(cells)
         self._heads.append(head)
         self._grids.append(grid)
-        return number
 
     def rebuild(self, needle: str | None = None) -> None:
         """Re-apply the filter, or rebuild the grid when home services changed."""
@@ -1367,13 +1409,17 @@ class HomeScreen(Screen):
 
     def _highlight_number(self, number: int) -> None:
         wanted = self._numbered.get(number)
+        first: ServiceCell | None = None
         for cells in self._sections:
             for cell in cells:
                 if wanted is not None and cell.service is wanted:
                     cell.add_class("targeted")
-                    cell.scroll_visible(animate=False)
+                    if first is None:
+                        first = cell
                 else:
                     cell.remove_class("targeted")
+        if first is not None:
+            first.scroll_visible(animate=False)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()

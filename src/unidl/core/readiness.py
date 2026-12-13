@@ -376,7 +376,10 @@ def _rust_crypto_items(*, fresh: bool = False) -> list[Item]:
     else:
         detail = "not installed"
     if status.prebuilt_asset is not None:
-        hint = "Press i (or click Install tools) to download verified _unidl_crypto from GitHub Releases"
+        hint = (
+            f"Press i (or click Install tools) to download verified {status.prebuilt_asset}, "
+            "or drop it into binaries/"
+        )
     elif status.can_build:
         hint = "Press i (or click Install tools) to build _unidl_crypto via Cargo"
     else:

@@ -1102,11 +1102,13 @@ GLOBAL_SETTINGS: list[Setting] = [
             ("alphabetical", "Alphabetical"),
             ("country", "By country"),
             ("type", "By media type"),
+            ("drm", "By DRM system"),
         ],
         "alphabetical",
         "How the home screen groups services. Country uses the first declared "
         "GEOFENCE code as the primary market; empty GEOFENCE means International. "
-        "Media type is declared by each service and may be audio, video or both.",
+        "Media type is declared by each service and may be audio, video or both. "
+        "DRM groups use each service's declared support, not the active DRM or CDM.",
         visible=False,
     ),
     Setting(

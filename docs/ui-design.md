@@ -20,12 +20,16 @@ one question.
 | 4 | Delivery | download it, or show the command | `tui/download_screen.py:DownloadScreen` |
 
 The Home platform list can be cycled with `ctrl+g`, `v`, or the `view` control
-at the far right of the `SERVICES … available` heading. It has three
-deterministic views: A–Z, country, and media type. Country is metadata, not a
+at the far right of the `SERVICES … available` heading. It has four
+views: A–Z, country, media type, and DRM. Country is metadata, not a
 live location check: a service's first `GEOFENCE` code is its primary market and
 an empty declaration is International. Media type is declared by the service as
 audio, video, or both; the combined value gets its own “Audio + video” section
 so a platform that supports both modes is not hidden from either audience.
+The DRM view groups services by their declared support (such as Widevine,
+PlayReady, or FairPlay) without changing the active DRM or CDM. A service
+that supports multiple systems appears in each matching section with the
+same number. “No DRM declared” does not mean all its content is DRM-free.
 Recently opened services appear in a compact **Recently used** bar (up to five
 entries) above the grid when the filter is empty. Filtering, keyboard navigation
 and numeric addresses continue to work in every view. The status line is

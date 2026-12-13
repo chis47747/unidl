@@ -78,6 +78,13 @@ the normal `.exe`/`.cmd` extension.
 - **dovi_tool** is optional and is used for Dolby Vision + HDR10 hybrid output
   (including automatic L5 active-area crop and L6 luminance metadata) and
   HDR10+-to-DV Profile 8.1 generation.
+- **Rust crypto (`_unidl_crypto`)** is optional and accelerates CENC/CBCS,
+  BBTS, and ChinaDRM decryption. Install it automatically via **Readiness →
+  Install tools**, or manually drop the prebuilt platform file from GitHub
+  Releases (e.g. `unidl_crypto-windows-amd64.pyd`,
+  `unidl_crypto-macos-arm64.abi3.so`, or `unidl_crypto-linux-x86_64.abi3.so`)
+  directly into `binaries/` — no renaming is required (`_unidl_crypto.pyd` /
+  `_unidl_crypto.abi3.so` also works).
 - **hdr10plus_tool** is optional and is only needed when `generate_dv_from_hdr10p`
   is enabled to extract HDR10+ dynamic metadata into Dolby Vision Profile 8.1.
 - **shaka-packager** is optional for packaging/decryption paths or services that
