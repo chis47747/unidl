@@ -42,6 +42,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -244,6 +245,20 @@ class RemoteCdmConfig:
             else f"L{self.security_level}"
         )
 
+    @property
+    def display_level(self) -> str:
+        """Picker-facing level badge separating Widevine Chrome L3 from standard L3."""
+        base = self.level
+        if self.system == WIDEVINE and base == "L3":
+            sch = re.sub(r"[^a-z0-9]", "", str(self.scheme or "").strip().lower())
+            if sch in {"chromecdm", "chromel3", "chrome"} or (
+                not sch and "chrome" in (self.device_name or self.name).lower()
+            ):
+                return "Chrome L3"
+            if sch in {"l3", "androidl3", "android"}:
+                return "Android L3"
+        return base
+
     def line(self) -> str:
         identity = self.resolved_scheme if self.is_keyxtractor else (self.device_name or "?")
         bits = [identity, self.level or "?", self.host or "?"]
@@ -387,6 +402,7 @@ def parse_entry(entry: dict[str, Any]) -> RemoteCdmConfig | None:
         ).strip(),
         timeout=float(data.get("timeout") or 30.0),
         enabled=_bool(data.get("enabled"), True),
+        scheme=str(data.get("scheme") or "").strip(),
     )
 
 
@@ -414,7 +430,7 @@ class RemoteCdm:
     do with it.
     """
 
-    def __init__(self, config: RemoteCdmConfig, log=None):
+    def __init__(self, config: RemoteCdmConfig, log=None, *, service: str | None = None):
         if not config.usable:
             if config.is_keyxtractor:
                 raise CdmError(
@@ -427,6 +443,8 @@ class RemoteCdm:
         self.log = log or (lambda _message: None)
         self.session_id: str = ""
         self.http = NetworkSession()
+        if config.name.startswith("unidl:"):
+            self.http.trust_env = False
         self._service_certificate: str = config.service_certificate
         self._kx_challenge_b64: str = ""
         self._kx_init_data: str = ""
@@ -438,9 +456,11 @@ class RemoteCdm:
             )
         else:
             self.base = f"{config.host.rstrip('/')}/{config.device_name}"
-            self.http.headers.update(
-                {"Content-Type": "application/json", "X-Secret-Key": config.secret}
-            )
+            headers = {"Content-Type": "application/json", "X-Secret-Key": config.secret}
+            clean_service = re.sub(r"[^a-zA-Z0-9._-]", "", str(service or "").strip())[:64]
+            if config.name.startswith("unidl:") and clean_service:
+                headers["X-UniDL-Service"] = clean_service
+            self.http.headers.update(headers)
 
     # ----------------------------------------------------------- lifecycle
     def __enter__(self) -> RemoteCdm:
@@ -735,25 +755,65 @@ class RemoteCdm:
                 raise
         raise CdmError(f"remote CDM {self.config.name}: no endpoint answered for {what} ({last})")
 
+    @staticmethod
+    def _origin_key(url: str) -> tuple[str, str, int]:
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return scheme, host, port
+
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         url = f"{self.base}/{path}"
         is_keyxtractor = self.config.is_keyxtractor
-        if is_keyxtractor:
-            kwargs["allow_redirects"] = False
+        disallow_all_redirects = is_keyxtractor or self.config.name.startswith("unidl:")
+        req_kwargs = {**kwargs, "allow_redirects": False}
 
         def clean(value: str) -> str:
             if not is_keyxtractor:
                 return value
             return redact(value.replace(self.config.secret, MASK) if self.config.secret else value)
 
-        try:
-            response = self.http.request(method, url, timeout=self.config.timeout, **kwargs)
-        except requests.RequestException as exc:
-            if is_keyxtractor:
-                raise CdmError(f"remote CDM {self.config.name}: could not reach {path} ({clean(str(exc))})") from None
-            raise CdmError(f"remote CDM {self.config.name}: could not reach {url} ({exc})") from exc
-        if is_keyxtractor and 300 <= response.status_code < 400:
-            raise CdmError(f"remote CDM {self.config.name}: {path} returned a redirect ({response.status_code})")
+        current_url = url
+        response = None
+        for _hop in range(3):
+            try:
+                response = self.http.request(
+                    method, current_url, timeout=self.config.timeout, **req_kwargs
+                )
+            except requests.RequestException as exc:
+                if is_keyxtractor:
+                    raise CdmError(
+                        f"remote CDM {self.config.name}: could not reach {path} ({clean(str(exc))})"
+                    ) from None
+                raise CdmError(
+                    f"remote CDM {self.config.name}: could not reach {current_url} ({exc})"
+                ) from exc
+            if not (300 <= response.status_code < 400):
+                break
+            headers = getattr(response, "headers", None) or {}
+            location = str(headers.get("Location") or headers.get("location") or "").strip()
+            if disallow_all_redirects or not location or _hop >= 2:
+                raise CdmError(
+                    f"remote CDM {self.config.name}: {path} returned a redirect "
+                    f"({response.status_code}); refused to protect credentials"
+                )
+            target = urljoin(current_url, location)
+            orig_scheme, orig_host, orig_port = self._origin_key(current_url)
+            tgt_scheme, tgt_host, tgt_port = self._origin_key(target)
+            if (
+                tgt_scheme not in {"http", "https"}
+                or (orig_scheme == "https" and tgt_scheme != "https")
+                or tgt_host != orig_host
+                or tgt_port != orig_port
+                or (method.lower() != "get" and response.status_code not in {307, 308})
+            ):
+                raise CdmError(
+                    f"remote CDM {self.config.name}: {path} refused cross-origin or downgrade "
+                    f"redirect ({response.status_code}) to protect credentials"
+                )
+            current_url = target
+        assert response is not None
         try:
             payload = response.json()
         except ValueError as exc:
@@ -903,7 +963,7 @@ def widevine_keys(
             required_kids=required_kids,
             log=log,
         )
-    with RemoteCdm(config, log=log) as cdm:
+    with RemoteCdm(config, log=log, service=service) as cdm:
         cdm.set_service_certificate(certificate)
         challenge = cdm.challenge(init_data, privacy_mode=bool(certificate))
         response = transport(challenge)
@@ -934,7 +994,7 @@ def playready_keys(
             required_kids=required_kids,
             log=log,
         )
-    with RemoteCdm(config, log=log) as cdm:
+    with RemoteCdm(config, log=log, service=service) as cdm:
         challenge = cdm.challenge(init_data)
         response = transport(challenge.decode("utf-8", "ignore"))
         if not response:

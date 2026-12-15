@@ -13,6 +13,7 @@ from ..core.settings import TRACK_SETTINGS
 MANAGER_LABELS = {
     "services": "settings.services.title", "storage": "storage.title",
     "justwatch": "justwatch.title", "proxy": "proxy.title", "resources": "resource.title",
+    "remote_unidl": "remote_unidl.title",
     "download_behavior": "settings.group.download", "interface": "settings.group.interface",
     "vault_policy": "resource.policy.title", "notifications": "notifications.title",
 }
@@ -102,6 +103,15 @@ def setting_index(app, *, global_only: bool = False) -> list[SettingHit]:
 
     for key, label_id, _widget in VAULT_POLICY_FIELDS:
         manager_hit(key, label_id, tr("resource.policy.help"), ("vault_policy", key))
+
+    for key, label_id, tab, extra_names in (
+        ("remote_unidl_overview", "remote_unidl.tab.overview", "overview", ("Remote UniDL Overview", "Account", "Quota")),
+        ("remote_unidl_cdm", "remote_unidl.tab.cdm", "cdm", ("Remote UniDL CDM", "Chrome L3", "PlayReady SL2000", "PlayReady SL3000")),
+        ("remote_unidl_vaults", "remote_unidl.tab.vaults", "vaults", ("Remote UniDL Vaults", "Cloud Vault")),
+        ("remote_unidl_services", "remote_unidl.tab.services", "services", ("Remote UniDL Services",)),
+        ("remote_unidl_keys", "remote_unidl.tab.keys", "keys", ("Remote UniDL API Keys", "API Key", "Endpoint")),
+    ):
+        manager_hit(key, label_id, tr("setting.remote_unidl_manager.help"), ("remote_unidl", tab), *extra_names)
 
     for group, (_title, _help, keys) in SETTINGS_GROUPS.items():
         for key in keys:
@@ -195,6 +205,10 @@ def open_setting_target(app, target: tuple[str, str], on_dismiss=None) -> None:
         from .resource_manager import VaultPolicyScreen
 
         screen = VaultPolicyScreen(app.globals)
+    elif manager == "remote_unidl":
+        from .remote_unidl_screen import RemoteUniDLScreen
+
+        screen = RemoteUniDLScreen(initial_tab=key)
     else:
         from .resource_manager import ResourceManagerScreen
 

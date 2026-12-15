@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.9.0] - 2026-12-15
+
+### Remote UniDL
+
+- Added a Remote UniDL manager in Settings with multiple API-key profiles, server verification, active key selection, and quota indicators.
+- Added controls for remote CDM tiers, vault lookup priority, local backfill, and opt-in key submission.
+- Distinguished Chrome L3 and Android L3 in the CDM picker when the device exposes its scheme.
+
+### Credentials and logs
+
+- Blocked credential-bearing redirects for Remote UniDL and API vaults, and restricted redirects for standard remote CDMs.
+- Made shared log reports redact credentials and sensitive URLs, and required confirmation before copying the original log.
+
+### Rust crypto kernel
+
+- Included the optional Rust 0.1.1 kernel for macOS, Linux, and Windows on x86-64 and ARM64, with SHA-256 checksums, in the GitHub Release.
+
 ## [2.8.9] - 2026-12-15
 
 ### Home and setup

@@ -757,12 +757,13 @@ class Config:
     # ---------------------------------------------------------- remote cdm
     @property
     def remote_cdms(self) -> list[Any]:
-        """Every CDM that lives on a server, from the ``remote_cdm`` section.
+        """Every CDM that lives on a server, from ``remote_cdm`` plus active ``remote_unidl``.
 
         Parsed on each call rather than cached: the list is short, and a config
         reloaded while the app is open should take effect the same way a changed
         device path does.
         """
+        from .remote_unidl import build_runtime_cdm_entries
         from .remotecdm import parse_entry
 
         entries = self.raw.get("remote_cdm") or self.raw.get("remote_cdms") or []
@@ -770,11 +771,36 @@ class Config:
             # a mapping of name -> settings is the other way people write this
             entries = [dict(value, name=key) for key, value in entries.items()]
         found = []
+        seen: set[str] = set()
         for entry in entries:
             parsed = parse_entry(entry)
             if parsed is not None:
                 found.append(parsed)
+                seen.add(parsed.name.casefold())
+        for entry in build_runtime_cdm_entries(self.remote_unidl_config()):
+            parsed = parse_entry(entry)
+            if parsed is not None and parsed.name.casefold() not in seen:
+                found.append(parsed)
+                seen.add(parsed.name.casefold())
         return found
+
+    def remote_unidl_config(self) -> Any:
+        """Parsed dedicated ``remote_unidl`` section (independent of custom remotes)."""
+        from .remote_unidl import load_remote_unidl
+
+        return load_remote_unidl(self.raw)
+
+    def save_remote_unidl(self, cfg: Any) -> Path:
+        """Persist the dedicated ``remote_unidl`` section into ``unidl.yaml``."""
+        from .remote_unidl import serialize_remote_unidl
+
+        return self.save_managed_section("remote_unidl", serialize_remote_unidl(cfg))
+
+    def remote_unidl_vault_spec(self) -> dict[str, Any] | None:
+        """Synthesized dedicated Remote UniDL vault spec when active and enabled."""
+        from .remote_unidl import build_runtime_vault_spec
+
+        return build_runtime_vault_spec(self.remote_unidl_config())
 
     def remote_cdm(self, name: str, *, include_disabled: bool = False) -> Any | None:
         """One enabled remote CDM by name (or any entry for the manager)."""

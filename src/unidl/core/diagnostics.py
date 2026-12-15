@@ -24,6 +24,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
+from .redact import mask_api_keys
+
 try:  # Optional service client; only hook it when the dependency is installed.
     import httpx as _httpx
 except Exception:  # pragma: no cover - minimal installations do not ship httpx
@@ -115,6 +117,7 @@ def _redact_value(value: Any, *, key: str = "") -> Any:
     if isinstance(value, (list, tuple)):
         return [_redact_value(item, key=key) for item in value]
     if isinstance(value, str):
+        value = mask_api_keys(value)
         # Catch bearer/JWT-like values even when a service put them in a free-form
         # error string rather than a JSON field.
         value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", value)

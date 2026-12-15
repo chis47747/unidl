@@ -720,6 +720,7 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
                         use_local=False,
                         use_remote=remote_enabled,
                         remote_names=targets,
+                        include_managed=False,
                         title=title or None,
                         source="manual",
                         origin="tui",

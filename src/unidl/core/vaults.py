@@ -145,13 +145,26 @@ class ApiVault:
         no_push: bool = False,
         timeout: float = 15.0,
         enabled: bool = True,
+        *,
+        no_pull: bool = False,
+        always_active: bool = False,
+        priority: str = "after_local",
+        backfill_local: bool = True,
+        managed_by: str = "",
     ):
         self.uri = str(uri or "").rstrip("/")
         self.name = name
         self.no_push = no_push
+        self.no_pull = no_pull
+        self.always_active = always_active
+        self.priority = priority
+        self.backfill_local = backfill_local
+        self.managed_by = managed_by
         self.enabled = enabled
         self.timeout = timeout
         self.session = NetworkSession()
+        if always_active:
+            self.session.trust_env = False
         self.session.headers.update({"Accept": "application/json", "User-Agent": "unidl"})
         if token:
             self.session.headers["Authorization"] = f"Bearer {token}"
@@ -191,7 +204,13 @@ class ApiVault:
         return added
 
     def _call(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
-        response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+        response = self.session.request(
+            method, url, timeout=self.timeout, allow_redirects=False, **kwargs
+        )
+        if 300 <= response.status_code < 400:
+            raise VaultError(
+                f"{self.name}: refused redirect ({response.status_code}) to protect credentials"
+            )
         if response.status_code >= 400:
             raise VaultError(f"{self.name}: HTTP {response.status_code}")
         try:
@@ -1039,6 +1058,18 @@ class Vaults:
         wanted = {str(name).strip().casefold() for name in names if str(name).strip()}
         return [vault for vault in available if vault.name.casefold() in wanted]
 
+    def has_managed_vault(self, *, for_read: bool = False, for_write: bool = False) -> bool:
+        """Return True when an always-active managed remote vault (e.g. Remote UniDL) is ready."""
+        for vault in self.remote:
+            if not (getattr(vault, "always_active", False) and getattr(vault, "enabled", True)):
+                continue
+            if for_read and getattr(vault, "no_pull", False):
+                continue
+            if for_write and getattr(vault, "no_push", False):
+                continue
+            return True
+        return False
+
     def enabled(
         self,
         *,
@@ -1046,6 +1077,7 @@ class Vaults:
         use_remote: bool = True,
         local_names: Iterable[str] | None = None,
         remote_names: Iterable[str] | None = None,
+        include_managed: bool = True,
     ) -> list[Vault]:
         """The vaults in play, **local first**.
 
@@ -1055,11 +1087,29 @@ class Vaults:
         ids the local store did not have. A config that lists a remote vault first
         does not get to make every lookup a round trip.
         """
+        managed = (
+            [
+                vault
+                for vault in self.remote
+                if getattr(vault, "always_active", False) and getattr(vault, "enabled", True)
+            ]
+            if include_managed
+            else []
+        )
+        user_remote = [vault for vault in self.remote if not getattr(vault, "always_active", False)]
+
+        before_local = [v for v in managed if getattr(v, "priority", "after_local") == "before_local"]
+        after_local = [v for v in managed if getattr(v, "priority", "after_local") == "after_local"]
+        fallback = [v for v in managed if getattr(v, "priority", "after_local") == "fallback"]
+
         chosen: list[Vault] = []
+        chosen += before_local
         if use_local:
             chosen += self._selected(self.local, local_names)
+        chosen += after_local
         if use_remote:
-            chosen += self._selected(self.remote, remote_names)
+            chosen += self._selected(user_remote, remote_names)
+        chosen += fallback
         return chosen
 
     def get_keys(
@@ -1095,6 +1145,8 @@ class Vaults:
         found: dict[str, str] = {}
         from_remote: dict[str, str] = {}
         for vault in vaults:
+            if getattr(vault, "no_pull", False):
+                continue
             missing = [kid for kid in wanted if kid not in found]
             if not missing:
                 break
@@ -1112,7 +1164,7 @@ class Vaults:
             found.update(fresh)
             if sources is not None:
                 sources.update({kid: vault for kid in fresh})
-            if fresh and vault.remote:
+            if fresh and vault.remote and getattr(vault, "backfill_local", True):
                 from_remote.update(fresh)
             matched = sum(kid in fresh for kid in missing)
             if not matched:
@@ -1131,6 +1183,8 @@ class Vaults:
         """Yield alternatives without caching or writing any unverified answer."""
         for vault in self.enabled(use_local=use_local, use_remote=use_remote,
                                   local_names=local_names, remote_names=remote_names):
+            if getattr(vault, "no_pull", False):
+                continue
             if vault.remote and vault.name in (skip_remote or set()):
                 continue
             try:
@@ -1331,6 +1385,7 @@ class Vaults:
         use_remote: bool = True,
         local_names: Iterable[str] | None = None,
         remote_names: Iterable[str] | None = None,
+        include_managed: bool = True,
         **meta: Any,
     ) -> int:
         """Push to every enabled vault that takes writes. Returns the local count.
@@ -1351,6 +1406,7 @@ class Vaults:
             use_remote=use_remote,
             local_names=local_names,
             remote_names=remote_names,
+            include_managed=include_managed,
             **meta,
         )
         local = [report.added for report in reports if not report.remote and not report.error]
@@ -1366,6 +1422,7 @@ class Vaults:
         use_remote: bool = True,
         local_names: Iterable[str] | None = None,
         remote_names: Iterable[str] | None = None,
+        include_managed: bool = True,
         **meta: Any,
     ) -> list[VaultWriteResult]:
         """Push a batch and retain each destination's result for the TUI.
@@ -1382,6 +1439,7 @@ class Vaults:
             use_remote=use_remote,
             local_names=local_names,
             remote_names=remote_names,
+            include_managed=include_managed,
         ):
             if vault.no_push:
                 reports.append(VaultWriteResult(vault.name, vault.remote, skipped="read only"))
@@ -1421,7 +1479,9 @@ def build(config, local: KeyVault | None = None, log: LineSink | None = None) ->
     sink: LineSink = log or (lambda _line: None)
     definitions = _vault_definitions(config)
     if definitions and definitions[0][0] is None:
-        return Vaults([LocalVault(local or KeyVault(config.paths.keys_db), name="local")], log=sink)
+        built = [LocalVault(local or KeyVault(config.paths.keys_db), name="local")]
+        _append_remote_unidl_vault(built, config, sink)
+        return Vaults(built, log=sink)
 
     built: list[Vault] = []
     local_consumed = False
@@ -1501,7 +1561,35 @@ def build(config, local: KeyVault | None = None, log: LineSink | None = None) ->
             sink(f"vault {name}: could not be set up ({exc})")
     if not built:
         built = [LocalVault(local or KeyVault(config.paths.keys_db))]
+    _append_remote_unidl_vault(built, config, sink)
     return Vaults(built, log=sink)
+
+
+def _append_remote_unidl_vault(built: list[Vault], config, sink: LineSink) -> None:
+    getter = getattr(config, "remote_unidl_vault_spec", None)
+    if not callable(getter):
+        return
+    spec = getter()
+    if not isinstance(spec, dict):
+        return
+    try:
+        built.append(
+            ApiVault(
+                uri=str(spec.get("uri") or ""),
+                token=str(spec.get("token") or ""),
+                name=str(spec.get("name") or "remote_unidl"),
+                no_push=bool(spec.get("no_push", False)),
+                timeout=_vault_timeout(spec),
+                enabled=bool(spec.get("enabled", True)),
+                no_pull=bool(spec.get("no_pull", False)),
+                always_active=bool(spec.get("always_active", True)),
+                priority=str(spec.get("priority") or "after_local"),
+                backfill_local=bool(spec.get("backfill_local", True)),
+                managed_by=str(spec.get("managed_by") or "remote_unidl"),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        sink(f"vault remote_unidl: could not be set up ({exc})")
 
 
 __all__ = [

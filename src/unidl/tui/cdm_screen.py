@@ -253,6 +253,7 @@ class CdmScreen(Screen[str | None]):
                 needle,
                 device.name,
                 device.level,
+                device.display_level,
                 device.problem,
                 device.where,
             )
@@ -331,7 +332,8 @@ class CdmScreen(Screen[str | None]):
         if device.problem:
             level = f"[$warn]{tr('cdm.unusable')}[/]"
         else:
-            level = f"[$muted]{device.level}[/]" if device.level else ""
+            badge = device.display_level
+            level = f"[$muted]{badge}[/]" if badge else ""
         # where it came from matters: two devices can share a stem, and a remote
         # CDM is worth telling apart from a file at a glance
         where = _esc(

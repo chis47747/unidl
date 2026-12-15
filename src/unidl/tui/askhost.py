@@ -29,7 +29,7 @@ from ..core import drm as drm_registry
 from ..core.credentials import mask_in
 from ..core.flow import SCOPE_ROOT, TextAsk
 from ..core.i18n import cell_width, phrase, tr
-from ..core.redact import redact
+from ..core.redact import safe_report
 from ..core.terminal_cells import crop as crop_cells
 from .asks import BACK, AskWidget, AwaitWidget, ManualStep, PanelWidget, widget_for
 from .bidi import visual_markup
@@ -267,6 +267,7 @@ class AskHost(Screen):
                     # and beside it, the one thing people do with a whole log:
                     # take it somewhere else to ask about it
                     yield StatusChip("share_log", id="log-share")
+                    yield StatusChip("copy_original", id="log-original")
                 with Horizontal(id="log-search-bar"):
                     yield _LogSearchInput(
                         placeholder=tr("log.search.placeholder"),
@@ -955,6 +956,10 @@ class AskHost(Screen):
             chip = share.first()
             chip.display = bool(self._log_lines)
             chip.update(f"[$dim]{tr('log.copy_report')}[/]" if self._log_lines else "")
+        original = self.query("#log-original")
+        if original:
+            original.first().display = bool(self._log_lines)
+            original.first().update(f"[$dim]{tr('log.original')}[/]")
         filt = self.query("#log-filter")
         if filt:
             chip = filt.first()
@@ -1123,20 +1128,28 @@ class AskHost(Screen):
             self._drawn_width = 0
             self.call_after_refresh(self._reflow_log)
 
-    def action_share_log(self) -> None:
-        """Put the whole log on the clipboard, with the secrets taken out.
+    def action_copy_original(self) -> None:
+        from .confirm_sensitive import ConfirmSensitive
 
-        The log itself is left exactly as it is. A manifest URL is copied out of it
-        in order to be *used*, and it stops working the moment its signature is
-        masked; the same goes for the command file. So the masking happens here, on
-        the way to the clipboard, and the notification says which half was masked so
-        nobody has to guess before pasting it into an issue.
-        """
+        snapshot = getattr(self.controller, "log_snapshot", None)
+        rows = snapshot() if callable(snapshot) else getattr(self.controller, "log_lines", ())
+        text = "\n".join(map(str, rows))
+        if not text.strip():
+            return
+
+        def copy(confirmed: bool | None) -> None:
+            if confirmed and self.app.copy_text(text) is not False:
+                self.notify(tr("log.copied_title"), timeout=3)
+
+        self.app.push_screen(
+            ConfirmSensitive(tr("log.original"), tr("log.original_warning"), phrase("Copy")), copy
+        )
+
+    def action_share_log(self) -> None:
+        """Share a filtered report; raw clipboard export requires explicit confirmation."""
         snapshot = getattr(self.controller, "log_snapshot", None)
         lines = snapshot() if callable(snapshot) else list(getattr(self.controller, "log_lines", None) or ())
-        text = "\n".join(
-            redact(line, preserve_manifest_urls=_is_manifest_field(line)) for line in lines
-        )
+        text = safe_report(lines)
         if not text.strip():
             self.notify(tr("log.empty"), timeout=3)
             return

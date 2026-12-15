@@ -342,7 +342,7 @@ def _device_choices(system_id: str, config: Any) -> list[tuple[Any, str]]:
         # would only lengthen a row that has to fit next to a setting's label. A
         # remote one still says so, because that changes where the license goes.
         remote = f"remote · {device.where}" if device.is_remote else ""
-        bits = (device.name, device.level, remote)
+        bits = (device.name, device.display_level, remote)
         choices.append((device.name, "  ".join(b for b in bits if b)))
     return choices
 
@@ -1122,6 +1122,18 @@ GLOBAL_SETTINGS: list[Setting] = [
             "key-vault backends in one place. "
             "Remote definitions are saved to the project unidl.yaml; enabled state "
             "and lookup/write/search policy remain in the app settings."
+        ),
+    ),
+    Setting(
+        "remote_unidl_manager",
+        "Remote UniDL",
+        "action",
+        default="",
+        picker="remote_unidl",
+        help=(
+            "Official Remote UniDL API settings (CDM, Vaults, and Services), "
+            "separate from your own custom remote CDM and vault entries. "
+            "Pre-configured for the official server; paste your personal API key to activate."
         ),
     ),
     Setting(

@@ -2946,15 +2946,15 @@ ModalScreen {
 #settings-group-filter.visible, #settings-filter.visible {
     display: block;
 }
-#resource-tabs, #storage-tabs, #proxy-tabs, #schedule-tabs, #settings-group-tabs {
+#resource-tabs, #storage-tabs, #proxy-tabs, #schedule-tabs, #settings-group-tabs, #remote-unidl-tabs {
     height: 2;
     margin: 0 2;
     background: $base;
 }
-#resource-tabs Tab, #storage-tabs Tab, #proxy-tabs Tab, #schedule-tabs Tab, #settings-group-tabs Tab {
+#resource-tabs Tab, #storage-tabs Tab, #proxy-tabs Tab, #schedule-tabs Tab, #settings-group-tabs Tab, #remote-unidl-tabs Tab {
     color: $muted;
 }
-#resource-tabs Tab.-active, #storage-tabs Tab.-active, #proxy-tabs Tab.-active, #schedule-tabs Tab.-active, #settings-group-tabs Tab.-active {
+#resource-tabs Tab.-active, #storage-tabs Tab.-active, #proxy-tabs Tab.-active, #schedule-tabs Tab.-active, #settings-group-tabs Tab.-active, #remote-unidl-tabs Tab.-active {
     background: $highlight;
     color: $accent;
     text-style: bold;
@@ -3148,12 +3148,17 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     background: $highlight;
     color: $foreground;
 }
-#resource-manager-actions, #proxy-manager-actions {
+#resource-manager-actions, #proxy-manager-actions, #remote-unidl-actions {
     width: 100%;
     height: 3;
     margin: 1 0 0 0;
     background: $base;
     scrollbar-size-horizontal: 0;
+}
+#remote-unidl-actions {
+    width: 1fr;
+    height: 2;
+    margin: 1 2 0 2;
 }
 #schedule-manager-actions {
     width: 100%;
@@ -3162,7 +3167,7 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     background: $base;
     scrollbar-size-horizontal: 0;
 }
-#resource-manager-actions Button, #proxy-manager-actions Button, #schedule-manager-actions Button {
+#resource-manager-actions Button, #proxy-manager-actions Button, #schedule-manager-actions Button, #remote-unidl-actions Button {
     width: auto;
     min-width: 10;
     height: 1;
@@ -3184,13 +3189,263 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     color: $base;
     text-style: bold underline;
 }
-#resource-manager-actions Button:focus, #proxy-manager-actions Button:focus, #schedule-manager-actions Button:focus {
+#remote-unidl-actions Button {
+    min-width: 4;
+    padding: 0;
+}
+#resource-manager-actions Button:focus, #proxy-manager-actions Button:focus, #schedule-manager-actions Button:focus, #remote-unidl-actions Button:focus {
     background: $visual;
     color: $foreground;
 }
-#resource-manager-actions Button:disabled, #proxy-manager-actions Button:disabled, #schedule-manager-actions Button:disabled {
+#resource-manager-actions Button:disabled, #proxy-manager-actions Button:disabled, #schedule-manager-actions Button:disabled, #remote-unidl-actions Button:disabled {
     color: $gutter;
     background: transparent;
+}
+
+/* ----------------------------------------------------------- Remote UniDL */
+#remote-unidl-gate {
+    width: 1fr;
+    height: auto;
+    max-height: 22;
+    margin: 1 3;
+    padding: 1 3;
+    background: $recessed;
+    border: round $rule;
+}
+#remote-unidl-gate.-simple {
+    max-height: 20;
+}
+#remote-unidl-gate-advanced .resource-field-label,
+#remote-unidl-form .resource-field-label {
+    margin: 0;
+}
+#remote-unidl-form {
+    height: auto;
+    max-height: 16;
+    scrollbar-size: 1 1;
+}
+#remote-unidl-gate-title {
+    width: 1fr;
+    height: 1;
+    margin: 0 0 1 0;
+    color: $accent;
+    text-style: bold;
+}
+#remote-unidl-gate-help {
+    width: 1fr;
+    height: auto;
+    margin: 0 0 1 0;
+    color: $muted;
+    text-wrap: wrap;
+}
+#remote-unidl-gate-endpoint {
+    width: 1fr;
+    height: auto;
+    margin: 0 0 1 0;
+    padding: 0 2;
+    border-left: thick $accent;
+    background: $base;
+    color: $fg2;
+}
+#remote-unidl-secret-row,
+#remote-unidl-modal-secret-row {
+    width: 100%;
+    height: 1;
+}
+#remote-unidl-secret-row Input,
+#remote-unidl-modal-secret-row Input {
+    width: 1fr;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    border-left: solid $rule;
+    background: $highlight;
+    color: $foreground;
+}
+#remote-unidl-secret-row Input:focus,
+#remote-unidl-modal-secret-row Input:focus {
+    border-left: solid $accent;
+    background: $visual;
+}
+#remote-unidl-reveal,
+#remote-unidl-modal-reveal {
+    width: auto;
+    min-width: 6;
+    height: 1;
+    margin: 0 0 0 1;
+    padding: 0 1;
+    border: none;
+    background: $highlight;
+    color: $fg2;
+    text-style: none;
+}
+#remote-unidl-reveal:hover, #remote-unidl-reveal:focus,
+#remote-unidl-modal-reveal:hover, #remote-unidl-modal-reveal:focus {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+#remote-unidl-gate-advanced,
+#remote-unidl-modal-advanced {
+    width: 100%;
+    height: auto;
+    margin: 1 0 0 0;
+}
+#remote-unidl-gate-advanced Input {
+    width: 100%;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    border-left: solid $rule;
+    background: $highlight;
+    color: $foreground;
+}
+#remote-unidl-gate-advanced Input:focus {
+    border-left: solid $accent;
+    background: $visual;
+}
+#remote-unidl-modal-toggle-row {
+    width: 100%;
+    height: 1;
+    margin: 1 0 0 0;
+}
+#remote-unidl-modal-advanced .resource-field-label {
+    margin: 0;
+}
+#remote-unidl-modal-card {
+    width: 78;
+    max-width: 94%;
+    height: auto;
+    max-height: 92%;
+    padding: 1 2;
+    background: $recessed;
+    border: round $rule;
+}
+#remote-unidl-modal-card.-flex {
+    height: 92%;
+}
+#remote-unidl-modal-card #resource-editor-help {
+    padding: 0 0 1 0;
+    max-height: 3;
+}
+#remote-unidl-modal-card #resource-editor-error {
+    display: none;
+    padding: 1 0 0 0;
+    height: auto;
+    max-height: 2;
+}
+#remote-unidl-modal-card #resource-editor-actions {
+    height: 1;
+    margin: 1 0 0 0;
+    align: right middle;
+}
+#remote-unidl-modal-fields {
+    width: 100%;
+    height: auto;
+    max-height: 16;
+    padding: 0 1 1 1;
+    background: $base;
+    border: round $rule;
+    scrollbar-size: 1 1;
+}
+#remote-unidl-modal-card.-flex #remote-unidl-modal-fields {
+    height: 1fr;
+    max-height: 100%;
+}
+#remote-unidl-modal-fields .resource-field-label.-first {
+    margin: 0;
+}
+#remote-unidl-modal-fields Input {
+    width: 100%;
+    height: 1;
+    padding: 0 1;
+    border: none;
+    border-left: solid $rule;
+    background: $highlight;
+    color: $foreground;
+}
+#remote-unidl-modal-fields Input:focus {
+    border-left: solid $accent;
+    background: $visual;
+}
+#remote-unidl-modal-fields #remote-unidl-modal-secret-row Input {
+    width: 1fr;
+}
+#remote-unidl-modal-toggle-row Button {
+    width: auto;
+    min-width: 8;
+    height: 1;
+    min-height: 1;
+    margin: 0 1 0 0;
+    padding: 0 1;
+    border: none;
+    background: $recessed;
+    color: $fg2;
+}
+#remote-unidl-modal-toggle-row Button:focus,
+#remote-unidl-modal-toggle-row Button:hover {
+    background: $visual;
+    color: $foreground;
+}
+#remote-unidl-gate-status {
+    display: none;
+    width: 1fr;
+    height: auto;
+    min-height: 1;
+    padding: 1 0 0 0;
+    color: $muted;
+    text-wrap: wrap;
+}
+#remote-unidl-gate-actions {
+    width: 100%;
+    height: 1;
+    margin: 1 0 0 0;
+    scrollbar-size-horizontal: 0;
+}
+#remote-unidl-gate-actions Button {
+    width: auto;
+    min-width: 6;
+    height: 1;
+    min-height: 1;
+    margin: 0 1 0 0;
+    padding: 0 1;
+    border: none;
+    background: $highlight;
+    color: $fg2;
+}
+#remote-unidl-gate-actions Button.-primary {
+    background: $accent;
+    color: $base;
+    text-style: bold;
+}
+#remote-unidl-gate-actions Button.-primary:focus,
+#remote-unidl-gate-actions Button.-primary:hover {
+    background: $accent;
+    color: $base;
+    text-style: bold underline;
+}
+#remote-unidl-unlocked {
+    height: 1fr;
+}
+#remote-unidl-status-banner {
+    width: 1fr;
+    height: auto;
+    max-height: 2;
+    margin: 0 2 1 2;
+    padding: 0 2;
+    border-left: thick $ok;
+    background: $recessed;
+    color: $fg2;
+}
+#remote-unidl-list {
+    height: 1fr;
+    margin: 0 2;
+    border: none;
+    background: $base;
+}
+#remote-unidl-list:focus > .option-list--option-highlighted {
+    background: $highlight;
+    color: $foreground;
 }
 
 /* Resource forms intentionally resemble a compact settings card rather than a
@@ -3585,10 +3840,69 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     height: 2;
     margin-top: 0;
 }
+.short #remote-unidl-actions {
+    height: 1;
+    margin: 0 2 0 2;
+}
+.short #remote-unidl-gate {
+    height: 1fr;
+    max-height: 14;
+    margin: 0 1;
+    padding: 0 1;
+}
+.short #remote-unidl-gate.-simple {
+    max-height: 15;
+}
+.short #remote-unidl-form {
+    height: 1fr;
+    max-height: 100%;
+}
+.short #remote-unidl-gate-advanced,
+.short #remote-unidl-gate-help, .short #remote-unidl-gate-title,
+.short #remote-unidl-gate-endpoint, .short #remote-unidl-gate-actions {
+    margin: 0;
+}
+.short #remote-unidl-gate-actions Button {
+    padding: 0 1;
+    min-width: 6;
+}
+.short #remote-unidl-gate-status {
+    padding: 0;
+}
+.short #remote-unidl-status-banner {
+    max-height: 1;
+    margin: 0 2 0 2;
+}
 .short #resource-editor-card, .short #resource-policy-card, .short #resource-confirm-card,
+.short #remote-unidl-modal-card,
 .short .proxy-editor-card, .short #modal-card, .short .service-policy-card {
     max-height: 94%;
     padding: 0 1;
+}
+.short #remote-unidl-modal-card.-key-editor,
+.short #remote-unidl-modal-card.-flex {
+    height: 94%;
+}
+.short #remote-unidl-modal-card .modal-head {
+    margin: 0;
+}
+.short #remote-unidl-modal-card #resource-editor-help {
+    padding: 0;
+    max-height: 2;
+}
+.short #remote-unidl-modal-card #resource-editor-error {
+    padding: 0;
+    max-height: 1;
+}
+.short #remote-unidl-modal-card.-key-editor #remote-unidl-modal-fields,
+.short #remote-unidl-modal-card.-flex #remote-unidl-modal-fields {
+    height: 1fr;
+    max-height: 100%;
+    padding: 0 1;
+}
+.short #remote-unidl-modal-toggle-row Button {
+    padding: 0;
+    min-width: 6;
 }
 .short .proxy-editor-card .modal-head, .short #modal-card .modal-head, .short .service-policy-card .modal-head {
     margin: 0;
@@ -3741,7 +4055,7 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     background: $highlight;
     color: $foreground;
 }
-#log-share {
+#log-share, #log-original {
     width: auto;
     margin: 0 0 0 2;
 }
@@ -3952,6 +4266,11 @@ JumpToBottom:hover {
 .rtl #storage-preview,
 .rtl #storage-editor-preview,
 .rtl #proxy-preview,
+.rtl #remote-unidl-gate-title,
+.rtl #remote-unidl-gate-help,
+.rtl #remote-unidl-gate-endpoint,
+.rtl #remote-unidl-gate-status,
+.rtl #remote-unidl-status-banner,
 .rtl .modal-card-title,
 .rtl .modal-card-help,
 .rtl .proxy-editor-title,
@@ -4050,13 +4369,18 @@ JumpToBottom:hover {
 .rtl #update-links,
 .rtl #resource-manager-actions,
 .rtl #proxy-manager-actions,
-.rtl #schedule-manager-actions {
+.rtl #schedule-manager-actions,
+.rtl #remote-unidl-actions,
+.rtl #remote-unidl-gate-actions {
     align: right middle;
 }
 .rtl #modal-card Input,
 .rtl .proxy-editor-card Input,
 .rtl #resource-editor-fields Input,
-.rtl #resource-editor-fields TextArea {
+.rtl #remote-unidl-modal-fields Input,
+.rtl #resource-editor-fields TextArea,
+.rtl #remote-unidl-secret-row Input,
+.rtl #remote-unidl-gate-advanced Input {
     border-left: none;
     border-right: solid $rule;
 }
@@ -4064,14 +4388,22 @@ JumpToBottom:hover {
 .rtl #settings-group-filter,
 .rtl #settings-filter,
 .rtl #proxy-preview,
-.rtl #storage-preview {
+.rtl #storage-preview,
+.rtl #remote-unidl-gate-endpoint {
     border-left: none;
     border-right: thick $accent;
+}
+.rtl #remote-unidl-status-banner {
+    border-left: none;
+    border-right: thick $ok;
 }
 .rtl #modal-card Input:focus,
 .rtl .proxy-editor-card Input:focus,
 .rtl #resource-editor-fields Input:focus,
-.rtl #resource-editor-fields TextArea:focus {
+.rtl #remote-unidl-modal-fields Input:focus,
+.rtl #resource-editor-fields TextArea:focus,
+.rtl #remote-unidl-secret-row Input:focus,
+.rtl #remote-unidl-gate-advanced Input:focus {
     border-left: none;
     border-right: solid $accent;
 }

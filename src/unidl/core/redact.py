@@ -1,27 +1,4 @@
-"""Mask account details in a log prepared for sharing.
-
-Deliberately **not** applied to the log itself, nor to the exported command. Both
-of those are working artefacts: a manifest URL is copied out of the log in order
-to be used, and it stops working the moment its signature is removed; a command
-file is meant to be run, and a command with its ``Authorization`` header masked
-runs into a 401. Redacting in place would protect a secret by breaking the tool.
-
-So this is what the *share* action puts on the clipboard, and the only thing that
-uses it. What it masks:
-
-* credentials in a URL - ``https://user:pass@host``
-* query parameters that carry an authorisation of some kind, except on a
-  ``manifest`` log line, where the signed URL must remain usable when copied
-* header values in a command line: ``Authorization``, ``Cookie``, and friends
-* JWTs outside the retained manifest URL
-* email addresses, down to their first character
-* the home directory, which is a person's name on most machines
-
-What it leaves alone, on purpose: ``KID:key`` pairs and complete signed manifest
-URLs on manifest log lines. Those are the things a report is usually *about*, and
-a report that has had its subject removed is not one. Other credential-bearing
-lines remain masked.
-"""
+"""Redact shared text without altering the working log or executable commands."""
 
 from __future__ import annotations
 
@@ -80,6 +57,11 @@ _HEADER = re.compile(
     re.IGNORECASE,
 )
 #: three base64url segments, which is a JWT and nothing else
+_UNIDL_KEY = re.compile(r"(?i)(?<![a-z0-9])udl_(?:live|test)_[a-z0-9_.~+/=-]+")
+_API_FIELD = re.compile(r"""(?i)(\bapi[ _-]?key["']?\s*[:=]\s*["']?)[^\s"',}\]]+""")
+_BEARER = re.compile(r"(?i)(\bbearer\s+)\S+")
+_REPORT_URL = re.compile(r"""(?i)https?://[^\s"'<>]+(?:\r?\n[ \t]+[^\s"'<>]+(?=[ \t]*(?:\r?\n|$)))*""")
+_KEY_PAIR = re.compile(r"(?i)\b[0-9a-f]{32}\s*:\s*[0-9a-f]{32}\b")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
 _EMAIL = re.compile(r"\b(?P<first>[A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@(?P<host>[A-Za-z0-9.-]+)\b")
 _MANIFEST_FIELD = re.compile(
@@ -113,6 +95,11 @@ def _mask_userinfo(match: re.Match[str]) -> str:
     return f"{match.group('scheme')}{match.group('user')}:{MASK}@"
 
 
+def mask_api_keys(text: str) -> str:
+    """Cover UniDL tokens even when a service logs them without an HTTP header."""
+    return _API_FIELD.sub(r"\1***", _UNIDL_KEY.sub(MASK, text))
+
+
 def redact(
     text: object,
     *,
@@ -123,6 +110,8 @@ def redact(
     body = str(text if text is not None else "")
     if not body:
         return body
+    body = mask_api_keys(body)
+    body = _BEARER.sub(r"\1***", body)
     if preserve_manifest_urls and (manifest := _manifest_url(body)) is not None:
         start, end, url = manifest
         url = _MANIFEST_USERINFO.sub(r"\1" + MASK + "@", url)
@@ -145,6 +134,16 @@ def collapse_home(text: str, *, home: Path | None = None) -> str:
     return text.replace(root, "~") if root and root != "/" else text
 
 
+def safe_report(lines: object) -> str:
+    """Reports are public by default. Signed credentials may be in paths as well as queries."""
+    rows = []
+    for line in lines or ():
+        text = _REPORT_URL.sub("[URL]", str(line))
+        text = _KEY_PAIR.sub(MASK, text)
+        rows.append(redact(text))
+    return "\n".join(rows)
+
+
 def redact_lines(
     lines: object,
     *,
@@ -159,4 +158,4 @@ def redact_lines(
     )
 
 
-__all__ = ["MASK", "SECRET_HEADERS", "SECRET_PARAMS", "collapse_home", "redact", "redact_lines"]
+__all__ = ["MASK", "SECRET_HEADERS", "SECRET_PARAMS", "collapse_home", "mask_api_keys", "redact", "redact_lines", "safe_report"]

@@ -2536,6 +2536,7 @@ class UnidlApp(App):
             "StorageManagerScreen",
             "ProxyManagerScreen",
             "ResourceManagerScreen",
+            "RemoteUniDLScreen",
             "ServicesManagerScreen",
             "JustWatchSettingsScreen",
             "NotificationManagerScreen",

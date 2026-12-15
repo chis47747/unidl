@@ -347,6 +347,8 @@ class DeviceFile:
     #: security level as the source states it, for sources that state it rather
     #: than encoding it in a file name
     stated_level: str = ""
+    #: optional picker-facing variant badge (e.g. "Chrome L3" vs "Android L3")
+    stated_badge: str = ""
     #: a system id stated by a remote endpoint, or read from a local WVD
     stated_system_id: str = ""
     #: where it is, for the picker's right-hand column
@@ -405,8 +407,13 @@ class DeviceFile:
         return self.origin or (self.path.parent.name if self.path.name else "")
 
     @property
+    def display_level(self) -> str:
+        """Human-readable level badge (separating Widevine Chrome L3 from standard L3)."""
+        return self.stated_badge or self.level
+
+    @property
     def label(self) -> str:
-        return f"{self.name}  {self.level}".strip()
+        return f"{self.name}  {self.display_level}".strip()
 
 
 def remote_devices(configs) -> list[DeviceFile]:
@@ -428,6 +435,7 @@ def remote_devices(configs) -> list[DeviceFile]:
                 system=config.system,
                 remote=config.name,
                 stated_level=config.level,
+                stated_badge=getattr(config, "display_level", "") or config.level,
                 stated_system_id=(
                     str(config.system_id) if config.system_id is not None else ""
                 ),
@@ -539,6 +547,7 @@ def _widevine_remote_keys(exchange: Exchange) -> list[str]:
             lambda challenge: exchange.service.get_license(challenge, exchange.drm),
             certificate=exchange.drm.service_certificate,
             log=exchange.log,
+            service=getattr(exchange.service, "ID", ""),
         )
 
     return _collect_widevine_keys(exchange, get_one)
@@ -626,7 +635,9 @@ def _widevine_challenge(exchange: Exchange) -> bytes:
         from . import remotecdm
 
         _maybe_fetch_keyxtractor_service_cert(exchange)
-        with remotecdm.RemoteCdm(exchange.remote, log=exchange.log) as cdm:
+        with remotecdm.RemoteCdm(
+            exchange.remote, log=exchange.log, service=getattr(exchange.service, "ID", "")
+        ) as cdm:
             if getattr(exchange.remote, "is_keyxtractor", False) and exchange.drm.service_certificate:
                 cdm.set_service_certificate(exchange.drm.service_certificate)
             return cdm.challenge(exchange.init_data)
@@ -921,7 +932,9 @@ def _playready_challenge(exchange: Exchange) -> bytes:
     if exchange.remote is not None:
         from . import remotecdm
 
-        with remotecdm.RemoteCdm(exchange.remote, log=exchange.log) as cdm:
+        with remotecdm.RemoteCdm(
+            exchange.remote, log=exchange.log, service=getattr(exchange.service, "ID", "")
+        ) as cdm:
             init_data = (
                 _playready_pssh_for_header(exchange.init_data, exchange.drm)
                 if getattr(exchange.remote, "is_keyxtractor", False)
@@ -977,6 +990,7 @@ def _playready_remote_keys(exchange: Exchange) -> list[str]:
             header,
             lambda challenge: exchange.service.get_license_soap(challenge, exchange.drm),
             log=exchange.log,
+            service=getattr(exchange.service, "ID", ""),
         )
 
     return _collect_playready_keys(exchange, get_one)

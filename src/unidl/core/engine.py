@@ -1703,7 +1703,7 @@ class Engine:
         use_local, use_remote, read_local, read_remote, write_local, _write_remote = (
             self.vault_targets(settings)
         )
-        if not (use_local or use_remote):
+        if not (use_local or use_remote or self.vaults.has_managed_vault(for_read=True)):
             self._log_vault_status(
                 playback,
                 "vault: both vault switches are off, going to the license server",
@@ -1883,7 +1883,9 @@ class Engine:
             sources = key_verification.state(playback).sources
             remote_pairs = {
                 pair[0]: pair[1] for value in pairs
-                if (pair := split_pair(value)) and getattr(sources.get(value), "remote", False)
+                if (pair := split_pair(value))
+                and getattr(sources.get(value), "remote", False)
+                and getattr(sources.get(value), "backfill_local", True)
             }
             if remote_pairs:
                 self.vaults._backfill(service.ID, remote_pairs, local_names=write_local)
@@ -2022,7 +2024,7 @@ class Engine:
                 wanted
                 and service is not None
                 and not validation_failed
-                and (use_local or use_remote)
+                and (use_local or use_remote or self.vaults.has_managed_vault(for_read=True))
             ):
                 cached = self.vaults.get_keys(
                     [wanted],

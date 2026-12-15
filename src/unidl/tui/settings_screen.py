@@ -1543,7 +1543,25 @@ class SettingsScreen(Screen):
         return spec is not None and is_setting_modified(spec, self.globals)
 
     def _row_markup(self, spec: Setting, scope: Settings) -> SettingRow:
-        if spec.picker in {
+        if spec.picker == "remote_unidl":
+            remote_cfg = self.app.config.remote_unidl_config()
+            if remote_cfg.keys and remote_cfg.connection_state != "connected":
+                value = tr(f"remote_unidl.state.{remote_cfg.connection_state}", default=tr("remote_unidl.state.saved"))
+            elif remote_cfg.is_active:
+                key_count = len(remote_cfg.keys)
+                if remote_cfg.daily_limit > 0:
+                    value = tr(
+                        "remote_unidl.summary.activated_quota",
+                        remaining=remote_cfg.daily_remaining,
+                        limit=remote_cfg.daily_limit,
+                    )
+                else:
+                    value = tr("remote_unidl.summary.activated")
+                if key_count > 1 and remote_cfg.active_key_label:
+                    value = f"{remote_cfg.active_key_label} · {value} ({key_count})"
+            else:
+                value = tr("remote_unidl.summary.not_activated")
+        elif spec.picker in {
             "resources",
             "storage",
             "proxy_manager",
@@ -1690,6 +1708,12 @@ class SettingsScreen(Screen):
                 self.rebuild()
 
             self.app.push_screen(ResourceManagerScreen(), finished)
+            return
+
+        if spec.picker == "remote_unidl":
+            from .remote_unidl_screen import RemoteUniDLScreen
+
+            self.app.push_screen(RemoteUniDLScreen(), lambda _result: self.rebuild())
             return
 
         if spec.picker == "storage":
