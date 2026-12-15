@@ -32,7 +32,7 @@ from ..core import readiness
 from ..core.i18n import cell_width, get_translator, phrase, tr
 from ..core.redact import redact
 from .bidi import rtl_terminal_mode, visual_text
-from .chrome import Chrome, CloseMark, KeyBar, StatusChip, fit_modal_card, refresh_locale_widgets
+from .chrome import Chrome, CloseMark, KeyBar, StatusChip, refresh_locale_widgets
 from .poster import DEFAULT_POSTER_PREVIEW, detect_terminal_poster_capability, normalize_poster_preview
 from .terminal_progress import supports_osc_progress
 
@@ -392,7 +392,8 @@ class _ToolSetupModal(ModalScreen[bool]):
         self._inspect_generation = 0
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="modal-card"):
+        # Reserve a stable list area while the asynchronous tool survey runs.
+        with Vertical(id="modal-card", classes="modal-card-flex ready-tools"):
             with Horizontal(classes="modal-head"):
                 yield Label(tr("ready.setup.title", default="External tool setup"), classes="modal-card-title")
                 yield CloseMark(id="modal-close")
@@ -407,7 +408,6 @@ class _ToolSetupModal(ModalScreen[bool]):
 
     def on_mount(self) -> None:
         self._start_inspect()
-        fit_modal_card(self, "#modal-card", "#ready-setup-list")
         self.query_one("#ready-setup-list", OptionList).focus()
 
     def on_unmount(self) -> None:
@@ -445,14 +445,12 @@ class _ToolSetupModal(ModalScreen[bool]):
         if not self._missing:
             option_list.add_option(Option(tr("ready.setup.all_ok", default="All cataloged CLI tools are installed."), disabled=True))
             self.query_one("#ready-setup-install", Button).disabled = True
-            fit_modal_card(self, "#modal-card", "#ready-setup-list")
             return
         option_list.disabled = self._installing
         self.query_one("#ready-setup-install", Button).disabled = self._installing
         for st in self._missing:
             option_list.add_option(Option(f"{st.spec.name:<16}  {st.install_command}", id=st.spec.name))
         option_list.highlighted = 0
-        fit_modal_card(self, "#modal-card", "#ready-setup-list")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()

@@ -11,6 +11,13 @@ response preview. Account passwords, cookies, bearer tokens and similar
 credentials are redacted. Content keys remain visible for key troubleshooting;
 license challenges and responses are recorded only when a license request fails.
 
+For a mux error, look for `mux.step_failed` in the per-task `.log` or `.jsonl`.
+It distinguishes input/output preparation, tool launch or execution, and
+publishing the staged file. It includes the tool name, Python call site and OS
+error number when known, without recording tool arguments or media URLs.
+A failed attempt can still be recovered by a fallback; check the final task
+status as well.
+
 ## Importing and registering a service package
 
 The package can be copied into the writable `<paths.home>/services` directory,

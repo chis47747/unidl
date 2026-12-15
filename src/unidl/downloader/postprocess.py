@@ -26,6 +26,7 @@ from .crypto_backend import use_rust_decrypter
 from .embedding import DownloadRuntime, current_download_runtime, managed_popen, managed_run
 from .mp4_metadata import box_ranges, normalize_empty_c608_samples
 from .mp4box import join_stereo_sections, require_mp4box, stereo_configurations, validate_stereo
+from .mux_diagnostics import mux_step, mux_tool_step
 from .subtitles import SubtitleConversionError, convert_subtitle_file
 from .utils import (
     WINDOWS_INTERMEDIATE_PATH_LIMIT,
@@ -981,6 +982,7 @@ def split_fragmented_mp4_init_media(
     return init_path, media_output
 
 
+@mux_step("prepare", "prepare mux inputs and command")
 def mux_files(
     inputs: list[str | Path | MuxInput],
     output_path: str | Path,
@@ -1294,7 +1296,8 @@ def _mux_mp4box(inputs, output, chapters, default_audio, default_subtitle) -> Pa
         if not target.is_file() or not target.stat().st_size:
             raise RuntimeError("MP4Box produced an empty output.")
         validate_stereo(input_paths, target)
-        target.replace(output)
+        with mux_step("commit", "move MP4Box output to staging", tool="mp4box"):
+            target.replace(output)
     return output
 
 
@@ -1342,7 +1345,8 @@ def _probe_mux_tracks(item: MuxInput, muxer: str, executable: str) -> list[dict]
         if muxer == "mp4box":
             raise RuntimeError("ffprobe not found; install FFmpeg/ffprobe to identify MP4Box input tracks.")
         # ffprobe normally accompanies ffmpeg, but it is not a new requirement.
-        result = managed_run([executable, "-hide_banner", "-i", str(item.path)], capture_output=True, timeout=15)
+        with mux_tool_step(executable, "identify mux input using FFmpeg"):
+            result = managed_run([executable, "-hide_banner", "-i", str(item.path)], capture_output=True, timeout=15)
         text = result.stderr.decode("utf-8", errors="replace")
         tracks = []
         for match in re.finditer(r"Stream #0:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?[^\n]*?: (Audio|Video|Subtitle): ([^\n]+)", text):
@@ -1353,10 +1357,11 @@ def _probe_mux_tracks(item: MuxInput, muxer: str, executable: str) -> list[dict]
         if not tracks:
             raise RuntimeError("Could not identify mux input tracks to set the default audio.")
         return tracks
-    result = managed_run(command, capture_output=True, timeout=15)
-    if result.returncode > (1 if muxer == "mkvmerge" else 0):
-        raise RuntimeError("Could not identify mux input tracks to set the default audio.")
-    document = json.loads(result.stdout)
+    with mux_tool_step(command[0], "identify mux input tracks"):
+        result = managed_run(command, capture_output=True, timeout=15)
+        if result.returncode > (1 if muxer == "mkvmerge" else 0):
+            raise RuntimeError("Could not identify mux input tracks to set the default audio.")
+        document = json.loads(result.stdout)
     if muxer == "mkvmerge":
         return document.get("tracks") or []
     return [
@@ -2737,22 +2742,23 @@ def _probe_input_is_vvc(path: Path) -> bool:
     if not executable:
         return False
     try:
-        completed = managed_run(
-            [
-                executable,
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=codec_name",
-                "-of",
-                "csv=p=0",
-                str(path),
-            ],
-            capture_output=True,
-            timeout=15,
-        )
+        with mux_tool_step(executable, "probe mux input codec"):
+            completed = managed_run(
+                [
+                    executable,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name",
+                    "-of",
+                    "csv=p=0",
+                    str(path),
+                ],
+                capture_output=True,
+                timeout=15,
+            )
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0 and "vvc" in completed.stdout.decode("utf-8", errors="replace").lower()
@@ -2761,11 +2767,12 @@ def _probe_input_is_vvc(path: Path) -> bool:
 def _mkvmerge_recognizes_inputs(executable: str, inputs: list[MuxInput]) -> bool:
     for item in inputs:
         try:
-            completed = managed_run(
-                [executable, "--identification-format", "json", "--identify", str(item.path)],
-                capture_output=True,
-                timeout=30,
-            )
+            with mux_tool_step(executable, "check whether mkvmerge accepts input"):
+                completed = managed_run(
+                    [executable, "--identification-format", "json", "--identify", str(item.path)],
+                    capture_output=True,
+                    timeout=30,
+                )
             if completed.returncode > 1:
                 return False
             identified = json.loads(completed.stdout.decode("utf-8", errors="replace"))
@@ -2877,17 +2884,18 @@ def _run_ffmpeg_progress(
 
 
 def _run_external(args: list[str], action: str, *, reject_demux_errors: bool = False, cwd=None) -> None:
-    result = managed_run(args, capture_output=True, **({"cwd": cwd} if cwd is not None else {}))
-    raw = result.stderr or result.stdout
-    text = raw.decode("utf-8", errors="replace") if raw else ""
-    fatal_demux = reject_demux_errors and "error during demuxing" in text.casefold()
-    if result.returncode == 0 and not fatal_demux:
-        return
-    details = _command_details(text)
-    suffix = f": {details}" if details else ""
-    if result.returncode == 0:
-        raise RuntimeError(f"{action} command reported a demuxing error despite status 0{suffix}")
-    raise RuntimeError(f"{action} command failed with status {result.returncode}{suffix}")
+    with mux_tool_step(args[0], action):
+        result = managed_run(args, capture_output=True, **({"cwd": cwd} if cwd is not None else {}))
+        raw = result.stderr or result.stdout
+        text = raw.decode("utf-8", errors="replace") if raw else ""
+        fatal_demux = reject_demux_errors and "error during demuxing" in text.casefold()
+        if result.returncode == 0 and not fatal_demux:
+            return
+        details = _command_details(text)
+        suffix = f": {details}" if details else ""
+        if result.returncode == 0:
+            raise RuntimeError(f"{action} command reported a demuxing error despite status 0{suffix}")
+        raise RuntimeError(f"{action} command failed with status {result.returncode}{suffix}")
 
 
 def _command_details(text: str | None) -> str:

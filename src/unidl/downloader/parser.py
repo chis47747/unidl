@@ -19,18 +19,35 @@ def parse_source(
     probe_direct: bool = True,
     fetch_child_playlists: bool = True,
     base_url: str | None = None,
+    hls_variables: dict[str, str] | None = None,
 ) -> list[StreamInfo]:
     kind = guess_kind(source)
     if kind == "direct":
         resource = _load_direct_manifest_candidate(source, headers=headers)
         if resource:
             child_headers = _headers_with_resource_cookies(headers, resource.headers)
-            return _parse_manifest_resource(resource, child_headers, source, probe_direct, fetch_child_playlists, base_url)
+            return _parse_manifest_resource(
+                resource,
+                child_headers,
+                source,
+                probe_direct,
+                fetch_child_playlists,
+                base_url,
+                hls_variables=hls_variables,
+            )
         return parse_direct(source, headers=headers, probe=probe_direct)
 
     resource = _load_manifest(source, kind, headers=headers)
     child_headers = _headers_with_resource_cookies(headers, resource.headers)
-    return _parse_manifest_resource(resource, child_headers, source, probe_direct, fetch_child_playlists, base_url)
+    return _parse_manifest_resource(
+        resource,
+        child_headers,
+        source,
+        probe_direct,
+        fetch_child_playlists,
+        base_url,
+        hls_variables=hls_variables,
+    )
 
 
 def _parse_manifest_resource(
@@ -40,12 +57,20 @@ def _parse_manifest_resource(
     probe_direct: bool,
     fetch_child_playlists: bool,
     base_url: str | None,
+    *,
+    hls_variables: dict[str, str] | None = None,
 ) -> list[StreamInfo]:
     kind = guess_kind(resource.uri, resource.text)
 
     parse_uri = base_url or resource.uri
     if kind == "hls":
-        return parse_hls(parse_uri, resource.text or "", headers=headers, fetch_child_playlists=fetch_child_playlists)
+        return parse_hls(
+            parse_uri,
+            resource.text or "",
+            headers=headers,
+            fetch_child_playlists=fetch_child_playlists,
+            variables=hls_variables,
+        )
     if kind == "dash":
         try:
             return parse_dash(parse_uri, resource.text or "")

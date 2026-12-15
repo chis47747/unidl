@@ -182,6 +182,7 @@ class _LiveRecordState:
     parts: list[Path]
     segments: list[SegmentInfo]
     pending_media: list[SegmentInfo]
+    gap_seconds: float = 0.0
     cursor: LiveCursor | None = None
     renewed: bool = False
     generation: int = 0
@@ -501,7 +502,9 @@ def record_live_stream_group(
 
             if _recording_stop_requested(options):
                 break
-            if record_limit is not None and all(state.recorded_seconds >= record_limit for state in states):
+            if record_limit is not None and all(
+                state.recorded_seconds + state.gap_seconds >= record_limit for state in states
+            ):
                 break
             if all(not state.current_stream.is_live and not _has_unseen(state.current_stream, state.seen) for state in states):
                 break
@@ -576,6 +579,7 @@ def record_live_stream(
     seen: set[str] = set()
     init_written: set[str] = set()
     recorded_seconds = 0.0
+    gap_seconds = 0.0
     recorded_count = 0
     recorded_bytes = 0
     available_seconds = 0.0
@@ -617,8 +621,17 @@ def record_live_stream(
                 break
             media_segments = [segment for segment in current_stream.segments if segment.index != -1]
             init_segments = [segment for segment in current_stream.segments if segment.index == -1]
-            new_segments = _new_live_media_segments(media_segments, seen, edge_index, recorded_count, options, stream=current_stream)
-            new_segments = _cap_segments_for_limit(new_segments, recorded_seconds, record_limit)
+            new_segments = _new_live_media_segments(
+                media_segments, seen, edge_index, recorded_count or int(bool(seen)), options, stream=current_stream,
+            )
+            new_segments = _cap_segments_for_limit(new_segments, recorded_seconds + gap_seconds, record_limit)
+            # A GAP consumes window time but has no downloadable bytes or sink entry.
+            for segment in new_segments:
+                if segment.gap:
+                    seen.add(_segment_key(segment))
+                    edge_index = _max_segment_index(edge_index, segment)
+                    gap_seconds += segment.duration or 0
+            new_segments = [segment for segment in new_segments if not segment.gap]
             available_seconds, available_count = _live_available_totals(
                 media_segments,
                 new_segments,
@@ -699,7 +712,7 @@ def record_live_stream(
 
             if _recording_stop_requested(options):
                 break
-            if record_limit is not None and recorded_seconds >= record_limit:
+            if record_limit is not None and recorded_seconds + gap_seconds >= record_limit:
                 break
 
             wait_status = "AdBreak" if refresh_failed else "Waiting"
@@ -914,7 +927,7 @@ def _plan_group_batches(states: list[_LiveRecordState], options: LiveRecordOptio
             media_segments,
             state.seen,
             state.edge_index,
-            max(state.segments_count, int(state.renewed)),
+            max(state.segments_count, int(state.renewed or bool(state.seen))),
             options,
             apply_dvr_window=not sync_dvr_window,
             stream=state.current_stream,
@@ -958,10 +971,14 @@ def _plan_group_batches(states: list[_LiveRecordState], options: LiveRecordOptio
     for state in states:
         if should_repeat_live_media_request(state.current_stream):
             state.pending_media = list(aligned.get(id(state), []))
+    selected_media = {
+        id(state): _cap_media_segments_for_limit(aligned.get(id(state), []), state, _effective_record_limit(options))
+        for state in states
+    }
+    _skip_aligned_gaps(states, selected_media)
     planned: list[_LivePlannedBatch] = []
     for state in states:
-        media_segments = aligned.get(id(state), [])
-        media_segments = _cap_media_segments_for_limit(media_segments, state, _effective_record_limit(options))
+        media_segments = selected_media[id(state)]
         if not media_segments:
             continue
         if state.renewed:
@@ -999,8 +1016,40 @@ def _renewed_batch_parts(state: _LiveRecordState, media_segments: list[SegmentIn
     return parts
 
 
+def _skip_aligned_gaps(states: list[_LiveRecordState], selected: dict[int, list[SegmentInfo]]) -> None:
+    """Skip declared holes after window selection, never shifting audio against video."""
+    if not any(seg.gap for group in selected.values() for seg in group):
+        return
+    av = [s for s in states if s.stream.media_type in {"audio", "video"}]
+    # Only remove corresponding A/V intervals, never an unrelated subtitle
+    # or a different rendition's segment merely sharing a sequence number.
+    windows = _group_dvr_timed_segments(av, selected, "program")
+    if not all(len(windows.get(id(s), [])) == len(selected[id(s)]) for s in av):
+        windows = _group_dvr_timed_segments(av, selected, "elapsed")
+    gaps = [
+        (start, start + seg.duration)
+        for timed in windows.values() for start, seg in timed if seg.gap and seg.duration
+    ]
+    for state in states:
+        timed = windows.get(id(state), [])
+        skipped = {_segment_key(seg) for seg in selected[id(state)] if seg.gap}
+        for start, seg in timed:
+            if seg.duration and any(
+                start >= left - 0.001 and start + seg.duration <= right + 0.001 for left, right in gaps
+            ):
+                skipped.add(_segment_key(seg))
+        if not skipped:
+            continue
+        for seg in selected[id(state)]:
+            if _segment_key(seg) in skipped:
+                state.gap_seconds += seg.duration or 0
+        state.seen.update(skipped)
+        state.pending_media = [seg for seg in state.pending_media if _segment_key(seg) not in skipped]
+        selected[id(state)] = [seg for seg in selected[id(state)] if _segment_key(seg) not in skipped]
+
+
 def _should_synchronize_group_dvr_window(states: list[_LiveRecordState], options: LiveRecordOptions) -> bool:
-    return _live_starts_from_dvr_window(options) and not any(state.segments_count for state in states)
+    return _live_starts_from_dvr_window(options) and not any(state.segments_count or state.seen for state in states)
 
 
 def _synchronized_group_dvr_media_segments(
@@ -1540,7 +1589,7 @@ def _cap_media_segments_for_limit(
     state: _LiveRecordState,
     limit_seconds: float | None,
 ) -> list[SegmentInfo]:
-    return _cap_segments_for_limit(segments, state.recorded_seconds, limit_seconds)
+    return _cap_segments_for_limit(segments, state.recorded_seconds + state.gap_seconds, limit_seconds)
 
 
 def _cap_segments_for_limit(
@@ -1947,6 +1996,7 @@ def _refresh_group_states(states: list[_LiveRecordState], options: LiveRecordOpt
     if common_source:
         refreshed = _load_refreshed_streams(
             common_source, options, headers=headers,
+            **_refresh_hls_context(states[0].current_stream, common_source),
             **({"renewed": True} if any(state.renewed for state in states) else {}),
         )
         if refreshed is not None:
@@ -2315,55 +2365,33 @@ def _append_segments(
                     raise _LiveAuthorizationError(status, "segment") from failure
 
     auth_options = {"stop_on_http_auth": True} if renewable else {}
-    failures = _download_live_segment_parts(
-        segments,
-        part_paths,
-        range(len(segments)),
-        headers=headers,
-        workers=max(1, workers),
-        prefer_curl=prefer_curl,
-        hls_crypto=hls_crypto,
-        retries=retries,
-        request_timeout=request_timeout,
-        progress=progress,
-        host_limiter=host_limiter,
-        **auth_options,
-    )
-    check_authorization(failures)
-    if retry_grace and failures and workers > 1:
-        _runtime_sleep(0.75)
+    # The caller has already converted user retries to a total attempt budget.
+    # Reserve the last attempts for serial live-edge recovery, never add to it.
+    attempts = max(1, retries)
+    delays = (0.75, 2.5) if workers > 1 else (2.5,)
+    recovery = delays[:attempts - 1] if retry_grace else ()
+    indexes = range(len(segments))
+    for attempt, delay in enumerate((0, *recovery)):
+        if delay:
+            _runtime_sleep(delay)
         failures = _download_live_segment_parts(
             segments,
             part_paths,
-            sorted(failures),
+            indexes,
             headers=headers,
-            workers=1,
+            workers=max(1, workers) if not attempt else 1,
             prefer_curl=prefer_curl,
             hls_crypto=hls_crypto,
-            retries=max(retries, 8),
+            retries=attempts - len(recovery) if not attempt else 1,
             request_timeout=request_timeout,
             progress=progress,
             host_limiter=host_limiter,
             **auth_options,
         )
         check_authorization(failures)
-    if retry_grace and failures:
-        _runtime_sleep(2.5)
-        failures = _download_live_segment_parts(
-            segments,
-            part_paths,
-            sorted(failures),
-            headers=headers,
-            workers=1,
-            prefer_curl=prefer_curl,
-            hls_crypto=hls_crypto,
-            retries=max(retries, 12),
-            request_timeout=request_timeout,
-            progress=progress,
-            host_limiter=host_limiter,
-            **auth_options,
-        )
-        check_authorization(failures)
+        if not failures:
+            break
+        indexes = sorted(failures)
     if failures:
         index = min(failures)
         raise failures[index]
@@ -2517,11 +2545,28 @@ def _live_refresh_sources(stream: StreamInfo) -> list[str]:
     return sources
 
 
+def _refresh_hls_context(stream: StreamInfo, source: str) -> dict:
+    """Carry parent scope across polls, even after original_url becomes the child URL."""
+    if stream.manifest_type != "hls" or source != stream.url:
+        return {}
+    extra = stream.extra or {}
+    scope = extra.get("_hls_parent_variables") or extra.get("hls_variables")
+    return {"hls_variables": scope} if scope else {}
+
+
 def _load_refreshed_streams(
-    source: str, options: LiveRecordOptions, headers: dict[str, str] | None = None, *, renewed: bool = False,
+    source: str,
+    options: LiveRecordOptions,
+    headers: dict[str, str] | None = None,
+    *,
+    renewed: bool = False,
+    hls_variables: dict[str, str] | None = None,
 ) -> list[StreamInfo] | None:
     try:
-        refreshed = parse_source(source, headers=headers, fetch_child_playlists=True)
+        refreshed = parse_source(
+            source, headers=headers, fetch_child_playlists=True,
+            **({"hls_variables": hls_variables} if hls_variables else {}),
+        )
     except (LoadError, ValueError, SyntaxError, ET.ParseError) as exc:
         if options.renew_live_source and (status := _live_http_auth_status(exc)):
             raise _LiveAuthorizationError(status, "manifest") from exc
@@ -2536,7 +2581,7 @@ def _load_refreshed_streams(
 
 def _refresh_stream_from_candidates(stream: StreamInfo, options: LiveRecordOptions, headers: dict[str, str] | None = None) -> StreamInfo | None:
     for source in _live_refresh_sources(stream):
-        refreshed = _load_refreshed_streams(source, options, headers=headers)
+        refreshed = _load_refreshed_streams(source, options, headers=headers, **_refresh_hls_context(stream, source))
         if refreshed is None:
             continue
         if not refreshed:
@@ -2560,7 +2605,8 @@ def _refresh_live_state_from_candidates(
         if skip_sources and source in skip_sources:
             continue
         refreshed = _load_refreshed_streams(
-            source, options, headers=headers, **({"renewed": True} if state.renewed else {}),
+            source, options, headers=headers, **_refresh_hls_context(state.current_stream, source),
+            **({"renewed": True} if state.renewed else {}),
         )
         if refreshed is None:
             continue

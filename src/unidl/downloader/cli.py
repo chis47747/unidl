@@ -129,6 +129,7 @@ from .loader import LoadError, normalize_headers
 from .models import DASH_SUBTITLE_PERIOD_ALIGNED, SegmentInfo, StreamInfo
 from .mp4_metadata import video_signature_from_init
 from .mux_audio import normalize_default_audio, resolve_default_audio
+from .mux_diagnostics import mux_step
 from .mux_subtitle import normalize_default_subtitle, resolve_default_subtitle
 from .muxed import MuxedSourceCache, check_source, demux_file, is_demux_stream, projection_source
 from .parser import parse_source
@@ -1350,12 +1351,14 @@ def _download_impl(args: argparse.Namespace) -> int:
     hybrid_enabled = bool(getattr(args, "service_context", {}).get("unidl_hybrid_dv_hdr10"))
     if hybrid_enabled:
         try:
-            downloaded_tracks = process_hybrid_tracks(
+            hybrid_tracks = process_hybrid_tracks(
                 downloaded_tracks,
                 enabled=True,
                 temp_dir=getattr(args, "tmp_dir", None),
             )
-            _log_line(args, "Dolby Vision hybrid: combined matching DV and HDR10 video tracks")
+            if hybrid_tracks is not downloaded_tracks:
+                _log_line(args, "Dolby Vision hybrid: combined matching DV and HDR10 video tracks")
+            downloaded_tracks = hybrid_tracks
         except Exception as exc:
             raise RuntimeError(f"Dolby Vision hybrid processing failed: {exc}") from exc
     if bool(getattr(args, "service_context", {}).get("unidl_generate_dv_from_hdr10p")):
@@ -1384,47 +1387,52 @@ def _download_impl(args: argparse.Namespace) -> int:
         path for track in downloaded_tracks for path in track.cleanup_paths
     ]
 
-    should_mux = _should_mux_after_download(args, mux_imports, downloaded_paths, hydrated)
+    with mux_step("prepare", "decide whether to mux"):
+        should_mux = _should_mux_after_download(args, mux_imports, downloaded_paths, hydrated)
     protected_paths = list(downloaded_paths)
     if should_mux:
         # Track checkpoints replace redundant parts as each track completes.
         # Do not remove those checkpoints before mux AND final commit succeed.
-        vvc_vod = _tracks_include_vvc(downloaded_tracks)
-        mux_format = _mux_format_for_tracks(downloaded_tracks, args, live=False)
-        mux_destination = _mux_output_path(
-            mux_target,
-            args.save_name,
-            default_save_base,
-            mux_format,
-            force_suffix=vvc_vod or _muxer_for_tracks(downloaded_tracks, args, live=False) == "mp4box",
-        )
-        mux_output = _stage_artifact_path(task_workspace, mux_destination)
-        args._unidown_commit_targets[mux_output] = mux_destination
-        task_line = _TaskStatusLine(
-            mux_output,
-            task_started_at,
-            colors,
-            _embedding_message_emitter(args, transient=True),
-        )
-        with task_line.spinning("Muxing {spinner}"):
-            muxed = mux_files(
-                _mux_inputs_for_tracks(
-                    downloaded_tracks,
-                    getattr(args, "default_audio", "auto"),
-                    getattr(args, "default_subtitle", "auto"),
-                    subtitle_output=getattr(args, "subtitle_output", "muxed"),
-                ),
+        with mux_step("prepare", "plan staged output and input tracks"):
+            vvc_vod = _tracks_include_vvc(downloaded_tracks)
+            mux_format = _mux_format_for_tracks(downloaded_tracks, args, live=False)
+            muxer = _muxer_for_tracks(downloaded_tracks, args, live=False)
+            mux_destination = _mux_output_path(
+                mux_target,
+                args.save_name,
+                default_save_base,
+                mux_format,
+                force_suffix=vvc_vod or muxer == "mp4box",
+            )
+            mux_output = _stage_artifact_path(task_workspace, mux_destination)
+            args._unidown_commit_targets[mux_output] = mux_destination
+            task_line = _TaskStatusLine(
                 mux_output,
-                muxer=_muxer_for_tracks(downloaded_tracks, args, live=False),
+                task_started_at,
+                colors,
+                _embedding_message_emitter(args, transient=True),
+            )
+            mux_inputs = _mux_inputs_for_tracks(
+                downloaded_tracks,
+                getattr(args, "default_audio", "auto"),
+                getattr(args, "default_subtitle", "auto"),
+                subtitle_output=getattr(args, "subtitle_output", "muxed"),
+            )
+        with mux_step("dispatch", "run final mux", tool=muxer), task_line.spinning("Muxing {spinner}"):
+            muxed = mux_files(
+                mux_inputs,
+                mux_output,
+                muxer=muxer,
                 imports=mux_imports_for_output,
                 chapters_file=getattr(args, "chapters_file", None),
                 force_vvc_mp4=True,
                 default_audio=getattr(args, "default_audio", "auto"),
                 default_subtitle=getattr(args, "default_subtitle", "auto"),
             )
-        task_line.update("Muxed ✓", done=True)
-        _log_line(args, f"Muxed: {muxed}")
-        _log_line(args, f"Elapsed: {format_time(max(0.0, time.monotonic() - task_started_at)) or '0s'}")
+        with mux_step("status", "report mux completion", tool=muxer):
+            task_line.update("Muxed ✓", done=True)
+            _log_line(args, f"Muxed: {muxed}")
+            _log_line(args, f"Elapsed: {format_time(max(0.0, time.monotonic() - task_started_at)) or '0s'}")
         protected_paths = [muxed]
         if getattr(args, "subtitle_output", "muxed") == "external":
             protected_paths.extend(track.path for track in downloaded_tracks if _is_subtitle_stream(track.stream))
@@ -8931,6 +8939,7 @@ def _publish_no_replace(source: Path, destination: Path) -> None:
         source.unlink()
 
 
+@mux_step("commit", "publish staged file")
 def _move_staged_artifact(source: Path, destination: Path) -> Path:
     """Resolve filename collisions at commit time, not just before muxing."""
 
@@ -8971,6 +8980,7 @@ def _move_staged_artifact(source: Path, destination: Path) -> Path:
             partial.unlink(missing_ok=True)
 
 
+@mux_step("commit", "commit delivery outputs")
 def _commit_task_outputs(
     args: argparse.Namespace,
     output_dir: Path,
@@ -10576,12 +10586,14 @@ def _hydrate_stream(stream, headers: dict[str, str], no_probe: bool, base_url: s
         return stream
     if stream.manifest_type not in {"hls", "m3u"}:
         return stream
+    parent_vars = stream.extra.get("_hls_parent_variables") or stream.extra.get("hls_variables")
     detail_streams = parse_source(
         stream.url,
         headers=headers,
         probe_direct=not no_probe,
         fetch_child_playlists=True,
         base_url=base_url,
+        **({"hls_variables": parent_vars} if parent_vars else {}),
     )
     if not detail_streams:
         return stream

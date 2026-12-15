@@ -439,7 +439,7 @@ class NativeDownloaderBackend:
         from .detect import guess_kind
         from .loader import load_text
         from .parser import _headers_with_resource_cookies
-        from .parsers.hls import parse_hls
+        from .parsers.hls import freeze_hls_imports, parse_hls
 
         if depth >= 12:
             raise ManifestSourceError("Manifest source nesting/cycle exceeds the supported limit.")
@@ -502,7 +502,11 @@ class NativeDownloaderBackend:
             media_text = media.text or ""
             if any(tag in media_text for tag in ("#EXT-X-STREAM-INF:", "#EXT-X-MEDIA:")):
                 raise ManifestSourceError("A media playlist unexpectedly points to another master playlist.")
-            parsed = parse_hls(media.uri, media_text, headers=headers, fetch_child_playlists=False)
+            try:
+                media_text = freeze_hls_imports(media_text, child.extra.get("_hls_parent_variables"))
+            except ValueError as exc:
+                raise ManifestSourceError(str(exc)) from exc
+            parsed = parse_hls(media.uri, media_text, headers=child_headers, fetch_child_playlists=False)
             if len(parsed) != 1 or not parsed[0].segments or parsed[0].is_live:
                 raise ManifestSourceError("A source is not a finite media playlist; no partial export was written.")
             return {

@@ -2613,6 +2613,15 @@ ModalScreen {
 #modal-card.modal-card-flex {
     height: 86%;
 }
+#modal-card.ready-tools {
+    max-height: 24;
+}
+#modal-card.ready-tools #ready-setup-list {
+    min-height: 1;
+}
+#modal-card.ready-tools .modal-card-help {
+    max-height: 4;
+}
 #modal-card.appearance-modal {
     max-height: 92%;
 }

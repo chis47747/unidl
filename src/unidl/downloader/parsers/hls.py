@@ -32,18 +32,95 @@ class HlsKeyInfo:
     key_iv: bytes | None = None
 
 
+_HLS_VAR_RE = re.compile(r"\{\$([A-Za-z0-9_-]+)\}")
+
+
+def _query_params_map(uri: str) -> dict[str, str]:
+    if "?" not in uri:
+        return {}
+    return dict(parse_qsl(urlparse(uri).query, keep_blank_values=True))
+
+
+def _apply_hls_define(
+    attrs: dict[str, str],
+    local_vars: dict[str, str],
+    *,
+    uri: str = "",
+    parent_vars: dict[str, str] | None = None,
+) -> None:
+    name = attrs.get("NAME")
+    if name and "VALUE" in attrs:
+        local_vars[name] = attrs["VALUE"]
+        return
+    imported = attrs.get("IMPORT")
+    if imported and parent_vars and imported in parent_vars:
+        local_vars[imported] = parent_vars[imported]
+        return
+    qparam = attrs.get("QUERYPARAM")
+    if qparam and uri:
+        params = _query_params_map(uri)
+        if qparam in params:
+            local_vars[qparam] = params[qparam]
+
+
+def _expand_hls_variables(value: str, variables: dict[str, str] | None) -> str:
+    if not value or not variables or "{$" not in value:
+        return value
+    return _HLS_VAR_RE.sub(lambda match: variables.get(match.group(1), match.group(0)), value)
+
+
+def _collect_hls_defines(
+    uri: str,
+    lines: list[str],
+    parent_vars: dict[str, str] | None = None,
+) -> dict[str, str]:
+    variables: dict[str, str] = {}
+    for line in lines[1:]:
+        if line.startswith("#EXT-X-DEFINE:"):
+            attrs = parse_attribute_list(line.split(":", 1)[1])
+            _apply_hls_define(attrs, variables, uri=uri, parent_vars=parent_vars)
+    return variables
+
+
+def freeze_hls_imports(text: str, parent_vars: dict[str, str] | None) -> str:
+    """Make a media snapshot self-contained without copying unrelated master variables."""
+    if "#EXT-X-DEFINE:" not in text:
+        return text
+    imports: dict[str, str] = {}
+    output = []
+    for line in text.splitlines(keepends=True):
+        if line.strip().startswith("#EXT-X-DEFINE:"):
+            name = parse_attribute_list(line.strip().split(":", 1)[1]).get("IMPORT")
+            if name:
+                if not parent_vars or name not in parent_vars:
+                    raise ValueError(f"Missing HLS variable imported from the master playlist: {name}")
+                imports[name] = parent_vars[name]
+                continue
+        output.append(_expand_hls_variables(line, imports))
+    return "".join(output)
+
+
 def parse_hls(
     uri: str,
     text: str,
     headers: dict[str, str] | None = None,
     fetch_child_playlists: bool = True,
+    variables: dict[str, str] | None = None,
 ) -> list[StreamInfo]:
     lines = _meaningful_lines(text)
     if not lines or not lines[0].startswith("#EXTM3U"):
         raise ValueError("Not an M3U/M3U8 playlist.")
 
+    local_vars = _collect_hls_defines(uri, lines, parent_vars=variables)
+    if local_vars:
+        lines = [_expand_hls_variables(line, local_vars) for line in lines]
     if _is_master(lines):
-        return _parse_master(uri, lines, headers=headers, fetch_child_playlists=fetch_child_playlists)
+        streams = _parse_master(uri, lines, headers, fetch_child_playlists, local_vars)
+        if local_vars:
+            for stream in streams:
+                stream.extra["hls_variables"] = dict(local_vars)
+                stream.extra["_hls_parent_variables"] = dict(local_vars)
+        return streams
     if _looks_like_hls_media(lines):
         summary = _parse_media_playlist(uri, lines)
         media_type = _infer_media_type_from_segments(summary.segments)
@@ -64,6 +141,8 @@ def parse_hls(
                 is_live=summary.is_live,
                 segments=summary.segments,
                 extra={
+                    **({"_hls_parent_variables": dict(variables)} if variables else {}),
+                    **({"hls_variables": local_vars} if local_vars else {}),
                     "media_sequence": summary.media_sequence,
                     "target_duration": summary.target_duration,
                     "key_id": _summary_or_session_key_id(summary, None),
@@ -80,6 +159,7 @@ def _parse_master(
     lines: list[str],
     headers: dict[str, str] | None,
     fetch_child_playlists: bool,
+    parent_vars: dict[str, str] | None = None,
 ) -> list[StreamInfo]:
     streams: list[StreamInfo] = []
     pending_variant: dict[str, str] | None = None
@@ -101,7 +181,7 @@ def _parse_master(
             if not child_uri:
                 continue
             child_url = join_uri(uri, child_uri)
-            summary = _load_child_summary(child_url, headers, fetch_child_playlists)
+            summary = _load_child_summary(child_url, headers, fetch_child_playlists, parent_vars)
             hint = media_hints.get((media_type, attrs.get("GROUP-ID") or ""))
             media_session_key = session_key if media_type not in {"subtitle", "subtitles", "text"} else None
             _apply_session_key_to_summary(summary, media_session_key)
@@ -149,7 +229,9 @@ def _parse_master(
         elif line.startswith("#"):
             continue
         elif pending_variant is not None:
-            streams.append(_stream_from_variant(uri, line, pending_variant, headers, fetch_child_playlists, session_key))
+            streams.append(_stream_from_variant(
+                uri, line, pending_variant, headers, fetch_child_playlists, session_key, parent_vars,
+            ))
             pending_variant = None
 
     from ..captions import add_caption_rows
@@ -342,13 +424,14 @@ def _stream_from_variant(
     headers: dict[str, str] | None,
     fetch_child_playlists: bool,
     session_key: HlsKeyInfo | None = None,
+    parent_vars: dict[str, str] | None = None,
 ) -> StreamInfo:
     child_url = join_uri(master_uri, child_reference)
     codecs = attrs.get("CODECS")
     media_type = _infer_media_type_from_variant(attrs)
     if media_type == "video" and not pretty_codec(codecs, "video") and looks_like_h266(child_url, codecs):
         codecs = "H.266"
-    summary = _load_child_summary(child_url, headers, fetch_child_playlists)
+    summary = _load_child_summary(child_url, headers, fetch_child_playlists, parent_vars)
     _apply_session_key_to_summary(summary, session_key)
     bandwidth = _int_or_none(attrs.get("AVERAGE-BANDWIDTH")) or _int_or_none(attrs.get("BANDWIDTH"))
     stream = StreamInfo(
@@ -475,6 +558,7 @@ def _load_child_summary(
     child_url: str,
     headers: dict[str, str] | None,
     fetch_child_playlists: bool,
+    parent_vars: dict[str, str] | None = None,
 ) -> MediaPlaylistSummary | None:
     if not fetch_child_playlists:
         return None
@@ -485,6 +569,9 @@ def _load_child_summary(
     child_lines = _meaningful_lines(child.text or "")
     if not _looks_like_hls_media(child_lines):
         return None
+    local_vars = _collect_hls_defines(child.uri, child_lines, parent_vars)
+    if local_vars:
+        child_lines = [_expand_hls_variables(line, local_vars) for line in child_lines]
     return _parse_media_playlist(child.uri, child_lines)
 
 

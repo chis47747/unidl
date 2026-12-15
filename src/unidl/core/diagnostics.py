@@ -204,17 +204,22 @@ class DebugRecorder:
             return
         text = _safe_log_text(message)
         with self._lock:
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with self.path.open("a", encoding="utf-8") as file:
-                    for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines() or [""]:
-                        file.write(f"[{_timestamp()}] [{self.session_id}] [{event}] {line}\n")
-            except OSError:
+            if not self._write_text(event, text):
                 return
             self._write_jsonl(event=event, message=text)
 
-    def record_event(self, event: str, *, stage: str = "", **fields: Any) -> None:
-        """Write one structured, redacted JSONL diagnostic event."""
+    def _write_text(self, event: str, text: str) -> bool:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as file:
+                for line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines() or [""]:
+                    file.write(f"[{_timestamp()}] [{self.session_id}] [{event}] {line}\n")
+        except OSError:
+            return False
+        return True
+
+    def record_event(self, event: str, *, stage: str = "", mirror_text: str = "", **fields: Any) -> None:
+        """Write a structured JSONL event and optionally mirror it to the text log."""
         if self._closed:
             return
         safe_fields = {
@@ -222,6 +227,8 @@ class DebugRecorder:
             for key, value in fields.items()
         }
         with self._lock:
+            if mirror_text:
+                self._write_text(event, _safe_log_text(mirror_text))
             self._write_jsonl(event=event, stage=stage, data=safe_fields)
 
     def _write_jsonl(

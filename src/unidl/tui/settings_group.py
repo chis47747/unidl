@@ -55,6 +55,7 @@ SETTINGS_GROUPS = {
             "completion_alert",
             "poster_preview",
             "interface_locale",
+            "service_list_view",
             "beta_interface",
             "beta_auto_results",
             "debug",
@@ -198,7 +199,7 @@ SETTINGS_GROUP_LAYOUTS: dict[str, tuple[_GroupTab, ...]] = {
                 _GroupSection(
                     "settings.section.language_home",
                     "Language, home & diagnostics",
-                    ("interface_locale", "beta_interface", "beta_auto_results", "debug"),
+                    ("interface_locale", "service_list_view", "beta_interface", "beta_auto_results", "debug"),
                 ),
             ),
         ),

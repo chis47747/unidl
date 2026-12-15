@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.8.9] - 2026-12-15
+
+### Home and setup
+
+- Added a Service list view option to interface settings and kept keyboard focus when pinning or unpinning a service.
+- Fixed service selection when one platform appeared in multiple DRM groups.
+- Stabilized the External tool setup dialog while it checked which tools were installed.
+
+### HLS and live recording
+
+- Added HLS playlist variable support during initial loading, child-playlist refreshes, and manifest export.
+- Skipped declared live HLS gaps and aligned matching audio and video intervals.
+- Kept live-edge recovery within the configured retry budget.
+
+### Mux diagnostics
+
+- Added debug events that identified the failing mux stage, tool, call site, and OS error number without logging tool arguments or media URLs.
+
+### Rust crypto kernel
+
+- Included the optional Rust 0.1.1 kernel for macOS, Linux, and Windows on x86-64 and ARM64, with SHA-256 checksums, in the GitHub Release.
+
 ## [2.8.8] - 2026-12-13
 
 ### Home and service views

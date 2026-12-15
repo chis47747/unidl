@@ -52,6 +52,7 @@ from .bidi import escape_markup, visual_markup
 from .cells import ServiceCell
 from .chrome import Chrome, KeyBar, StatusChip
 from .input import ClipboardInput as Input
+from .settings_layout import report_save_error
 
 #: target width of one cell: the number, the brand, and the service tag. Wide
 #: enough for the longest brand plus a four-character tag, which at every width
@@ -149,6 +150,7 @@ class HomeScreen(Screen):
         self._grids: list[Grid] = []
         self._numbered: dict[int, type[Service]] = {}
         self._built_service_ids: tuple[str, ...] = ()
+        self._built_view = ""
         self._no_match: Static | None = None
         self._chip_widths: dict[str, int] = {}
         self._ready_result: tuple[str, int, int] | None = None
@@ -765,6 +767,8 @@ class HomeScreen(Screen):
         current = self._service_view()
         view = SERVICE_VIEWS[(SERVICE_VIEWS.index(current) + 1) % len(SERVICE_VIEWS)]
         self.app.globals.set("service_list_view", view)
+        if report_save_error(self.app, tr("setting.service_list_view")):
+            return
         needle = self.query_one("#filter", Input).value
         await self._rebuild_services(needle)
         self.query_one("#filter", Input).focus()
@@ -932,6 +936,7 @@ class HomeScreen(Screen):
 
         services = list(self.app.home_services)
         self._built_service_ids = tuple(service.ID for service in services)
+        self._built_view = self._service_view()
         self._built_pinned_ids = (
             self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
         )
@@ -1090,16 +1095,22 @@ class HomeScreen(Screen):
             groups.append((label, tr("home.count_available", count=len(group)), group))
         return groups
 
-    def action_toggle_pin_service(self) -> None:
-        """Pin or unpin the currently highlighted service on the classic grid."""
-        if not self.USES_SERVICE_GRID or not self._visible:
+    async def action_toggle_pin_service(self) -> None:
+        """Pin the focused grid service, retaining keyboard focus after regrouping."""
+        cell = self.app.focused
+        if not self.USES_SERVICE_GRID or not isinstance(cell, ServiceCell) or not cell.display:
             return
-        idx = max(0, min(self._cursor, len(self._visible) - 1))
-        service = self._visible[idx].service
+        service = cell.service
         pinned = self.app.toggle_pin_service(service)
-        found = self.query("#filter")
-        needle = found.first(Input).value if found else ""
-        self.run_worker(self._rebuild_services(needle), exclusive=True, group="home-grid")
+        if report_save_error(self.app, service.NAME):
+            return
+        needle = self.query_one("#filter", Input).value
+        await self._rebuild_services(needle)
+        for section in self._shown():
+            match = next((item for item in section if item.service.ID == service.ID), None)
+            if match is not None:
+                match.focus()
+                break
         msg = (
             tr("home.notify.pinned", name=service.NAME, default=f"Pinned {service.NAME}")
             if pinned
@@ -1171,8 +1182,10 @@ class HomeScreen(Screen):
             current_pinned = (
                 self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
             )
-            if current_ids != self._built_service_ids or current_pinned != getattr(
-                self, "_built_pinned_ids", ()
+            if (
+                current_ids != self._built_service_ids
+                or current_pinned != getattr(self, "_built_pinned_ids", ())
+                or self._service_view() != self._built_view
             ):
                 self.run_worker(
                     self._rebuild_services(needle),
@@ -1344,8 +1357,8 @@ class HomeScreen(Screen):
         if exact is not None:
             return exact
 
-        shown = [cell for section in self._shown() for cell in section]
-        return shown[0].service if len(shown) == 1 else None
+        shown = {cell.service.ID: cell.service for section in self._shown() for cell in section}
+        return next(iter(shown.values())) if len(shown) == 1 else None
 
     async def action_reload_service(self) -> None:
         """Explicitly reload one service package; never watch or patch sessions."""

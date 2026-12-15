@@ -25,6 +25,7 @@ from urllib.error import HTTPError
 
 from ..core.delivery import LiveSourceExpired, LiveSourceRenewal
 from ..core.network import NetworkCancellation
+from .mux_diagnostics import mux_tool_launch
 
 if TYPE_CHECKING:
     from .models import SegmentInfo, StreamInfo
@@ -442,10 +443,12 @@ def managed_popen(*args, **kwargs) -> subprocess.Popen:
     _apply_child_proxy_environment(kwargs)
     runtime = current_download_runtime()
     if runtime is None:
-        return subprocess.Popen(*args, **kwargs)
+        with mux_tool_launch():
+            return subprocess.Popen(*args, **kwargs)
     if os.name == "posix" and "start_new_session" not in kwargs:
         kwargs["start_new_session"] = True
-    process = subprocess.Popen(*args, **kwargs)
+    with mux_tool_launch():
+        process = subprocess.Popen(*args, **kwargs)
     return runtime.register_process(
         process,
         process_group=bool(kwargs.get("start_new_session", False)),
