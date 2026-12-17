@@ -1386,6 +1386,7 @@ class Vaults:
         local_names: Iterable[str] | None = None,
         remote_names: Iterable[str] | None = None,
         include_managed: bool = True,
+        exclude_names: Iterable[str] | None = None,
         **meta: Any,
     ) -> int:
         """Push to every enabled vault that takes writes. Returns the local count.
@@ -1407,6 +1408,7 @@ class Vaults:
             local_names=local_names,
             remote_names=remote_names,
             include_managed=include_managed,
+            exclude_names=exclude_names,
             **meta,
         )
         local = [report.added for report in reports if not report.remote and not report.error]
@@ -1423,6 +1425,7 @@ class Vaults:
         local_names: Iterable[str] | None = None,
         remote_names: Iterable[str] | None = None,
         include_managed: bool = True,
+        exclude_names: Iterable[str] | None = None,
         **meta: Any,
     ) -> list[VaultWriteResult]:
         """Push a batch and retain each destination's result for the TUI.
@@ -1433,6 +1436,7 @@ class Vaults:
         success look like a complete remote success.
         """
         entries = list(pairs)
+        excluded = {str(n).strip().casefold() for n in (exclude_names or ()) if str(n).strip()}
         reports: list[VaultWriteResult] = []
         for vault in self.enabled(
             use_local=use_local,
@@ -1441,6 +1445,8 @@ class Vaults:
             remote_names=remote_names,
             include_managed=include_managed,
         ):
+            if excluded and vault.name.casefold() in excluded:
+                continue
             if vault.no_push:
                 reports.append(VaultWriteResult(vault.name, vault.remote, skipped="read only"))
                 continue

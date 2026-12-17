@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import os
 import re
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Thread
 from typing import Any
 from urllib.parse import urlparse
 
-from textual import events
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -950,6 +953,13 @@ class VaultPolicyScreen(ModalScreen[bool]):
             self.action_cancel()
 
 
+class VaultDiscoveryFinished(Message, bubble=False):
+    def __init__(self, candidates: list[vaults.VaultDescriptor], error: str | None = None):
+        super().__init__()
+        self.candidates = candidates
+        self.error = error
+
+
 class ResourceManagerScreen(Screen[None]):
     """Manage remote CDMs plus local/remote vault backends from global settings."""
 
@@ -973,6 +983,7 @@ class ResourceManagerScreen(Screen[None]):
         super().__init__()
         self._tab = "cdm"
         self._rows: list[ResourceRow | None] = []
+        self._scanning_local_vaults = False
 
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
@@ -1129,25 +1140,8 @@ class ResourceManagerScreen(Screen[None]):
                         entry,
                     )
                 )
-        # Discovery is intentionally read-only until the user imports a file.
-        # Showing these rows makes every project database visible without silently
-        # adding it to the runtime vault chain.
-        for candidate in vaults.discovered_local_vaults(self.app.config):
-            local.append(
-                ResourceRow(
-                    "vault-discovered",
-                    candidate.name,
-                    f"{candidate.detail} · {tr('resource.not_imported')}",
-                    False,
-                    {
-                        "type": "sqlite",
-                        "name": candidate.name,
-                        "path": str(candidate.path),
-                        "enabled": True,
-                        "_discovered": True,
-                    },
-                )
-            )
+        # Mounting or repainting this tab must not touch the filesystem.
+        # Unconfigured DBs are discovered only via the explicit Import action.
         rows: list[ResourceRow | None] = []
         if local:
             rows.append(None)
@@ -1180,7 +1174,7 @@ class ResourceManagerScreen(Screen[None]):
                 headers.append(tr("resource.section.remote_cdms"))
         else:
             headers = []
-            if any(row is not None and row.kind in {"vault-local", "vault-discovered"} for row in self._rows):
+            if any(row is not None and row.kind == "vault-local" for row in self._rows):
                 headers.append(tr("resource.section.local_vaults"))
             if any(row is not None and row.kind == "vault-remote" for row in self._rows):
                 headers.append(tr("resource.section.remote_vaults"))
@@ -1199,9 +1193,7 @@ class ResourceManagerScreen(Screen[None]):
         self._refresh_actions()
 
     def _row_markup(self, row: ResourceRow) -> SettingRow:
-        if row.kind == "vault-discovered":
-            enabled = f"[$accent]{tr('resource.discovered')}[/]"
-        elif row.kind in {"drm-system", "cdm-rules"}:
+        if row.kind in {"drm-system", "cdm-rules"}:
             enabled = ""
         else:
             enabled = f"[$ok]{tr('resource.enabled')}[/]" if row.enabled else f"[$warn]{tr('resource.disabled')}[/]"
@@ -1240,9 +1232,12 @@ class ResourceManagerScreen(Screen[None]):
         use.display = not vault_tab
         self.query_one("#resource-policy", Button).display = vault_tab
         self.query_one("#resource-add", Button).display = True
-        self.query_one("#resource-add-local", Button).display = vault_tab
+        import_local = self.query_one("#resource-add-local", Button)
+        import_local.display = vault_tab
+        import_local.disabled = self._scanning_local_vaults
+        import_local.label = tr("resource.scanning_local" if self._scanning_local_vaults else "resource.import_local")
         self.query_one("#resource-toggle", Button).display = True
-        self.query_one("#resource-edit", Button).disabled = selected is None or selected.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local", "vault-local", "vault-discovered"}
+        self.query_one("#resource-edit", Button).disabled = selected is None or selected.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local", "vault-local"}
         self.query_one("#resource-toggle", Button).disabled = selected is None or selected.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local"}
         self.query_one("#resource-delete", Button).disabled = selected is None or selected.kind not in {"cdm-remote", "vault-remote"}
         bar = self.query(KeyBar)
@@ -1385,11 +1380,53 @@ class ResourceManagerScreen(Screen[None]):
             self.app.push_screen(_RemoteVaultEditor(), self._save_remote_vault)
 
     def action_add_local(self) -> None:
-        """Import one or more discovered SQLite key vaults in one confirmation."""
+        """Find unconfigured SQLite vaults without blocking the UI or shutdown."""
         if self._tab != "vault":
             self.notify(tr("resource.notify.open_vaults"), timeout=4)
             return
-        candidates = vaults.discovered_local_vaults(self.app.config)
+        if self._scanning_local_vaults:
+            return
+        config = copy(self.app.config)
+        scan_lock = self.app.local_vault_scan_lock
+        if not scan_lock.acquire(blocking=False):
+            self.notify(tr("resource.notify.scan_busy"), timeout=4)
+            return
+        self._scanning_local_vaults = True
+
+        def scan() -> None:
+            try:
+                message = VaultDiscoveryFinished(vaults.discovered_local_vaults(config))
+            except Exception as exc:
+                message = VaultDiscoveryFinished([], str(exc) or type(exc).__name__)
+            finally:
+                scan_lock.release()
+            try:
+                self.post_message(message)
+            except RuntimeError:
+                pass  # The UI event loop closed while the disk read finished.
+
+        # A network drive can block in the OS even after a task is cancelled.
+        # A daemon thread keeps that read out of the loop's shutdown wait.
+        try:
+            Thread(target=scan, name="unidl-local-vault-discovery", daemon=True).start()
+        except RuntimeError as exc:
+            scan_lock.release()
+            self._vault_discovery_finished(VaultDiscoveryFinished([], str(exc) or type(exc).__name__))
+        else:
+            self._refresh_actions()
+
+    @on(VaultDiscoveryFinished)
+    def _vault_discovery_finished(self, event: VaultDiscoveryFinished) -> None:
+        self._scanning_local_vaults = False
+        if not self.is_attached:
+            return
+        self._refresh_actions()
+        if self._tab != "vault" or self.app.screen is not self:
+            return
+        if event.error is not None:
+            self.notify(tr("resource.notify.import_fail", error=event.error), severity="error", timeout=8)
+            return
+        candidates = event.candidates
         if not candidates:
             self.notify(
                 tr("resource.notify.no_sqlite", path=self.app.config.paths.home / "db"),
@@ -1431,9 +1468,6 @@ class ResourceManagerScreen(Screen[None]):
         row = self._selected()
         if row is None or row.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local"}:
             self.notify(tr("resource.notify.local_toggle"), timeout=5)
-            return
-        if row.kind == "vault-discovered":
-            self._import_local_candidates([row])
             return
         entries = self._remote_cdms() if row.kind == "cdm-remote" else self._vault_entries()
         if not entries and row.kind == "vault-local":
@@ -1488,10 +1522,9 @@ class ResourceManagerScreen(Screen[None]):
         self.app.push_screen(VaultPolicyScreen(self.app.globals), lambda _changed: self.rebuild())
 
     # --------------------------------------------------------------- mutation
-    def _import_local_candidates(self, candidates: list[Any]) -> None:
+    def _import_local_candidates(self, candidates: list[vaults.VaultDescriptor]) -> None:
         """Persist selected discovery rows as explicit local vault entries."""
-        selected = [candidate for candidate in candidates if candidate]
-        if not selected:
+        if not candidates:
             self.notify(tr("resource.notify.none_selected"), timeout=4)
             return
         entries = self._vault_entries()
@@ -1517,18 +1550,9 @@ class ResourceManagerScreen(Screen[None]):
             except OSError:
                 existing_paths.add(Path(os.path.abspath(path)))
         added = 0
-        for candidate in selected:
-            if isinstance(candidate, ResourceRow):
-                candidate = candidate.entry or {}
-            if isinstance(candidate, vaults.VaultDescriptor):
-                name = candidate.name
-                path = candidate.path
-            elif isinstance(candidate, dict):
-                name = _text(candidate.get("name"))
-                raw_path = _text(candidate.get("path"))
-                path = Path(raw_path) if raw_path else None
-            else:
-                continue
+        for candidate in candidates:
+            name = candidate.name
+            path = candidate.path
             if not name or path is None:
                 continue
             path = path.expanduser()

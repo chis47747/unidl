@@ -2,6 +2,21 @@
 
 [English](writing-a-service.md) | [简体中文](zh-CN/writing-a-service.md)
 
+## In-app service help
+
+Place an optional UTF-8 `README.md` (up to 128 KiB) in the installed service
+package root, beside `__init__.py` for a source service or the root
+`service.toml` for a compiled-only bundle. Include the README when distributing
+the service; for multi-variant bundles, include it once at the root, not inside
+each platform variant. No Python changes or config setting are required.
+
+UniDL shows a **(?)** next to the service identity when the file exists.
+Click it or press **?** to open the scrollable Markdown help; **Esc** closes it.
+Use it for sign-in steps, troubleshooting, supported features, and DRM
+requirements. Only include user-facing information; never include account
+details, tokens, content keys, or internal implementation notes. Links and
+images do not open or fetch external resources in the viewer.
+
 ## Dolby Vision hybrid output
 
 The global `dolby_vision_hybrid` setting is an output transformation, not a

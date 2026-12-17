@@ -954,6 +954,40 @@ Screen {
     padding: 1 2 0 2;
     color: $foreground;
 }
+#service-ident-row {
+    height: 2;
+    padding: 1 2 0 2;
+}
+#service-ident-row #ident-line {
+    width: auto;
+    height: 1;
+    padding: 0;
+    text-wrap: nowrap;
+}
+#service-help-button {
+    width: 3;
+    height: 1;
+    margin-left: 1;
+    padding: 0;
+    content-align: center middle;
+    color: $accent;
+}
+#service-help-button:hover {
+    color: $foreground;
+    background: $hover;
+}
+#service-help-card {
+    width: 90%;
+    max-width: 92;
+    height: 82%;
+    padding: 1 2;
+    border: round $rule;
+    background: $panel;
+}
+#service-help-scroll {
+    height: 1fr;
+    scrollbar-size: 1 1;
+}
 #param-line {
     height: 1;
     padding: 0 2;

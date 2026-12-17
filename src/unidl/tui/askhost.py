@@ -162,6 +162,7 @@ class AskHost(Screen):
         Binding("ctrl+l", "toggle_log", "Log", show=True),
         Binding("ctrl+g", "toggle_log_search", "Search log", show=False),
         Binding("ctrl+p", "command_palette", "Commands", show=True),
+        Binding("question_mark", "service_help_shortcut", show=False),
         Binding("space", "noop", "Toggle", show=True),
         Binding("enter", "confirm", "Confirm", show=True),
         # Copying what a manual step is waiting on. Bound here rather than on the
@@ -298,8 +299,42 @@ class AskHost(Screen):
 
     def compose_identity(self) -> ComposeResult:
         """Rows above the content: who and where you are. Subclasses add to it."""
-        yield Static("", id="ident-line")
+        yield from self.compose_service_identity()
         yield Static("", id="param-line")
+
+    def compose_service_identity(self) -> ComposeResult:
+        from .service_help import service_readme
+
+        if service_readme(self.service) is None:
+            yield Static("", id="ident-line")
+            return
+        with Horizontal(id="service-ident-row"):
+            yield Static("", id="ident-line")
+            help_chip = StatusChip("service_help", id="service-help-button")
+            help_chip.update("(?)")
+            help_chip.tooltip = tr("service.help.button")
+            yield help_chip
+
+    def action_service_help_shortcut(self) -> None:
+        from textual.widgets import Input, TextArea
+
+        if not isinstance(self.focused, (Input, TextArea)):
+            self.action_service_help()
+
+    def action_service_help(self) -> None:
+        from .service_help import ServiceHelpScreen, read_service_help, service_readme
+
+        if not self.query("#service-help-button"):
+            return
+        path = service_readme(self.service)
+        try:
+            document = read_service_help(path) if path is not None else ""
+        except (OSError, ValueError):
+            document = ""
+        if not document.strip():
+            self.notify(tr("service.help.unavailable"), severity="warning")
+            return
+        self.app.push_screen(ServiceHelpScreen(self.service.NAME, document))
 
     def compose_content(self) -> ComposeResult:
         yield from self.compose_ask_area()
@@ -398,6 +433,8 @@ class AskHost(Screen):
         self._render_log_header()
         self._render_status()
         self.refresh_after_settings()
+        for chip in self.query("#service-help-button"):
+            chip.tooltip = tr("service.help.button")
 
     def refresh_after_settings(self) -> None:
         # The device may have been changed from the main screen while this session
@@ -474,9 +511,11 @@ class AskHost(Screen):
         line = self.query("#ident-line")
         if not line:
             return
-        line.first(Static).update(
-            join_fitted(self._identity_bits(), self.size.width, "  [$gutter]·[/]  ")
-        )
+        label = line.first(Static)
+        has_help = bool(self.query("#service-help-button"))
+        if has_help:
+            label.styles.max_width = max(1, self.size.width - 8)
+        label.update(join_fitted(self._identity_bits(), self.size.width, "  [$gutter]·[/]  ", padding=8 if has_help else 4))
 
     def _render_params(self) -> None:
         """The settings that will shape whatever this screen does next."""

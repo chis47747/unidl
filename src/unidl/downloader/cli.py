@@ -1066,7 +1066,8 @@ def _download_impl(args: argparse.Namespace) -> int:
             stack.enter_context(task_cache_lock(task_temp_root, lambda: _checkpoint_embedding(args)))
         _migrate_legacy_task_temp_roots(args, hydrated, default_save_base, task_temp_root)
     args._unidown_task_temp_root = task_temp_root
-    task_workspace = _task_workspace_root(args, task_temp_root, output_dir)
+    with mux_step("prepare", "create task workspace"):
+        task_workspace = _task_workspace_root(task_temp_root)
     args._unidown_task_workspace = task_workspace
     args._unidown_commit_targets = {}
     args._unidown_sibling_failure = threading.Event()
@@ -8863,22 +8864,10 @@ def _task_temp_root(args: argparse.Namespace, streams, default_save_base: str | 
     )
 
 
-def _task_workspace_root(
-    args: argparse.Namespace,
-    task_temp_root: Path,
-    output_dir: Path,
-) -> Path:
-    """Choose a per-task assembly directory without mixing files into output."""
+def _task_workspace_root(task_temp_root: Path) -> Path:
+    """Stage tracks and mux output on the temporary filesystem, regardless of destination."""
 
-    cache_parent = Path(task_temp_root).expanduser().parent
-    output_parent = Path(output_dir).expanduser()
-    cache_parent.mkdir(parents=True, exist_ok=True)
-    output_parent.mkdir(parents=True, exist_ok=True)
-    try:
-        same_device = cache_parent.stat().st_dev == output_parent.stat().st_dev
-    except OSError:
-        same_device = True
-    parent = cache_parent if same_device else output_parent / ".unidl-work"
+    parent = Path(task_temp_root).expanduser().parent
     run_id = uuid.uuid4().hex[:12]
     root = bounded_path(
         parent / f".{Path(task_temp_root).name}.{run_id}.work",
@@ -8940,7 +8929,12 @@ def _publish_no_replace(source: Path, destination: Path) -> None:
 
 
 @mux_step("commit", "publish staged file")
-def _move_staged_artifact(source: Path, destination: Path) -> Path:
+def _move_staged_artifact(
+    source: Path,
+    destination: Path,
+    *,
+    checkpoint: Callable[[], None] | None = None,
+) -> Path:
     """Resolve filename collisions at commit time, not just before muxing."""
 
     source = Path(source).expanduser()
@@ -8961,23 +8955,38 @@ def _move_staged_artifact(source: Path, destination: Path) -> Path:
             except FileExistsError:
                 continue
             except OSError as exc:
-                if exc.errno != errno.EXDEV or partial is not None:
+                # Windows ERROR_NOT_SAME_DEVICE may be reported via winerror.
+                if partial is not None or not (exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17):
                     raise
-                descriptor, name = tempfile.mkstemp(prefix=".unidl-", suffix=".commit", dir=destination.parent)
-                os.close(descriptor)
-                partial = Path(name)
-                shutil.copy2(windows_long_path(source), windows_long_path(partial))
+                with mux_step("commit", "copy finished file to destination volume"):
+                    descriptor, name = tempfile.mkstemp(
+                        prefix=".unidl-", suffix=".commit", dir=windows_long_path(destination.parent),
+                    )
+                    partial = destination.parent / Path(name).name
+                    # The destination only needs the bytes, not source filesystem metadata.
+                    with os.fdopen(descriptor, "wb") as target, open(windows_long_path(source), "rb") as original:
+                        while True:
+                            if checkpoint is not None:
+                                checkpoint()
+                            chunk = original.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            target.write(chunk)
                 try:
                     _publish_no_replace(partial, candidate)
                 except FileExistsError:
                     continue
             if partial is not None:
-                source.unlink()
+                # Once the destination is committed, a cleanup failure must not
+                # turn an otherwise successful publish into a failed delivery.
+                with contextlib.suppress(OSError):
+                    os.unlink(windows_long_path(source))
             return candidate
         raise FileExistsError(f"Could not find an unused output path for {destination}")
     finally:
         if partial is not None:
-            partial.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                os.unlink(windows_long_path(partial))
 
 
 @mux_step("commit", "commit delivery outputs")
@@ -9016,7 +9025,10 @@ def _commit_task_outputs(
             destination = unique_path(
                 bounded_path(output_dir / path.name, max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT)
             )
-        committed = _move_staged_artifact(path, destination)
+        try:
+            committed = _move_staged_artifact(path, destination, checkpoint=lambda: _check_embedding_cancelled(args))
+        except OSError as exc:
+            raise RuntimeError(f"Could not publish finished file to {destination}: {exc}") from exc
         moved[key] = committed
         return committed
 

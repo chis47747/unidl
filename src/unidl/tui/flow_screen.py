@@ -49,7 +49,7 @@ class FlowScreen(AskHost):
             self.app.pop_screen()
 
     def compose_identity(self) -> ComposeResult:
-        yield Static("", id="ident-line")
+        yield from self.compose_service_identity()
         yield Static("", id="param-line")
         yield Static("", id="status-line")
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.9.1] - 2026-12-17
+
+### Service help
+
+- Added an in-app Markdown help viewer for services that ship a README, with a help button and the `?` shortcut.
+- Included ABC iView as the first bundled service with in-app help.
+- Documented how to bundle user-facing help with source and compiled services.
+
+### Downloads and storage
+
+- Used the configured temporary directory for VOD staging and published finished cross-volume outputs only after copying completed.
+- Moved local key vault discovery to the background so the interface stayed responsive.
+
+### Remote UniDL
+
+- Showed saved API keys masked in the editor and required a new key when changing the endpoint.
+- Avoided duplicate vault writes when the Remote UniDL CDM had already stored the keys.
+
+### Rust crypto kernel
+
+- Included the optional Rust 0.1.1 binaries for macOS, Linux, and Windows on x86-64 and ARM64, with a SHA-256 checksum list, in the GitHub Release.
+
 ## [2.9.0] - 2026-12-15
 
 ### Remote UniDL

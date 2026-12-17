@@ -179,6 +179,7 @@ class _ApiKeyEditorModal(ModalScreen[_ApiKeyModalResult | None]):
             else tr("remote_unidl.keys.modal_add_help", endpoint=DEFAULT_REMOTE_UNIDL_ENDPOINT)
         )
         initial_label = self._existing.label if is_edit and self._existing else self._default_label
+        initial_key = self._existing.api_key if is_edit and self._existing else ""
         initial_ep = (
             self._existing.endpoint
             if is_edit and self._existing and self._existing.endpoint
@@ -204,7 +205,7 @@ class _ApiKeyEditorModal(ModalScreen[_ApiKeyModalResult | None]):
                 yield Label(tr("remote_unidl.gate.key_label"), classes="resource-field-label")
                 with Horizontal(id="remote-unidl-modal-secret-row"):
                     yield Input(
-                        value="",
+                        value=initial_key,
                         password=True,
                         placeholder=key_ph,
                         id="remote-unidl-modal-key",
@@ -312,10 +313,12 @@ class _ApiKeyEditorModal(ModalScreen[_ApiKeyModalResult | None]):
             self._set_error(str(exc))
             return
 
-        if self._existing and endpoint != self._existing.endpoint and not raw_key:
+        existing_key = self._existing.api_key.strip() if self._existing is not None else ""
+        key_unchanged = bool(self._existing is not None and (not raw_key or raw_key == existing_key))
+        if self._existing and endpoint != self._existing.endpoint and key_unchanged:
             self._set_error(tr("remote_unidl.new_key"))
             return
-        effective_key = raw_key or (self._existing.api_key.strip() if self._existing else "")
+        effective_key = existing_key if key_unchanged else raw_key
         if not effective_key:
             self._set_error(tr("remote_unidl.gate.need_key"))
             return
@@ -328,7 +331,7 @@ class _ApiKeyEditorModal(ModalScreen[_ApiKeyModalResult | None]):
         # Fast path: editing only label / active flag without touching secret or endpoint.
         if (
             self._existing is not None
-            and not raw_key
+            and key_unchanged
             and endpoint == self._existing.endpoint
         ):
             self.dismiss(

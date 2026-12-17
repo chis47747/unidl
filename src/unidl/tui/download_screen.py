@@ -294,7 +294,7 @@ class DownloadScreen(AskHost):
         self._done_announced = False
 
     def compose_identity(self) -> ComposeResult:
-        yield Static("", id="ident-line")
+        yield from self.compose_service_identity()
         yield Static("", id="param-line")
         with Horizontal(id="delivery-head-row"):
             yield Static("", id="delivery-head")

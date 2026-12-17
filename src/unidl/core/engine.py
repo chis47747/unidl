@@ -1894,6 +1894,18 @@ class Engine:
             pairs = [value for value in pairs if sources.get(value) == "cdm"]
             if not pairs:
                 return 0
+        cdm_used = self.device_used(playback, service) or ""
+        from .remote_unidl import REMOTE_UNIDL_CDM_PREFIX, REMOTE_UNIDL_VAULT_NAME
+
+        # Official Remote UniDL CDMs automatically write server-extracted keys into
+        # the Remote UniDL Vault during get_keys (even for read-only / trial keys).
+        # Skip the redundant client-side POST /vault to avoid burning extra quota or
+        # logging a misleading read-only warning.
+        server_recorded_unidl = cdm_used.startswith(REMOTE_UNIDL_CDM_PREFIX) and any(
+            v.name.casefold() == REMOTE_UNIDL_VAULT_NAME and getattr(v, "enabled", True)
+            for v in self.vaults.vaults
+        )
+        exclude = (REMOTE_UNIDL_VAULT_NAME,) if server_recorded_unidl else None
         reports = self.vaults.add_pairs_report(
             service.ID,
             pairs,
@@ -1902,10 +1914,21 @@ class Engine:
             use_remote=write_remote != (),
             local_names=write_local,
             remote_names=write_remote,
+            exclude_names=exclude,
             title=playback.save_name,
             pssh=playback.drm.pssh if playback.drm else None,
             source="license",
-            cdm=self.device_used(playback, service) or None,
+            cdm=cdm_used or None,
+        )
+        if server_recorded_unidl:
+            self.log(
+                f'remote vault "{REMOTE_UNIDL_VAULT_NAME}": '
+                "keys recorded server-side by remote CDM"
+            )
+        explicit_remote_targets = (
+            {str(name).strip().casefold() for name in write_remote}
+            if write_remote
+            else set()
         )
         for report in reports:
             if report.error:
@@ -1914,10 +1937,13 @@ class Engine:
                     f"({report.error}); continuing"
                 )
             elif report.skipped:
-                self.log(
-                    f"warning: vault {report.name} skipped acquired keys "
-                    f"({report.skipped}); continuing"
-                )
+                # Read-only vaults (no_push=True) are expected to skip automatic
+                # all-target writes; only warn if the user explicitly targeted them.
+                if report.skipped != "read only" or report.name.casefold() in explicit_remote_targets:
+                    self.log(
+                        f"warning: vault {report.name} skipped acquired keys "
+                        f"({report.skipped}); continuing"
+                    )
         accepted = [
             report
             for report in reports
@@ -1977,6 +2003,14 @@ class Engine:
                 write_local,
                 write_remote,
             ) = self.vault_targets(settings)
+            cdm_used = self.device_used(playback, service) or ""
+            from .remote_unidl import REMOTE_UNIDL_CDM_PREFIX, REMOTE_UNIDL_VAULT_NAME
+
+            exclude = (
+                (REMOTE_UNIDL_VAULT_NAME,)
+                if cdm_used.startswith(REMOTE_UNIDL_CDM_PREFIX)
+                else None
+            )
             stored = self.vaults.add_pairs(
                 service.ID,
                 pairs,
@@ -1986,10 +2020,11 @@ class Engine:
                 use_remote=write_remote != (),
                 local_names=write_local,
                 remote_names=write_remote,
+                exclude_names=exclude,
                 title=playback.save_name,
                 pssh=pssh,
                 source=source,
-                cdm=self.device_used(playback, service) or None,
+                cdm=cdm_used or None,
             )
             if stored:
                 self.log(f"live key rotation: stored {stored} new key(s) in the vault")

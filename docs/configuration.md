@@ -118,9 +118,12 @@ the service provides it, and otherwise falls back to the episode's year. The
 template is validated as a relative path and cannot escape
 the service directory. An empty value preserves the flat service layout.
 
-During a download, track files, sidecar subtitles and the file being muxed are
-staged in an isolated per-task workspace. A successful task commits only its
-finished artifacts to the destination folder. A failed or cancelled task
+During a VOD download, track files, sidecar subtitles and mux output are
+staged in an isolated per-task workspace under `paths.temp` (`--tmp-dir` on
+the downloader CLI). A successful task commits only its finished artifacts
+to the destination folder. If the paths are on different volumes, the
+finished file is copied to a temporary name on the destination volume and
+published only after the copy succeeds. A failed or cancelled task
 removes that workspace by default, so partial files do not accumulate beside
 completed downloads. `keep_failed_intermediates` can be enabled when debugging
 to retain that failed workspace. Valid segments and completed track-stage

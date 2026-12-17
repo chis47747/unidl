@@ -361,6 +361,7 @@ def register_compiled_services(
             if candidate.__name__ not in exported:
                 exported.append(candidate.__name__)
         package_module.__all__ = exported
+        package_module.__unidl_service_root__ = Path(manifest_path).parent
     except Exception as exc:
         raise CompiledServiceError(f"compiled service package {package} is unavailable: {exc}") from exc
     return tuple(registered)

@@ -352,6 +352,7 @@ class UnidlApp(App):
         )
         self.vault = KeyVault(self.config.paths.keys_db)
         self.vaults = vaults.build(self.config, local=self.vault)
+        self.local_vault_scan_lock = threading.Lock()
         self.schedule_store = scheduler.ScheduleStore(
             scheduler.schedule_store_path(self.config.paths.home)
         )
