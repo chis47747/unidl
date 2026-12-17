@@ -18,6 +18,44 @@ from .logline import safe_terminal_text
 _MAX_README_BYTES = 128 * 1024
 
 
+def remote_service_help(service: object) -> str | None:
+    """Build a read-only Markdown overview for a URSP v1 remote service proxy."""
+    if not getattr(service, "IS_REMOTE", False):
+        return None
+    name = str(getattr(service, "NAME", "") or "Remote Service")
+    source = str(getattr(service, "REMOTE_SOURCE_NAME", "") or "Remote UniDL")
+    endpoint = str(getattr(service, "REMOTE_ENDPOINT", "") or "")
+    version = str(getattr(service, "REMOTE_VERSION", "") or "1.0.0")
+    auth_mode = str(getattr(service, "REMOTE_AUTH_MODE", "") or "none")
+    hosts = list(getattr(service, "REMOTE_ALLOWED_HOSTS", ()) or ())
+    perms = list(getattr(service, "REMOTE_PERMISSIONS", ()) or ())
+    desc_obj = getattr(service, "REMOTE_DESCRIPTOR", None)
+    description = str(getattr(desc_obj, "description", "") or "").strip()
+    hooks = list(getattr(desc_obj, "hooks", ()) or ())
+    lines = [
+        f"# {name} (Remote)",
+        "",
+        description or "Cloud-brain remote service executing all provider HTTP locally via URSP v1.",
+        "",
+        f"- **Source**: {source}",
+        f"- **Endpoint**: `{endpoint}`",
+        f"- **Version**: `{version}`",
+        f"- **Authentication**: `{auth_mode}`",
+        f"- **Declared Allowed Hosts**: {', '.join(f'`{h}`' for h in hosts) or '*(none)*'}",
+        f"- **Declared Permissions**: {', '.join(f'`{p}`' for p in perms) or '*(none)*'}",
+    ]
+    if hooks:
+        lines.append(f"- **Supported Hooks**: {', '.join(f'`{h}`' for h in hooks)}")
+    lines.extend(
+        [
+            "",
+            "> All provider network requests (login, catalog, manifest, license, and media download)",
+            "> run through your local network, proxy/VPN, and selected CDM (local or remote).",
+        ]
+    )
+    return safe_terminal_text("\n".join(lines))
+
+
 def service_readme(service: object) -> Path | None:
     """Resolve the loaded package, not a folder guessed from the service ID."""
     parts = type(service).__module__.split(".")

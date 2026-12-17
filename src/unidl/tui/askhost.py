@@ -303,9 +303,9 @@ class AskHost(Screen):
         yield Static("", id="param-line")
 
     def compose_service_identity(self) -> ComposeResult:
-        from .service_help import service_readme
+        from .service_help import remote_service_help, service_readme
 
-        if service_readme(self.service) is None:
+        if service_readme(self.service) is None and remote_service_help(self.service) is None:
             yield Static("", id="ident-line")
             return
         with Horizontal(id="service-ident-row"):
@@ -322,9 +322,19 @@ class AskHost(Screen):
             self.action_service_help()
 
     def action_service_help(self) -> None:
-        from .service_help import ServiceHelpScreen, read_service_help, service_readme
+        from .service_help import (
+            ServiceHelpScreen,
+            read_service_help,
+            remote_service_help,
+            service_readme,
+        )
 
         if not self.query("#service-help-button"):
+            return
+        remote_doc = remote_service_help(self.service)
+        if remote_doc is not None:
+            title = f"{self.service.NAME} (Remote)"
+            self.app.push_screen(ServiceHelpScreen(title, remote_doc))
             return
         path = service_readme(self.service)
         try:
@@ -485,10 +495,21 @@ class AskHost(Screen):
         level = cdm_level(system) if callable(cdm_level) else ""
         cdm_system_id = getattr(self.service, "cdm_system_id", None)
         system_id = cdm_system_id(system) if callable(cdm_system_id) else ""
+        if getattr(self.service, "IS_REMOTE", False):
+            remote_tag_fn = getattr(self.service, "display_remote_label", None)
+            remote_label = remote_tag_fn() if callable(remote_tag_fn) else "Remote"
+            name_plain = f"{self.service.NAME} ({remote_label})"
+            name_markup = (
+                f"[bold $foreground]{visual_markup(self.service.NAME)}[/] "
+                f"[$manifest]({visual_markup(remote_label)})[/]"
+            )
+        else:
+            name_plain = self.service.NAME
+            name_markup = f"[bold $foreground]{visual_markup(self.service.NAME)}[/]"
         self._ident_bits = [
             # theme variables, not literals: this used to name the dark palette's
             # own foreground, which on a white terminal is white text on white
-            (f"[bold $foreground]{visual_markup(self.service.NAME)}[/]", self.service.NAME),
+            (name_markup, name_plain),
             (f"[$muted]{visual_markup(account)}[/]", account),
             (f"[$dim]{visual_markup(device)}[/]", device),
         ]

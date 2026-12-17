@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 WIDEVINE = "widevine"
 PLAYREADY = "playready"
 MONALISA = "monalisa"
+FAIRPLAY = "fairplay"
+NAGRA = "nagra"
 
 #: how deep to look inside a search root; enough for `cdm/widevine/vendor/x.wvd`
 _MAX_DEPTH = 3
@@ -122,6 +124,14 @@ class DrmSystem:
     install_hint: str = ""
     #: an ordering hint for pickers and settings; lower comes first
     rank: int = 50
+    #: True when the service / Custom Remote DRM layer handles authorization via ``prepare_playback``
+    service_managed: bool = False
+    #: False when this system does not use local ``.wvd`` / ``.prd`` device files
+    requires_device: bool = True
+    #: True when backed by the open URDP v1 Custom Remote DRM interface
+    is_custom_remote: bool = False
+    #: Optional custom playback preparation callable ``(playback, service, tracks, log) -> list[str]``
+    prepare_playback: Callable[..., list[str]] | None = None
 
     @property
     def available(self) -> bool:
@@ -142,6 +152,8 @@ class DrmSystem:
 
     def option_label(self) -> str:
         """How the settings screen names it, including whether it can be used."""
+        if self.is_custom_remote:
+            return f"{self.label} (Custom Remote DRM)"
         base = f"{self.label} ({self.suffix} device)"
         return base if self.available else f"{base} - not installed"
 
@@ -180,7 +192,11 @@ def available_ids() -> list[str]:
 
 def suffixes() -> dict[str, str]:
     """``.wvd -> widevine``, built from the registry rather than restated."""
-    return {system.suffix: system.id for system in all_systems()}
+    return {
+        system.suffix: system.id
+        for system in all_systems()
+        if system.requires_device and system.suffix
+    }
 
 
 def system_of(path: Path | str) -> str:
@@ -1187,6 +1203,69 @@ register(
 )
 
 
+def _custom_remote_keys(_exchange: Exchange) -> list[str]:
+    raise CdmError("Custom Remote DRM systems run through prepare_playback and URDP v1 endpoints")
+
+
+def _prepare_custom_remote_playback(playback, service, tracks=None, log=lambda message: None) -> list[str]:
+    from .custom_remote_drm import prepare_custom_drm_playback
+
+    return prepare_custom_drm_playback(playback, service, tracks=tracks, log=log)
+
+
+def register_custom_remote(
+    system_id: str,
+    *,
+    label: str = "",
+    help_text: str = "",
+    rank: int = 60,
+) -> DrmSystem:
+    """Register or return a generic Custom Remote DRM system slot (zero local protocol logic)."""
+    clean = str(system_id or "").strip().lower()
+    if not clean:
+        raise ValueError("Custom remote DRM system id must not be empty")
+    existing = _SYSTEMS.get(clean)
+    if existing is not None:
+        return existing
+    display = label.strip() or clean.replace("_", " ").title()
+    return register(
+        DrmSystem(
+            id=clean,
+            label=display,
+            suffix="",
+            init_attr="init_data",
+            missing_init=f"No {display} authorization material provided by Custom Remote DRM",
+            get_keys=_custom_remote_keys,
+            probe=lambda: True,
+            extract=None,
+            networked=True,
+            service_managed=True,
+            requires_device=False,
+            is_custom_remote=True,
+            prepare_playback=_prepare_custom_remote_playback,
+            help=help_text
+            or f"Handled via Custom Remote DRM (URDP v1) or a cloud Remote Service; zero local {display} logic.",
+            install_hint="Activate Remote UniDL or configure a Custom Remote DRM server in Remote Resources.",
+            rank=rank,
+        )
+    )
+
+
+register_custom_remote(
+    FAIRPLAY,
+    label="FairPlay",
+    help_text="Cloud FairPlay Streaming via Custom Remote DRM (URDP v1) or Remote Services; zero local cert cache.",
+    rank=45,
+)
+
+register_custom_remote(
+    NAGRA,
+    label="Nagra PRM",
+    help_text="Reserved Custom Remote DRM (URDP v1) slot for future Nagra PRM backends.",
+    rank=46,
+)
+
+
 def init_data_for(drm: DrmInfo, system_id: str) -> str | None:
     """The init data the named system reads, whichever field that is."""
     system = get(system_id)
@@ -1202,7 +1281,9 @@ def set_init_data(drm: DrmInfo, system_id: str, value: str | None) -> None:
 
 
 __all__ = [
+    "FAIRPLAY",
     "MONALISA",
+    "NAGRA",
     "PLAYREADY",
     "WIDEVINE",
     "CdmError",
@@ -1218,6 +1299,7 @@ __all__ = [
     "ids",
     "init_data_for",
     "register",
+    "register_custom_remote",
     "remote_devices",
     "require",
     "set_init_data",

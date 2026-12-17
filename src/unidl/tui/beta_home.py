@@ -37,9 +37,13 @@ from .input import ClipboardInput
 from .search import copy_key_record, local_search_vault_names
 from .settings_search import MANAGER_LABELS, SettingHit, find_settings, open_setting_target, setting_index
 
-MODES = ("auto", "services", "justwatch", "catalog", "url", "open", "exports", "vault", "add_keys", "settings")
+MODES = (
+    "auto", "services", "remote_services", "justwatch", "catalog",
+    "url", "open", "exports", "vault", "add_keys", "settings",
+)
 COMMANDS = {
     "auto": "auto", "service": "services", "services": "services",
+    "remote": "remote_services", "remotes": "remote_services", "remote_services": "remote_services",
     "justwatch": "justwatch", "catalog": "catalog", "url": "url", "open": "open",
     "vault": "vault", "settings": "settings",
     "addkeys": "add_keys", "add": "add_keys",
@@ -126,6 +130,20 @@ def link_matches(services: list[type[Service]], query: str) -> list[type[Service
         except (TypeError, ValueError):
             continue
     return result
+
+
+def preferred_link(services: list[type[Service]], priority: str) -> type[Service] | None:
+    """Choose only an unambiguous target. None leaves the choice to the user."""
+    if len(services) == 1:
+        return services[0]
+    local = [s for s in services if not getattr(s, "IS_REMOTE", False)]
+    remote = [s for s in services if getattr(s, "IS_REMOTE", False)]
+    if local and remote:
+        if priority == "local_first" and len(local) == 1:
+            return local[0]
+        if priority == "remote_first" and len(remote) == 1:
+            return remote[0]
+    return None
 
 
 class _ChoicePicker(ModalScreen[object | None]):
@@ -331,7 +349,8 @@ class _Result:
     def category(self) -> str | None:
         """Shared provenance for Auto visibility checks and result badges."""
         return {
-            "service": "services", "export": "exports", "exports": "exports",
+            "service": "services", "remote_service": "remote_services",
+            "export": "exports", "exports": "exports",
             "key": "vault", "vault": "vault", "setting": "settings",
             "justwatch": "justwatch", "catalog": "catalog",
             "url": "url", "long_url": "url",
@@ -446,7 +465,11 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         return (
             ("enter", tr("beta.submit")), ("/", tr("beta.commands")),
             ("↑↓", "move"), ("^f", "search"), ("^s", "settings"), ("^p", "commands"),
-        ) + ((("^r", "look again"),) if self.search_mode in {"exports", "vault"} else ()) + (
+        ) + (
+            (("^r", "look again"),)
+            if self.search_mode in {"exports", "vault", "remote_services"}
+            else ()
+        ) + (
             (("^y", "copy key"),) if self.search_mode in {"auto", "vault"} else ()
         )
 
@@ -576,7 +599,7 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             return None
         # A setting change can unregister a service, and a code reload can
         # replace its class. Never keep routing to a stale or disabled scope.
-        service = next((item for item in self.app.services if item.ID == previous.ID), None)
+        service = next((item for item in self.app.all_services if item.ID == previous.ID), None)
         supported = service is not None and (
             service.SUPPORTS_URL if self.search_mode == "open" else service.SUPPORTS_SEARCH
         )
@@ -584,13 +607,21 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         return getattr(self, attribute)
 
     def _render_mode(self) -> None:
-        label = tr(f"beta.mode.{self.search_mode}")
+        label = tr(
+            f"beta.mode.{self.search_mode}",
+            default="Remote services" if self.search_mode == "remote_services" else self.search_mode,
+        )
         caption = label
         service = self._service_scope()
         if service is not None:
-            label += f" · {service.NAME}"
+            svc_label = (
+                f"{service.NAME} ({tr('home.remote.badge', default='Remote')})"
+                if getattr(service, "IS_REMOTE", False)
+                else service.NAME
+            )
+            label += f" · {svc_label}"
             # Keep the explicitly chosen service visible in the narrower button.
-            caption = f"{tr('keys.open')} · {service.NAME}" if self.search_mode == "open" else label
+            caption = f"{tr('keys.open')} · {svc_label}" if self.search_mode == "open" else label
         button = self.query_one("#beta-mode", Button)
         rendered = Text(caption + " ▾")
         # Auto-width controls only need a layout when the caption changes.
@@ -598,7 +629,10 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             button.label = rendered
             button.refresh(layout=True)
         button.tooltip = label
-        self.query_one("#filter", _SearchInput).placeholder = tr(f"beta.placeholder.{self.search_mode}")
+        self.query_one("#filter", _SearchInput).placeholder = tr(
+            f"beta.placeholder.{self.search_mode}",
+            default="Search remote services…" if self.search_mode == "remote_services" else "",
+        )
 
     def action_focus_search(self) -> None:
         self.focus_search()
@@ -648,7 +682,14 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             self.set_mode(value)
 
         choices = [
-            (mode, tr(f"beta.mode.{mode}"), "/" + {"services": "service", "add_keys": "addkeys"}.get(mode, mode))
+            (
+                mode,
+                tr(
+                    f"beta.mode.{mode}",
+                    default="Remote services" if mode == "remote_services" else mode,
+                ),
+                "/" + {"services": "service", "remote_services": "remote", "add_keys": "addkeys"}.get(mode, mode),
+            )
             for mode in MODES
         ]
         choices.append(
@@ -676,8 +717,9 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         self, *, run_query: str | None = None, setting: SettingHit | None = None,
         for_open: bool = False,
     ) -> None:
+        pool = self.app.services if setting is not None else self.app.all_services
         candidates = [
-            service for service in self.app.services
+            service for service in pool
             if setting is not None or (service.SUPPORTS_URL if for_open else service.SUPPORTS_SEARCH)
         ]
 
@@ -701,9 +743,17 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                 else:
                     self.app.open_service(service, search=run_query)
 
+        badge = tr("home.remote.badge", default="Remote")
         self.app.push_screen(_ChoicePicker(
             tr("beta.choose_service"),
-            [(service, service.NAME, service.ID) for service in candidates],
+            [
+                (
+                    service,
+                    f"{service.NAME} ({badge})" if getattr(service, "IS_REMOTE", False) else service.NAME,
+                    service.ID,
+                )
+                for service in candidates
+            ],
             filterable=True,
         ), chosen)
 
@@ -904,7 +954,10 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         ]
 
     async def action_reload_service(self) -> None:
-        if self.search_mode == "exports":
+        if self.search_mode == "remote_services":
+            self.app.trigger_remote_services_refresh(manual=True)
+            self.rebuild()
+        elif self.search_mode == "exports":
             self._refresh_exports(force=True)
             self.rebuild()
         elif self.search_mode == "vault":
@@ -912,6 +965,62 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             self.rebuild()
         else:
             await super().action_reload_service()
+
+    def refresh_remote_services_ui(self, *, rebuild: bool = False) -> None:
+        if not self.is_attached or not self.is_mounted:
+            return
+        if rebuild or self.search_mode in {"remote_services", "auto", "url"}:
+            self.rebuild(preserve_selection=True)
+
+    @staticmethod
+    def _remote_service_detail(service: type[Service]) -> str:
+        desc = getattr(service, "REMOTE_DESCRIPTOR", None)
+        source = getattr(service, "REMOTE_SOURCE_NAME", "") or tr(
+            "home.remote.badge", default="Remote"
+        )
+        bits = [source]
+        if desc is not None and getattr(desc, "version", ""):
+            bits.append(f"v{desc.version}")
+        if (
+            desc is not None
+            and getattr(desc, "min_client_version", "")
+            and callable(getattr(desc, "is_client_supported", None))
+            and not desc.is_client_supported()
+        ):
+            bits.append(
+                tr(
+                    "home.remote.requires_version",
+                    default=f"Requires UniDL ≥ {desc.min_client_version}",
+                    min_version=desc.min_client_version,
+                )
+            )
+        raw_id = getattr(service, "REMOTE_SERVICE_ID", "") or service.ID
+        if raw_id:
+            bits.append(raw_id)
+        return " · ".join(bits)
+
+    def _remote_service_rows(self, query: str, pinned_pos: dict[str, int]) -> list[_Result]:
+        if query:
+            matches_list = [svc for svc in self.app.remote_services if service_rank(svc, query) < 3]
+        else:
+            matches_list = list(self.app.remote_services)
+        matches_list.sort(
+            key=lambda service: (
+                service_rank(service, query) if query else 0,
+                0 if service.ID in pinned_pos else 1,
+                pinned_pos.get(service.ID, 9999),
+                service.NAME.casefold(),
+            )
+        )
+        return [
+            _Result(
+                "remote_service",
+                f"★ {service.NAME}" if service.ID in pinned_pos else service.NAME,
+                self._remote_service_detail(service),
+                service=service,
+            )
+            for service in matches_list
+        ]
 
     def action_toggle_pin_service(self) -> None:
         options = self.query_one("#beta-results", OptionList)
@@ -950,6 +1059,25 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         elif mode == "exports":
             self._refresh_exports()
             rows = self._export_rows(query)
+        elif mode == "remote_services":
+            pinned_ids = self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
+            pinned_pos = {sid: pos for pos, sid in enumerate(pinned_ids)}
+            slash_rows = self._slash_command_rows(query) if query and query != "/" else []
+            if slash_rows:
+                rows = slash_rows
+            else:
+                refresh_label = (
+                    f"↻ {tr('home.remote.syncing', default='Syncing…')}"
+                    if getattr(self.app, "_remote_services_refreshing", False)
+                    else f"↻ {tr('beta.action.refresh_remote', default='Refresh remote services')}"
+                )
+                refresh_detail = tr(
+                    "beta.action.refresh_remote_detail",
+                    count=len(self.app.remote_services),
+                    default=f"{len(self.app.remote_services)} cached · sync updates from Remote UniDL & custom URSP servers",
+                )
+                remote_rows = self._remote_service_rows("" if query == "/" else query, pinned_pos)
+                rows = [_Result("remote_refresh", refresh_label, refresh_detail), *remote_rows]
         elif query and query != "/":
             slash_rows = self._slash_command_rows(query)
             if slash_rows:
@@ -960,8 +1088,16 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                 elif len(query) > MAX_AUTO_URL_CHARS and query[:8].lower().startswith(("http://", "https://")):
                     rows = [_Result("long_url", tr("beta.action.open"), tr("beta.long_url"))]
                 else:
-                    rows = [_Result("url", service.NAME, service.ID, service=service)
-                            for service in link_matches(self.app.services, query)]
+                    badge = tr("home.remote.badge", default="Remote")
+                    rows = [
+                        _Result(
+                            "url",
+                            f"{service.NAME} ({badge})" if getattr(service, "IS_REMOTE", False) else service.NAME,
+                            self._remote_service_detail(service) if getattr(service, "IS_REMOTE", False) else service.ID,
+                            service=service,
+                        )
+                        for service in link_matches(self.app.all_services, query)
+                    ]
             elif mode == "vault" or (mode == "auto" and self._auto_shows("vault") and self._key_query(query)):
                 key_rows = self._local_key_rows()
                 if mode == "auto":
@@ -988,7 +1124,7 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                         service.NAME.casefold(),
                     )
                 )
-                rows = [
+                local_rows = [
                     _Result(
                         "service",
                         f"★ {service.NAME}" if service.ID in pinned_pos else service.NAME,
@@ -997,15 +1133,45 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                     )
                     for service in services
                 ]
+                remote_rows = (
+                    self._remote_service_rows(query, pinned_pos)
+                    if mode == "auto" and self._auto_shows("remote_services")
+                    else []
+                )
+                rows = local_rows
                 if mode == "auto" and not _looks_like_path(query):
+                    badge = tr("home.remote.badge", default="Remote")
                     scoped_searches = [
-                        _Result("catalog", tr("beta.action.catalog_scoped", query=keywords, service=service.NAME),
-                                service.ID, service=service, search_query=keywords)
-                        for service, keywords in catalog_intents(self.app.services, query)
+                        _Result(
+                            "catalog",
+                            tr(
+                                "beta.action.catalog_scoped",
+                                query=keywords,
+                                service=(
+                                    f"{service.NAME} ({badge})"
+                                    if getattr(service, "IS_REMOTE", False)
+                                    else service.NAME
+                                ),
+                            ),
+                            self._remote_service_detail(service) if getattr(service, "IS_REMOTE", False) else service.ID,
+                            service=service,
+                            search_query=keywords,
+                        )
+                        for service, keywords in catalog_intents(self.app.all_services, query)
                     ] if self._auto_shows("catalog") else []
                     key_rows = self._local_key_rows()[:AUTO_KEY_LIMIT] if self._auto_shows("vault") else []
-                    rows = rows[:3 if key_rows else 5]
-                    rows = scoped_searches + rows
+                    svc_cap = 3 if key_rows else 5
+                    priority = self.app.config.remote_unidl_config().services_priority
+                    if remote_rows and local_rows:
+                        if priority == "remote_first":
+                            combined_svcs = remote_rows[:3] + local_rows[:3]
+                        else:
+                            combined_svcs = local_rows[:3] + remote_rows[:3]
+                    elif remote_rows:
+                        combined_svcs = remote_rows[:svc_cap]
+                    else:
+                        combined_svcs = local_rows[:svc_cap]
+                    rows = scoped_searches + combined_svcs
                     rows.extend(key_rows)
                     if key_rows:
                         rows.append(_Result("vault", tr("beta.action.vault")))
@@ -1082,10 +1248,12 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
     def _result_prompt(self, row: _Result) -> Text:
         text = Text(no_wrap=True, overflow="ellipsis") if row.kind in {"export", "key"} or row.search_query is not None else Text()
         if self.search_mode == "auto" and row.category is not None:
-            text.append(
-                f"[{tr(f'beta.category.{row.category}')}] ",
-                style=getattr(self.app.palette, f"search_{row.category}"),
+            cat_label = tr(
+                f"beta.category.{row.category}",
+                default="Remote" if row.category == "remote_services" else row.category,
             )
+            cat_style = getattr(self.app.palette, f"search_{row.category}", self.app.palette.manifest)
+            text.append(f"[{cat_label}] ", style=cat_style)
         label_start = len(text)
         # Provider titles and filenames are plain text, never Rich markup.
         label_shown = row.label if row.kind == "key" else visual_text(row.label)
@@ -1149,12 +1317,21 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         if self.search_mode == "add_keys":
             self.activate(_Result("add_keys", ""))
             return
-        if self.search_mode == "exports":
+        if self.search_mode in {"exports", "remote_services"}:
             if self._navigated:
                 index = self.query_one("#beta-results", OptionList).highlighted
                 if index is not None and index < len(self._results):
                     self.activate(self._results[index])
-            elif self._results:
+                return
+            if self.search_mode == "remote_services" and query:
+                exact_remote = [
+                    row for row in self._results
+                    if row.kind == "remote_service" and row.service is not None and service_rank(row.service, query) == 0
+                ]
+                if len(exact_remote) == 1:
+                    self.activate(exact_remote[0])
+                    return
+            if self._results:
                 self.query_one("#beta-results").focus()
             return
         if not query or query == "/":
@@ -1178,8 +1355,11 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
                 self.activate(_Result("long_url", ""))
                 return
             candidates = [row for row in self._results if row.kind == "url"]
-            if len(candidates) == 1:
-                self.activate(candidates[0])
+            chosen = preferred_link(
+                [r.service for r in candidates if r.service], self.app.config.remote_unidl_config().services_priority
+            )
+            if chosen is not None:
+                self.activate(next(row for row in candidates if row.service is chosen))
             elif not candidates:
                 self.notify(tr("beta.no_url_match"), severity="warning")
             else:
@@ -1194,7 +1374,10 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         if mode in {"catalog", "open"}:
             self.activate(_Result(mode, ""))
             return
-        exact = [row for row in self._results if row.kind == "service" and service_rank(row.service, query) == 0]
+        exact = [
+            row for row in self._results
+            if row.kind in {"service", "remote_service"} and row.service is not None and service_rank(row.service, query) == 0
+        ]
         if mode in {"auto", "services"} and len(exact) == 1:
             self.activate(exact[0])
             return
@@ -1209,8 +1392,11 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             return []
         specs = [
             (
-                "/" + {"services": "service", "add_keys": "addkeys"}.get(mode, mode),
-                tr(f"beta.mode.{mode}"),
+                "/" + {"services": "service", "remote_services": "remote", "add_keys": "addkeys"}.get(mode, mode),
+                tr(
+                    f"beta.mode.{mode}",
+                    default="Remote services" if mode == "remote_services" else mode,
+                ),
             )
             for mode in MODES
         ]
@@ -1245,8 +1431,11 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
             options = self.query_one("#beta-results", OptionList)
             options.highlighted = first_new
             options.scroll_to_highlight()
-        elif row.kind == "service":
+        elif row.kind in {"service", "remote_service"}:
             self.app.open_service(row.service)
+        elif row.kind == "remote_refresh":
+            self.app.trigger_remote_services_refresh(manual=True)
+            self.rebuild()
         elif row.kind == "exports":
             self.set_mode("exports")
         elif row.kind == "export" and row.export_path is not None:
@@ -1274,7 +1463,7 @@ class BetaHomeScreen(HomeScreen, inherit_bindings=False):
         elif row.kind == "catalog" and row.search_query is not None:
             # Recheck current input and registration in case this row outlived
             # an edit, a settings change or a service-code reload.
-            service = next((service for service, keywords in catalog_intents(self.app.services, query)
+            service = next((service for service, keywords in catalog_intents(self.app.all_services, query)
                             if row.service is not None and service.ID == row.service.ID
                             and keywords == row.search_query), None)
             if self.search_mode != "auto" or service is None:

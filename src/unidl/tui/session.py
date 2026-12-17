@@ -65,7 +65,7 @@ from ..core.partner import (
     PartnerAuthorizationResult,
     deliver_partner_authorization,
 )
-from ..core.playback import LiveWindow, Playback, normalize_live_record_limit
+from ..core.playback import LiveWindow, Playback, inspectable_key_rows, normalize_live_record_limit
 from ..core.service import Service
 from ..core.settings import license_action
 from ..core.title_delay import parse_title_delay, sample_title_delay
@@ -3360,22 +3360,23 @@ class SessionController:
                 return FAILED, "key acquisition failed"
 
         def report_keys() -> None:
-            for key in playback.display_keys:
+            if playback.drm is not None and playback.drm.license_url:
+                self.post_field("license", playback.drm.license_url, "manifest")
+            rows = inspectable_key_rows(playback)
+            for _label, key in rows:
                 self.post_field("key", key, "ok")
-            if playback.keys:
-                for key in playback.keys:
-                    self.post_field("key", key, "ok")
-            elif playback.drm is not None and playback.drm.hls_key:
-                method = (playback.drm.hls_method or "AES_128").replace("_", "-")
-                self.post_field("key", f"{method} ready", "ok")
-            elif playback.drm is not None and (playback.drm.context.get("apple_music") or {}).get(
-                "foothill_context_keys"
+            if rows:
+                return
+            if (
+                playback.drm is not None
+                and playback.drm.system == "fairplay"
+                and playback.drm.hls_decryptor is not None
             ):
-                self.post_field("key", "Apple Music FootHill ready", "ok")
+                self.post_field("key", "FairPlay (FPS) session keys ready", "ok")
+            elif playback.drm is not None and playback.drm.hls_decryptor is not None:
+                self.post_field("key", "service decryptor ready", "ok")
             elif playback.drm is not None and playback.drm.needs_license:
                 self.post_field("key", "unavailable", "error")
-            elif playback.display_keys:
-                return
             else:
                 self.post_field("key", "none needed", "dim")
 
@@ -4358,11 +4359,15 @@ class SessionController:
     def _require_content_keys(playback: Playback, inventory: TrackSet) -> None:
         """An empty failed licence is not a reason to wait for another picker."""
         drm = playback.drm
+        if drm is None or not drm.needs_license:
+            return
         if (
-            drm is not None and drm.needs_license
-            and str(drm.system or "widevine").lower() in {"widevine", "playready"}
+            str(drm.system or "widevine").lower() in {"widevine", "playready", "fairplay"}
             and any(stream.encrypted for stream in inventory.streams)
-            and not playback.keys and not playback.display_keys
+            and not playback.keys
+            and not playback.display_keys
+            and drm.hls_decryptor is None
+            and not drm.hls_sample_aes
         ):
             raise RuntimeError("The license returned no usable content keys.")
 

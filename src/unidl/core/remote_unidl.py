@@ -21,13 +21,17 @@ from .cloud_connect import (
     CloudServerStatus,
     normalize_cloud_server_url,
 )
+from .remote_service_protocol import validated_setting_specs
 
 DEFAULT_REMOTE_UNIDL_ENDPOINT = DEFAULT_CLOUD_SERVER_URL
+DEFAULT_REMOTE_UNIDL_SERVICES_ENDPOINT = "https://svc.unidlapp.com"
 DEFAULT_REMOTE_UNIDL_PORTAL = "https://app.unidlapp.com"
 REMOTE_UNIDL_VAULT_NAME = "remote_unidl"
 REMOTE_UNIDL_CDM_PREFIX = "unidl:"
 
 VAULT_PRIORITIES = ("after_local", "before_local", "fallback")
+SERVICE_PRIORITIES = ("local_first", "remote_first", "ask")
+SERVICE_REFRESH_INTERVALS = (0, 15, 30, 60, 360, 720, 1440)
 LOW_QUOTA_WARN_PCTS = (0, 5, 10, 20)
 
 
@@ -170,6 +174,42 @@ def _parse_discovered_devices(raw_items: object) -> list[dict[str, Any]]:
     return discovered
 
 
+def _parse_discovered_services(raw_items: object) -> list[dict[str, Any]]:
+    discovered: list[dict[str, Any]] = []
+    if not isinstance(raw_items, (list, tuple)):
+        return discovered
+    for item in raw_items:
+        if isinstance(item, Mapping) and str(item.get("id") or "").strip():
+            row = dict(item)
+            if "setting_specs" in row:
+                row["setting_specs"] = list(validated_setting_specs(row["setting_specs"]))
+            discovered.append(row)
+    return discovered
+
+
+def _parse_discovered_drm_systems(raw_items: object) -> list[dict[str, Any]]:
+    discovered: list[dict[str, Any]] = []
+    if not isinstance(raw_items, (list, tuple)):
+        return discovered
+    for item in raw_items:
+        if isinstance(item, Mapping) and str(item.get("system") or "").strip():
+            discovered.append(dict(item))
+    return discovered
+
+
+def _clean_id_list(raw_items: object) -> list[str]:
+    if not isinstance(raw_items, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        sid = str(item or "").strip().lower()
+        if sid and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+    return out
+
+
 def _mask_secret(api_key: str) -> str:
     key = api_key.strip()
     return "••••" + (key[-4:] if len(key) > 8 else "") if key else ""
@@ -185,6 +225,10 @@ class RemoteUniDLKeyProfile:
     api_key: str = field(default="", repr=False)
     enabled: bool = True
     auto_submit: bool = False
+    disabled_services: list[str] = field(default_factory=list)
+    cookie_read_allowed: list[str] = field(default_factory=list)
+    # Rotate the storage namespace without changing the UI's stable key id.
+    service_instance: str = ""
     verification: str = "saved"
     verified_at: int = 0
     key_prefix: str = ""
@@ -193,6 +237,11 @@ class RemoteUniDLKeyProfile:
     daily_limit: int = 0
     daily_remaining: int = 0
     discovered_devices: list[dict[str, Any]] = field(default_factory=list)
+    services_endpoint: str = ""
+    discovered_services: list[dict[str, Any]] = field(default_factory=list)
+    services_synced_at: int = 0
+    custom_drm_endpoint: str = ""
+    discovered_drm_systems: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def endpoint_host(self) -> str:
@@ -204,6 +253,38 @@ class RemoteUniDLKeyProfile:
 
     def masked_key(self) -> str:
         return _mask_secret(self.api_key)
+
+    @property
+    def effective_services_endpoint(self) -> str:
+        if self.services_endpoint:
+            return self.services_endpoint
+        if _safe_https_endpoint(self.endpoint) == DEFAULT_REMOTE_UNIDL_ENDPOINT:
+            return DEFAULT_REMOTE_UNIDL_SERVICES_ENDPOINT
+        return _safe_https_endpoint(self.endpoint)
+
+    def service_enabled(self, service_id: str) -> bool:
+        return str(service_id or "").strip().lower() not in set(self.disabled_services)
+
+    def set_service_enabled(self, service_id: str, enabled: bool) -> None:
+        sid = str(service_id or "").strip().lower()
+        if not sid:
+            return
+        cur = [s for s in self.disabled_services if s != sid]
+        if not enabled:
+            cur.append(sid)
+        self.disabled_services = cur
+
+    def cookie_read_enabled(self, service_id: str) -> bool:
+        return str(service_id or "").strip().lower() in set(self.cookie_read_allowed)
+
+    def set_cookie_read_enabled(self, service_id: str, allowed: bool) -> None:
+        sid = str(service_id or "").strip().lower()
+        if not sid:
+            return
+        cur = [s for s in self.cookie_read_allowed if s != sid]
+        if allowed:
+            cur.append(sid)
+        self.cookie_read_allowed = cur
 
     def scope_summary(self) -> str:
         scopes = {s.strip().lower() for s in self.scopes if str(s).strip()}
@@ -252,6 +333,12 @@ class RemoteUniDLConfig:
     cdm_timeout: float = 30.0
     discovered_devices: list[dict[str, Any]] = field(default_factory=list)
 
+    # Custom Remote DRM settings (URDP v1 — FairPlay, reserved Nagra, etc.)
+    custom_drm_enabled: bool = True
+    custom_drm_endpoint: str = ""
+    discovered_drm_systems: list[dict[str, Any]] = field(default_factory=list)
+    disabled_drm_systems: list[str] = field(default_factory=list)
+
     # Vault settings
     vault_enabled: bool = True
     vault_auto_lookup: bool = True
@@ -260,8 +347,16 @@ class RemoteUniDLConfig:
     vault_priority: str = "after_local"
     vault_timeout: float = 15.0
 
-    # Services settings (reserved entry point)
-    services_enabled: bool = False
+    # Services settings (URSP v1 Remote UniDL Services)
+    services_enabled: bool = True
+    services_endpoint: str = ""
+    services_refresh_minutes: int = 720
+    services_timeout: float = 30.0
+    services_priority: str = "local_first"
+    services_synced_at: int = 0
+    discovered_services: list[dict[str, Any]] = field(default_factory=list)
+    disabled_services: list[str] = field(default_factory=list)
+    cookie_read_allowed: list[str] = field(default_factory=list)
 
     # Cached account metadata from last /v1/ping (mirrors active key)
     key_prefix: str = ""
@@ -322,6 +417,59 @@ class RemoteUniDLConfig:
     def masked_key(self) -> str:
         return _mask_secret(self.api_key)
 
+    @property
+    def effective_services_endpoint(self) -> str:
+        if self.services_endpoint:
+            return self.services_endpoint
+        if _safe_https_endpoint(self.endpoint) == DEFAULT_REMOTE_UNIDL_ENDPOINT:
+            return DEFAULT_REMOTE_UNIDL_SERVICES_ENDPOINT
+        return _safe_https_endpoint(self.endpoint)
+
+    def service_enabled(self, service_id: str) -> bool:
+        return str(service_id or "").strip().lower() not in set(self.disabled_services)
+
+    def set_service_enabled(self, service_id: str, enabled: bool) -> None:
+        sid = str(service_id or "").strip().lower()
+        if not sid:
+            return
+        cur = [s for s in self.disabled_services if s != sid]
+        if not enabled:
+            cur.append(sid)
+        self.disabled_services = cur
+
+    def cookie_read_enabled(self, service_id: str) -> bool:
+        return str(service_id or "").strip().lower() in set(self.cookie_read_allowed)
+
+    def set_cookie_read_enabled(self, service_id: str, allowed: bool) -> None:
+        sid = str(service_id or "").strip().lower()
+        if not sid:
+            return
+        cur = [s for s in self.cookie_read_allowed if s != sid]
+        if allowed:
+            cur.append(sid)
+        self.cookie_read_allowed = cur
+
+    @property
+    def effective_custom_drm_endpoint(self) -> str:
+        if self.custom_drm_endpoint:
+            return self.custom_drm_endpoint
+        return _safe_https_endpoint(self.endpoint)
+
+    def custom_drm_system_enabled(self, system: str) -> bool:
+        clean = str(system or "").strip().lower()
+        if not clean or not self.custom_drm_enabled:
+            return False
+        return clean not in set(self.disabled_drm_systems)
+
+    def set_custom_drm_system_enabled(self, system: str, enabled: bool) -> None:
+        clean = str(system or "").strip().lower()
+        if not clean:
+            return
+        cur = [s for s in self.disabled_drm_systems if s != clean]
+        if not enabled:
+            cur.append(clean)
+        self.disabled_drm_systems = cur
+
 
 def active_key_profile(cfg: RemoteUniDLConfig) -> RemoteUniDLKeyProfile | None:
     """Return the currently active enabled key profile, if any."""
@@ -358,10 +506,14 @@ def sync_active_fields(cfg: RemoteUniDLConfig, *, select: str | None = None) -> 
     previous = find_key_profile(cfg, cfg.active_key_id)
     if previous:
         previous.auto_submit = cfg.vault_auto_submit
+        previous.disabled_services = list(cfg.disabled_services)
+        previous.cookie_read_allowed = list(cfg.cookie_read_allowed)
     if select:
         cfg.active_key_id = select
     active = active_key_profile(cfg)
     cfg.vault_auto_submit = bool(active and active.auto_submit)
+    cfg.disabled_services = list(active.disabled_services) if active else []
+    cfg.cookie_read_allowed = list(active.cookie_read_allowed) if active else []
     if active is None:
         cfg.active_key_id = ""
         cfg.activated = False
@@ -372,6 +524,11 @@ def sync_active_fields(cfg: RemoteUniDLConfig, *, select: str | None = None) -> 
         cfg.daily_limit = 0
         cfg.daily_remaining = 0
         cfg.discovered_devices = []
+        cfg.services_endpoint = ""
+        cfg.discovered_services = []
+        cfg.services_synced_at = 0
+        cfg.custom_drm_endpoint = ""
+        cfg.discovered_drm_systems = []
         return cfg
 
     cfg.active_key_id = active.id
@@ -384,6 +541,11 @@ def sync_active_fields(cfg: RemoteUniDLConfig, *, select: str | None = None) -> 
     cfg.daily_limit = int(active.daily_limit)
     cfg.daily_remaining = int(active.daily_remaining)
     cfg.discovered_devices = [dict(dev) for dev in active.discovered_devices]
+    cfg.services_endpoint = _safe_https_endpoint(active.services_endpoint) if active.services_endpoint else ""
+    cfg.discovered_services = [dict(svc) for svc in active.discovered_services]
+    cfg.services_synced_at = int(active.services_synced_at or 0)
+    cfg.custom_drm_endpoint = _safe_https_endpoint(active.custom_drm_endpoint) if active.custom_drm_endpoint else ""
+    cfg.discovered_drm_systems = [dict(s) for s in active.discovered_drm_systems]
     return cfg
 
 
@@ -442,6 +604,9 @@ def _parse_key_profiles(raw_keys: object) -> list[RemoteUniDLKeyProfile]:
                 label=label[:64],
                 endpoint=endpoint,
                 auto_submit=_bool(item.get("auto_submit"), False),
+                disabled_services=_clean_id_list(item.get("disabled_services")),
+                cookie_read_allowed=_clean_id_list(item.get("cookie_read_allowed")),
+                service_instance=str(item.get("service_instance") or ""),
                 verification=str(item.get("verification") or "saved"),
                 verified_at=_int(item.get("verified_at"), 0, low=0, high=253402300799),
                 api_key=api_key,
@@ -452,6 +617,15 @@ def _parse_key_profiles(raw_keys: object) -> list[RemoteUniDLKeyProfile]:
                 daily_limit=int(item.get("daily_limit") or 0),
                 daily_remaining=int(item.get("daily_remaining") or 0),
                 discovered_devices=_parse_discovered_devices(item.get("discovered_devices")),
+                services_endpoint=_safe_https_endpoint(item.get("services_endpoint"))
+                if item.get("services_endpoint")
+                else "",
+                discovered_services=_parse_discovered_services(item.get("discovered_services")),
+                services_synced_at=_int(item.get("services_synced_at"), 0, low=0, high=253402300799),
+                custom_drm_endpoint=_safe_https_endpoint(item.get("custom_drm_endpoint"))
+                if item.get("custom_drm_endpoint")
+                else "",
+                discovered_drm_systems=_parse_discovered_drm_systems(item.get("discovered_drm_systems")),
             )
         )
     return profiles
@@ -477,6 +651,11 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
             tiers[spec.key] = False
 
     discovered = _parse_discovered_devices(cdm_sec.get("discovered_devices"))
+    custom_drm_sec = section.get("custom_drm") if isinstance(section.get("custom_drm"), Mapping) else {}
+    custom_drm_ep_raw = str(custom_drm_sec.get("endpoint") or "").strip()
+    custom_drm_ep = _safe_https_endpoint(custom_drm_ep_raw) if custom_drm_ep_raw else ""
+    custom_drm_discovered = _parse_discovered_drm_systems(custom_drm_sec.get("discovered_systems"))
+    custom_drm_disabled = _clean_id_list(custom_drm_sec.get("disabled_systems"))
 
     vault_sec = section.get("vault") if isinstance(section.get("vault"), Mapping) else {}
     priority = str(vault_sec.get("priority") or "after_local").strip().lower()
@@ -484,6 +663,16 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
         priority = "after_local"
 
     services_sec = section.get("services") if isinstance(section.get("services"), Mapping) else {}
+    svc_priority = str(services_sec.get("priority") or "local_first").strip().lower()
+    if svc_priority not in SERVICE_PRIORITIES:
+        svc_priority = "local_first"
+    svc_refresh = _int(services_sec.get("refresh_minutes"), 720, low=0, high=1440)
+    svc_endpoint_raw = str(services_sec.get("endpoint") or "").strip()
+    svc_endpoint = _safe_https_endpoint(svc_endpoint_raw) if svc_endpoint_raw else ""
+    svc_discovered = _parse_discovered_services(services_sec.get("discovered_services"))
+    svc_synced_at = _int(services_sec.get("synced_at"), 0, low=0, high=253402300799)
+    svc_disabled = _clean_id_list(services_sec.get("disabled_services"))
+    svc_cookie_read = _clean_id_list(services_sec.get("cookie_read_allowed"))
     account_sec = section.get("account") if isinstance(section.get("account"), Mapping) else {}
     scopes = [str(s).strip().lower() for s in (account_sec.get("scopes") or ()) if str(s).strip()]
 
@@ -511,6 +700,11 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
                 daily_limit=int(account_sec.get("daily_limit") or 0),
                 daily_remaining=int(account_sec.get("daily_remaining") or 0),
                 discovered_devices=discovered,
+                services_endpoint=svc_endpoint,
+                discovered_services=svc_discovered,
+                services_synced_at=svc_synced_at,
+                custom_drm_endpoint=custom_drm_ep,
+                discovered_drm_systems=custom_drm_discovered,
             )
         ]
         active_key_id = "default"
@@ -528,13 +722,25 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
         cdm_tiers=tiers,
         cdm_timeout=_float(cdm_sec.get("timeout"), 30.0),
         discovered_devices=discovered,
+        custom_drm_enabled=_bool(custom_drm_sec.get("enabled"), True),
+        custom_drm_endpoint=custom_drm_ep,
+        discovered_drm_systems=custom_drm_discovered,
+        disabled_drm_systems=custom_drm_disabled,
         vault_enabled=_bool(vault_sec.get("enabled"), True),
         vault_auto_lookup=_bool(vault_sec.get("auto_lookup"), True),
         vault_auto_submit=_bool(vault_sec.get("auto_submit"), False) if active_key_id else False,
         vault_backfill_local=_bool(vault_sec.get("backfill_local"), True),
         vault_priority=priority,
         vault_timeout=_float(vault_sec.get("timeout"), 15.0),
-        services_enabled=_bool(services_sec.get("enabled"), False),
+        services_enabled=_bool(services_sec.get("enabled"), True),
+        services_endpoint=svc_endpoint,
+        services_refresh_minutes=svc_refresh,
+        services_timeout=_float(services_sec.get("timeout"), 30.0),
+        services_priority=svc_priority,
+        services_synced_at=svc_synced_at,
+        discovered_services=svc_discovered,
+        disabled_services=svc_disabled,
+        cookie_read_allowed=svc_cookie_read,
         key_prefix=str(account_sec.get("key_prefix") or "").strip(),
         scopes=scopes,
         daily_used=int(account_sec.get("daily_used") or 0),
@@ -562,7 +768,10 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
             "endpoint": normalize_cloud_server_url(p.endpoint),
             "api_key": p.api_key.strip(),
             "enabled": bool(p.enabled),
-            **({"auto_submit": p.auto_submit} if p.id != cfg.active_key_id else {}),
+            "auto_submit": bool(p.auto_submit),
+            **({"service_instance": p.service_instance} if p.service_instance else {}),
+            "disabled_services": list(p.disabled_services),
+            "cookie_read_allowed": list(p.cookie_read_allowed),
             "verification": p.verification,
             "verified_at": p.verified_at,
             "key_prefix": p.key_prefix if p.key_prefix and p.api_key not in p.key_prefix else "",
@@ -571,6 +780,11 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
             "daily_limit": int(p.daily_limit),
             "daily_remaining": int(p.daily_remaining),
             "discovered_devices": [dict(dev) for dev in p.discovered_devices],
+            **({"services_endpoint": p.services_endpoint} if p.services_endpoint else {}),
+            "discovered_services": [dict(svc) for svc in p.discovered_services],
+            "services_synced_at": int(p.services_synced_at or 0),
+            **({"custom_drm_endpoint": p.custom_drm_endpoint} if p.custom_drm_endpoint else {}),
+            "discovered_drm_systems": [dict(s) for s in p.discovered_drm_systems],
         }
         for p in cfg.keys
         if p.api_key.strip()
@@ -599,6 +813,12 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
             "timeout": float(cfg.cdm_timeout),
             "discovered_devices": [dict(dev) for dev in cfg.discovered_devices],
         },
+        "custom_drm": {
+            "enabled": bool(cfg.custom_drm_enabled),
+            "endpoint": cfg.custom_drm_endpoint or "",
+            "disabled_systems": list(cfg.disabled_drm_systems),
+            "discovered_systems": [dict(s) for s in cfg.discovered_drm_systems],
+        },
         "vault": {
             "enabled": bool(cfg.vault_enabled),
             "auto_lookup": bool(cfg.vault_auto_lookup),
@@ -609,6 +829,16 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
         },
         "services": {
             "enabled": bool(cfg.services_enabled),
+            "endpoint": cfg.services_endpoint or "",
+            "refresh_minutes": int(cfg.services_refresh_minutes),
+            "timeout": float(cfg.services_timeout),
+            "priority": (
+                cfg.services_priority if cfg.services_priority in SERVICE_PRIORITIES else "local_first"
+            ),
+            "synced_at": int(cfg.services_synced_at or 0),
+            "disabled_services": list(cfg.disabled_services),
+            "cookie_read_allowed": list(cfg.cookie_read_allowed),
+            "discovered_services": [dict(svc) for svc in cfg.discovered_services],
         },
         "account": {
             "key_prefix": cfg.key_prefix if cfg.api_key and cfg.api_key not in cfg.key_prefix else "",
@@ -674,12 +904,37 @@ def upsert_key_profile(
             daily_limit=int(status.daily_limit),
             daily_remaining=int(status.daily_remaining),
             discovered_devices=devices,
+            services_endpoint=_safe_https_endpoint(status.services_endpoint)
+            if status.services_endpoint
+            else "",
+            discovered_services=_parse_discovered_services(status.services),
+            services_synced_at=int(time.time()) if (status.services or status.services_present) else 0,
+            custom_drm_endpoint=_safe_https_endpoint(status.custom_drm_endpoint)
+            if status.custom_drm_endpoint
+            else "",
+            discovered_drm_systems=[dict(s) for s in status.drm_systems],
         )
         cfg.keys.append(target)
     else:
         if clean_label:
             target.label = clean_label
-        if target.endpoint != endpoint or target.api_key != token:
+        changed = target.endpoint != endpoint or target.api_key != token
+        moved = status.services_endpoint and (
+            _safe_https_endpoint(status.services_endpoint) != target.effective_services_endpoint
+        )
+        if changed or moved:
+            target.service_instance = secrets.token_hex(12)
+            target.services_endpoint = ""
+            target.discovered_services = []
+            target.services_synced_at = 0
+            target.disabled_services = []
+            target.cookie_read_allowed = []
+            if target.id == cfg.active_key_id:
+                cfg.disabled_services = []
+                cfg.cookie_read_allowed = []
+        if changed:
+            target.custom_drm_endpoint = ""
+            target.discovered_drm_systems = []
             target.auto_submit = False
             if target.id == cfg.active_key_id:
                 cfg.vault_auto_submit = False
@@ -692,6 +947,15 @@ def upsert_key_profile(
         target.daily_limit = int(status.daily_limit)
         target.daily_remaining = int(status.daily_remaining)
         target.discovered_devices = devices
+        if status.services_endpoint:
+            target.services_endpoint = _safe_https_endpoint(status.services_endpoint)
+        if status.services or status.services_present:
+            target.discovered_services = _parse_discovered_services(status.services)
+            target.services_synced_at = max(int(time.time()), int(target.services_synced_at or 0) + 1)
+        if status.custom_drm_endpoint:
+            target.custom_drm_endpoint = _safe_https_endpoint(status.custom_drm_endpoint)
+        if status.drm_systems or status.drm_systems_present:
+            target.discovered_drm_systems = [dict(s) for s in status.drm_systems]
 
     target.verification = "connected"
     target.verified_at = int(time.time())
@@ -776,6 +1040,8 @@ def clear_activation(cfg: RemoteUniDLConfig) -> RemoteUniDLConfig:
     """Disconnect Remote UniDL, clearing saved keys and returning to the locked gate."""
     cfg.endpoint = DEFAULT_REMOTE_UNIDL_ENDPOINT
     cfg.disconnected = False
+    cfg.disabled_services = []
+    cfg.cookie_read_allowed = []
     cfg.vault_auto_submit = False
     cfg.keys = []
     cfg.active_key_id = ""
@@ -787,6 +1053,11 @@ def clear_activation(cfg: RemoteUniDLConfig) -> RemoteUniDLConfig:
     cfg.daily_limit = 0
     cfg.daily_remaining = 0
     cfg.discovered_devices = []
+    cfg.services_endpoint = ""
+    cfg.discovered_services = []
+    cfg.services_synced_at = 0
+    cfg.custom_drm_endpoint = ""
+    cfg.discovered_drm_systems = []
     return cfg
 
 
@@ -877,4 +1148,61 @@ def build_runtime_vault_spec(cfg: RemoteUniDLConfig) -> dict[str, Any] | None:
         "enabled": True,
         "always_active": True,
         "managed_by": "remote_unidl",
+    }
+
+
+def build_runtime_service_server(cfg: RemoteUniDLConfig) -> dict[str, Any] | None:
+    """Synthesize the official Remote UniDL URSP v1 server descriptor when active."""
+    if not cfg.is_active or not cfg.services_enabled:
+        return None
+    endpoint = cfg.effective_services_endpoint
+    if not endpoint:
+        return None
+    account = active_key_profile(cfg)
+    namespace = account.service_instance if account and account.service_instance else cfg.active_key_id
+    return {
+        "id": "remote_unidl",
+        "name": "Remote UniDL",
+        "endpoint": endpoint,
+        "token": cfg.api_key.strip(),
+        "enabled": True,
+        "allow_http": False,
+        "timeout": float(cfg.services_timeout),
+        "is_official": True,
+        "cache_key": f"remote_unidl:{namespace or 'default'}:{endpoint.rstrip('/')}",
+        "disabled_services": list(cfg.disabled_services),
+        "cookie_read_allowed": list(cfg.cookie_read_allowed),
+    }
+
+
+def build_runtime_custom_drm_server(cfg: RemoteUniDLConfig) -> dict[str, Any] | None:
+    """Synthesize the official Remote UniDL URDP v1 Custom Remote DRM server when active."""
+    if not cfg.is_active or not cfg.custom_drm_enabled:
+        return None
+    endpoint = cfg.effective_custom_drm_endpoint
+    if not endpoint:
+        return None
+    systems: list[str] = []
+    for item in cfg.discovered_drm_systems:
+        sys_id = str(item.get("system") or "").strip().lower()
+        if not sys_id:
+            continue
+        if not item.get("available") or not item.get("enabled"):
+            continue
+        if cfg.custom_drm_system_enabled(sys_id):
+            systems.append(sys_id)
+    if not systems and not cfg.discovered_drm_systems:
+        # Before first refresh on upgraded client, allow probing fairplay if enabled
+        if cfg.custom_drm_system_enabled("fairplay"):
+            systems = ["fairplay"]
+    return {
+        "id": "remote_unidl",
+        "name": "Remote UniDL Cloud",
+        "endpoint": endpoint,
+        "token": cfg.api_key.strip(),
+        "systems": systems,
+        "enabled": bool(systems),
+        "allow_http": False,
+        "timeout": float(cfg.cdm_timeout),
+        "is_official": True,
     }

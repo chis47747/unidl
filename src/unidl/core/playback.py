@@ -61,6 +61,43 @@ def normalize_live_record_limit(value: object) -> str:
     return text
 
 
+def hls_display_keys(hls_key: str | None = None, hls_iv: str | None = None) -> tuple[str, ...]:
+    """Format raw HLS keys the same way content keys are shown."""
+    key = str(hls_key or "").strip()
+    if not key:
+        return ()
+    iv = str(hls_iv or "").strip()
+    return (f"{key}:{iv}" if iv else key,)
+
+
+def inspectable_key_rows(playback: Playback) -> tuple[tuple[str, str], ...]:
+    """Return ``(label, value)`` rows for TUI, download details, and command comments."""
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, value: object) -> None:
+        text = str(value or "").strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        rows.append((label, text))
+
+    for key in playback.keys:
+        add("KID:KEY", key)
+    for key in playback.display_keys:
+        is_fps_pair = (
+            playback.drm is not None
+            and playback.drm.system == "fairplay"
+            and re.fullmatch(r"[0-9a-fA-F]{32}:[0-9a-fA-F]{32}", key) is not None
+        )
+        add("KID:KEY" if is_fps_pair else "KEY", key)
+    drm = playback.drm
+    if not playback.keys and drm is not None:
+        for key in hls_display_keys(drm.hls_key, drm.hls_iv):
+            add("KEY", key)
+    return tuple(rows)
+
+
 @dataclass
 class DrmInfo:
     """Everything core needs to run the DRM flow for one playback.
@@ -105,8 +142,14 @@ class DrmInfo:
     hls_key: str | None = None
     hls_iv: str | None = None
     hls_method: str | None = None
+    #: Serializable per-track key/IV materials for legacy SAMPLE-AES exports.
+    hls_sample_aes: tuple[dict[str, str], ...] = ()
     #: Stateful in-process HLS decryptor for service-owned native DRM transports.
     hls_decryptor: Any | None = None
+    #: Portable Custom Remote DRM key/IV records (preserved in Export, never written to local Vault by default).
+    custom_drm_materials: tuple[dict[str, Any], ...] = ()
+    #: Policy flag controlling whether acquired keys may be written to local on-disk vaults.
+    allow_local_vault: bool = True
 
     #: The service attached this only to say the stream is *not* encrypted - a
     #: clear title inside an otherwise protected catalogue. Saying so is the only
@@ -129,8 +172,8 @@ class DrmInfo:
         a real answer and handed an encrypted manifest to UniDL, which then
         failed much later and for an unrelated-looking reason.
         """
-        if self.clear or self.hls_key or self.hls_decryptor is not None:
-            return False  # a raw HLS key is its own path, not a licence exchange
+        if self.clear or self.hls_key or self.hls_decryptor is not None or self.hls_sample_aes:
+            return False  # a raw HLS key or SAMPLE-AES material is its own path, not a licence exchange
         return True
 
 
@@ -360,6 +403,8 @@ class Playback:
     split_muxed_audio: bool = False
     #: Runtime only: an export never supplies an active provider session.
     from_export: bool = field(default=False, repr=False, compare=False)
+    #: A local service transport cannot survive job teardown or be handed off.
+    portable: bool = field(default=True, repr=False, compare=False)
     #: Runtime edition/asset identity for opt-in VOD source renewal.
     vod_asset_id: str = field(default="", repr=False, compare=False)
 

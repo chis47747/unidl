@@ -14,6 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
 from ..core.i18n import tr
+from ..core.playback import hls_display_keys, inspectable_key_rows
 from .bidi import visual_text
 from .chrome import CloseMark
 
@@ -53,13 +54,14 @@ class JobDetails:
         ))
         if not sources and (playback.json_manifest is not None or playback.inline_manifest):
             sources = old.sources
+        printed = inspectable_key_rows(playback)
         return cls(
             title=playback.title.full_label(), save_name=playback.save_name,
             sources=sources, drm_system=str(drm.system or "") if drm is not None else "",
             tracks=old.tracks if tracks is None else tracks,
             track_kids=old.track_kids if tracks is None else track_kids,
-            keys=tuple(dict.fromkeys(str(value) for value in (*playback.keys, *playback.display_keys))),
-            raw_keys=(str(drm.hls_key),) if drm is not None and drm.hls_key else (),
+            keys=tuple(value for label, value in printed if label == "KID:KEY"),
+            raw_keys=tuple(value for label, value in printed if label == "KEY"),
             chapters=len(playback.chapters), attachments=len(playback.attachments),
             from_export=old.from_export, confirmed=old.confirmed or tracks is not None,
             outputs=old.outputs if outputs is None else outputs,
@@ -68,6 +70,15 @@ class JobDetails:
     @classmethod
     def from_entry(cls, entry: Entry) -> JobDetails:
         """Inspect only saved metadata; do not create a playback or parse JSON."""
+        raw_keys = hls_display_keys(entry.hls_key, entry.hls_iv)
+        if not raw_keys and not entry.keys and entry.hls_sample_aes:
+            raw_keys = tuple(
+                dict.fromkeys(
+                    row["key"]
+                    for row in entry.hls_sample_aes
+                    if row.get("key") and not row.get("kid")
+                )
+            )
         return cls(
             title=entry.title.full_label() if entry.title is not None else entry.label(),
             save_name=entry.save_name,
@@ -76,7 +87,7 @@ class JobDetails:
             ) if url)),
             drm_system=entry.drm_system, tracks=tuple(entry.tracks),
             track_kids=tuple(entry.key_ids()), keys=tuple(entry.keys),
-            raw_keys=(str(entry.hls_key),) if entry.hls_key else (),
+            raw_keys=raw_keys,
             chapters=len(entry.chapters), attachments=len(entry.attachments), from_export=True,
         )
 

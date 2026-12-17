@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +42,13 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 from ..core import cdmrules, vaults
+from ..core.custom_remote_drm import (
+    CustomRemoteDrmClient,
+    CustomRemoteDrmError,
+    CustomRemoteDrmSpec,
+)
 from ..core.drm import all_systems
+from ..core.drm import get as drm_system
 from ..core.i18n import phrase, tr
 from ..core.remotecdm import DEFAULT_KEYXTRACTOR_HOST, parse_entry, resolve_scheme_info
 from ..core.settings import Settings
@@ -160,6 +167,7 @@ class ResourceRow:
     detail: str
     enabled: bool = True
     entry: dict[str, Any] | None = None
+    source_key: str | None = None
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -735,6 +743,375 @@ class _RemoteVaultEditor(ModalScreen[dict[str, Any] | None]):
             self.action_cancel()
 
 
+def _changed_server(entry: dict[str, Any], address: str, token: str) -> tuple[bool, bool]:
+    """Return (new server, new account); a rename alone changes neither."""
+    old_address = _text(entry.get("endpoint") or entry.get("url") or entry.get("host")).rstrip("/")
+    old_token = _text(entry.get("token") or entry.get("api_key") or entry.get("secret"))
+    return bool(entry and address != old_address), bool(entry and token != old_token)
+
+
+class _RemoteServiceServerEditor(ModalScreen[dict[str, Any] | None]):
+    """Add or edit one custom third-party URSP v1 remote service server."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("ctrl+b", "cancel", "Cancel", show=False),
+        Binding("ctrl+s", "save", "Save", show=False, priority=True),
+    ]
+
+    _KNOWN = {
+        "id", "name", "endpoint", "url", "token", "api_key", "secret", "timeout",
+        "allow_http", "trust_declared_hosts", "enabled", "disabled_services",
+        "cookie_read_allowed", "approved_hosts", "approved_permissions",
+    }
+
+    def __init__(self, existing: dict[str, Any] | None = None):
+        super().__init__()
+        self.existing = dict(existing or {})
+        self.editing = bool(existing)
+
+    def compose(self) -> ComposeResult:
+        title = (
+            tr("resource.edit_service", default="Edit remote service server")
+            if self.editing
+            else tr("resource.add_service", default="Add remote service server")
+        )
+        existing_secret = _text(self.existing.get("token") or self.existing.get("api_key"))
+        with Vertical(id="resource-editor-card"):
+            with Horizontal(classes="modal-head"):
+                yield Label(title, id="resource-editor-title")
+                yield CloseMark(id="resource-editor-close")
+            yield Label(
+                tr(
+                    "resource.service_help",
+                    default="Connect any self-hosted server implementing UniDL Remote Service Protocol (URSP v1). Provider traffic still runs through your local network.",
+                ),
+                id="resource-editor-help",
+            )
+            with VerticalScroll(id="resource-editor-fields"):
+                yield Label(tr("resource.field.name"), classes="resource-field-label")
+                yield Input(value=_text(self.existing.get("name")), id="resource-name")
+                yield Label(
+                    tr("resource.field.service_endpoint", default="URSP v1 Endpoint URL"),
+                    classes="resource-field-label",
+                )
+                yield Input(
+                    value=_text(self.existing.get("endpoint") or self.existing.get("url")),
+                    placeholder="https://services.example.com",
+                    id="resource-address",
+                )
+                yield Label(
+                    tr("resource.field.service_token", default="Bearer token / API key (optional)"),
+                    classes="resource-field-label",
+                )
+                with Horizontal(id="resource-secret-row"):
+                    yield Input(
+                        value=existing_secret,
+                        password=True,
+                        placeholder=tr("resource.placeholder.token"),
+                        id="resource-secret",
+                    )
+                    yield Button(
+                        tr("tmdb.key_modal.toggle_show", default="Show"),
+                        id="resource-secret-reveal",
+                    )
+                yield Label(tr("resource.field.timeout"), classes="resource-field-label")
+                yield Input(value=_text(self.existing.get("timeout") or "30"), id="resource-timeout")
+                yield VaultCheckbox(
+                    tr(
+                        "resource.service_allow_http",
+                        default="Allow plain HTTP (LAN / localhost self-hosted only)",
+                    ),
+                    value=_bool(self.existing.get("allow_http"), False),
+                    id="resource-allow-http",
+                )
+                yield VaultCheckbox(
+                    tr(
+                        "resource.service_trust_hosts",
+                        default="Trust declared hosts from this server (cookie reads still require opt-in)",
+                    ),
+                    value=_bool(self.existing.get("trust_declared_hosts"), True),
+                    id="resource-trust-hosts",
+                )
+            yield Static("", id="resource-editor-error")
+            with Horizontal(id="resource-editor-actions"):
+                yield Button(phrase("Save"), variant="primary", id="resource-editor-save")
+                yield Button(phrase("Cancel"), id="resource-editor-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#resource-name", Input).focus()
+
+    def _field(self, selector: str) -> str:
+        return self.query_one(selector, Input).value.strip()
+
+    def _fail(self, message: str, selector: str = "#resource-name") -> None:
+        self.query_one("#resource-editor-error", Static).update(f"[$bad]{visual_markup(message)}[/]")
+        self.query_one(selector).focus()
+
+    def action_save(self) -> None:
+        name = self._field("#resource-name")
+        address = self._field("#resource-address").rstrip("/")
+        token = self._field("#resource-secret")
+        allow_http = self.query_one("#resource-allow-http", Checkbox).value
+        trust_hosts = self.query_one("#resource-trust-hosts", Checkbox).value
+        if not _NAME_RE.match(name):
+            self._fail(tr("resource.need_name_service", default="Enter a name for this remote service server."))
+            return
+        if not _valid_url(address):
+            self._fail(tr("resource.need_url"), "#resource-address")
+            return
+        parsed = urlparse(address)
+        if parsed.scheme != "https" and not allow_http:
+            self._fail(
+                tr(
+                    "resource.need_https_service",
+                    default="HTTPS is required unless 'Allow plain HTTP' is enabled for a LAN/localhost server.",
+                ),
+                "#resource-address",
+            )
+            return
+        try:
+            timeout = _optional_float(self._field("#resource-timeout"), tr("resource.field.timeout"))
+        except ValueError as exc:
+            self._fail(str(exc), "#resource-timeout")
+            return
+
+        preserved = {k: v for k, v in self.existing.items() if k not in self._KNOWN}
+        moved, changed_key = _changed_server(self.existing, address, token)
+        if moved and token and not changed_key:
+            self._fail(tr("remote_unidl.new_key"), "#resource-secret")
+            return
+        if moved or changed_key:
+            for key in ("approved_hosts", "approved_permissions", "cookie_read_allowed", "trust_declared_hosts"):
+                preserved.pop(key, None)
+        slug = _text(self.existing.get("id")) or "srv_" + secrets.token_hex(10)
+        result: dict[str, Any] = {
+            **preserved,
+            "id": slug,
+            "name": name,
+            "endpoint": address,
+            "enabled": _bool(self.existing.get("enabled"), True),
+        }
+        if token:
+            result["token"] = token
+        if allow_http:
+            result["allow_http"] = True
+        result["trust_declared_hosts"] = bool(trust_hosts and not moved and not changed_key)
+        if moved or changed_key:
+            result["service_instance"] = secrets.token_hex(12)
+        if timeout is not None:
+            result["timeout"] = timeout
+        for extra_key in ("disabled_services", "cookie_read_allowed", "approved_hosts", "approved_permissions"):
+            if not (moved or changed_key) and self.existing.get(extra_key):
+                result[extra_key] = list(self.existing[extra_key])
+        self.dismiss(result)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def go_back(self) -> bool:
+        self.action_cancel()
+        return True
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "resource-editor-save":
+            self.action_save()
+        elif event.button.id == "resource-secret-reveal":
+            field = self.query_one("#resource-secret", Input)
+            field.password = not field.password
+            event.button.label = (
+                tr("tmdb.key_modal.toggle_hide", default="Hide")
+                if not field.password
+                else tr("tmdb.key_modal.toggle_show", default="Show")
+            )
+        else:
+            self.action_cancel()
+
+
+class _CustomDrmServerEditor(ModalScreen[dict[str, Any] | None]):
+    """Create or edit a third-party Custom Remote DRM (URDP v1) server."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("ctrl+b", "cancel", "Cancel", show=False),
+        Binding("ctrl+s", "save", "Save", show=False, priority=True),
+    ]
+
+    _KNOWN = {
+        "id", "name", "endpoint", "url", "token", "api_key", "secret",
+        "systems", "enabled", "allow_http", "timeout",
+    }
+
+    def __init__(self, existing: dict[str, Any] | None = None):
+        super().__init__()
+        self.existing = dict(existing or {})
+        self.editing = bool(existing)
+
+    def compose(self) -> ComposeResult:
+        title = (
+            tr("resource.edit_custom_drm", default="Edit custom remote DRM server")
+            if self.editing
+            else tr("resource.add_custom_drm", default="Add custom remote DRM server")
+        )
+        existing_secret = _text(
+            self.existing.get("token") or self.existing.get("api_key") or self.existing.get("secret")
+        )
+        raw_systems = self.existing.get("systems")
+        if isinstance(raw_systems, (list, tuple)):
+            systems_text = ", ".join(str(s).strip() for s in raw_systems if str(s).strip())
+        else:
+            systems_text = _text(raw_systems)
+        with Vertical(id="resource-editor-card"):
+            with Horizontal(classes="modal-head"):
+                yield Label(title, id="resource-editor-title")
+                yield CloseMark(id="resource-editor-close")
+            yield Label(
+                tr(
+                    "resource.custom_drm_help",
+                    default="Connect any self-hosted server implementing UniDL Remote DRM Protocol (URDP v1) for FairPlay, Nagra, or other custom DRM engines.",
+                ),
+                id="resource-editor-help",
+            )
+            with VerticalScroll(id="resource-editor-fields"):
+                yield Label(tr("resource.field.name"), classes="resource-field-label")
+                yield Input(value=_text(self.existing.get("name")), id="resource-name")
+                yield Label(
+                    tr("resource.field.custom_drm_endpoint", default="URDP v1 Endpoint URL"),
+                    classes="resource-field-label",
+                )
+                yield Input(
+                    value=_text(self.existing.get("endpoint") or self.existing.get("url")),
+                    placeholder="https://drm.example.com",
+                    id="resource-address",
+                )
+                yield Label(
+                    tr("resource.field.service_token", default="Bearer token / API key (optional)"),
+                    classes="resource-field-label",
+                )
+                with Horizontal(id="resource-secret-row"):
+                    yield Input(
+                        value=existing_secret,
+                        password=True,
+                        placeholder=tr("resource.placeholder.token"),
+                        id="resource-secret",
+                    )
+                    yield Button(
+                        tr("tmdb.key_modal.toggle_show", default="Show"),
+                        id="resource-secret-reveal",
+                    )
+                yield Label(
+                    tr("resource.field.custom_drm_systems", default="DRM systems (optional, comma-separated)"),
+                    classes="resource-field-label",
+                )
+                yield Input(
+                    value=systems_text,
+                    placeholder="fairplay, nagra",
+                    id="resource-drm-systems",
+                )
+                yield Label(tr("resource.field.timeout"), classes="resource-field-label")
+                yield Input(value=_text(self.existing.get("timeout") or "25"), id="resource-timeout")
+                yield VaultCheckbox(
+                    tr(
+                        "resource.service_allow_http",
+                        default="Allow plain HTTP (LAN / localhost self-hosted only)",
+                    ),
+                    value=_bool(self.existing.get("allow_http"), False),
+                    id="resource-allow-http",
+                )
+            yield Static("", id="resource-editor-error")
+            with Horizontal(id="resource-editor-actions"):
+                yield Button(phrase("Save"), variant="primary", id="resource-editor-save")
+                yield Button(phrase("Cancel"), id="resource-editor-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#resource-name", Input).focus()
+
+    def _field(self, selector: str) -> str:
+        return self.query_one(selector, Input).value.strip()
+
+    def _fail(self, message: str, selector: str = "#resource-name") -> None:
+        self.query_one("#resource-editor-error", Static).update(f"[$bad]{visual_markup(message)}[/]")
+        self.query_one(selector).focus()
+
+    def action_save(self) -> None:
+        name = self._field("#resource-name")
+        address = self._field("#resource-address").rstrip("/")
+        token = self._field("#resource-secret")
+        systems_raw = self._field("#resource-drm-systems")
+        allow_http = self.query_one("#resource-allow-http", Checkbox).value
+        if not _NAME_RE.match(name):
+            self._fail(tr("resource.need_name_custom_drm", default="Enter a name for this custom remote DRM server."))
+            return
+        if not _valid_url(address):
+            self._fail(tr("resource.need_url"), "#resource-address")
+            return
+        parsed = urlparse(address)
+        if parsed.scheme != "https" and not allow_http:
+            self._fail(
+                tr(
+                    "resource.need_https_service",
+                    default="HTTPS is required unless 'Allow plain HTTP' is enabled for a LAN/localhost server.",
+                ),
+                "#resource-address",
+            )
+            return
+        try:
+            timeout = _optional_float(self._field("#resource-timeout"), tr("resource.field.timeout"))
+        except ValueError as exc:
+            self._fail(str(exc), "#resource-timeout")
+            return
+
+        systems = [s.strip().lower() for s in re.split(r"[,;\s]+", systems_raw) if s.strip()]
+        preserved = {k: v for k, v in self.existing.items() if k not in self._KNOWN}
+        moved, changed_key = _changed_server(self.existing, address, token)
+        if moved and token and not changed_key:
+            self._fail(tr("remote_unidl.new_key"), "#resource-secret")
+            return
+        if moved or changed_key:
+            for key in ("approved_hosts", "approved_permissions", "cookie_read_allowed", "trust_declared_hosts"):
+                preserved.pop(key, None)
+        slug = _text(self.existing.get("id")) or "srv_" + secrets.token_hex(10)
+        result: dict[str, Any] = {
+            **preserved,
+            "id": slug,
+            "name": name,
+            "endpoint": address,
+            "enabled": _bool(self.existing.get("enabled"), True),
+        }
+        if token:
+            result["token"] = token
+        if systems:
+            result["systems"] = list(dict.fromkeys(systems))
+        if allow_http:
+            result["allow_http"] = True
+        if timeout is not None:
+            result["timeout"] = timeout
+        self.dismiss(result)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def go_back(self) -> bool:
+        self.action_cancel()
+        return True
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "resource-editor-save":
+            self.action_save()
+        elif event.button.id == "resource-secret-reveal":
+            field = self.query_one("#resource-secret", Input)
+            field.password = not field.password
+            event.button.label = (
+                tr("tmdb.key_modal.toggle_hide", default="Hide")
+                if not field.password
+                else tr("tmdb.key_modal.toggle_show", default="Show")
+            )
+        else:
+            self.action_cancel()
+
+
 VAULT_POLICY_FIELDS = (
     ("local_vault", "resource.policy.local", "resource-policy-local"),
     ("remote_vault", "resource.policy.remote", "resource-policy-remote"),
@@ -960,6 +1337,14 @@ class VaultDiscoveryFinished(Message, bubble=False):
         self.error = error
 
 
+class CustomDrmTestFinished(Message, bubble=False):
+    def __init__(self, name: str, systems: list[str], error: str | None = None):
+        super().__init__()
+        self.name = name
+        self.systems = systems
+        self.error = error
+
+
 class ResourceManagerScreen(Screen[None]):
     """Manage remote CDMs plus local/remote vault backends from global settings."""
 
@@ -991,6 +1376,8 @@ class ResourceManagerScreen(Screen[None]):
         yield Tabs(
             Tab(tr("resource.tab.cdm"), id="resource-tab-cdm"),
             Tab(tr("resource.tab.vault"), id="resource-tab-vault"),
+            Tab(tr("resource.tab.service", default="Services"), id="resource-tab-service"),
+            Tab(tr("resource.tab.custom_drm", default="Custom DRMs"), id="resource-tab-drm"),
             id="resource-tabs",
         )
         yield Static("", id="resource-manager-help")
@@ -1023,7 +1410,14 @@ class ResourceManagerScreen(Screen[None]):
         self.query_one("#resource-list", OptionList).focus()
 
     def focus_setting(self, key: str) -> None:
-        tab = "vault" if key in {"vault", "policy"} else "cdm"
+        if key in {"vault", "policy"}:
+            tab = "vault"
+        elif key in {"service", "service-remote", "remote_services"}:
+            tab = "service"
+        elif key in {"drm", "drm-remote", "custom_drm", "custom_drm_servers"}:
+            tab = "drm"
+        else:
+            tab = "cdm"
         self._tab = tab
         self.query_one("#resource-tabs", Tabs).active = f"resource-tab-{tab}"
         self.rebuild()
@@ -1043,6 +1437,8 @@ class ResourceManagerScreen(Screen[None]):
         self.query_one("#masthead", Static).update(tr("resource.title"))
         self.query_one("#resource-tab-cdm", Tab).label = tr("resource.tab.cdm")
         self.query_one("#resource-tab-vault", Tab).label = tr("resource.tab.vault")
+        self.query_one("#resource-tab-service", Tab).label = tr("resource.tab.service", default="Services")
+        self.query_one("#resource-tab-drm", Tab).label = tr("resource.tab.custom_drm", default="Custom DRMs")
         self.query_one("#resource-add", Button).label = tr("resource.add_remote")
         self.query_one("#resource-add-local", Button).label = tr("resource.import_local")
         self.query_one("#resource-edit", Button).label = tr("resource.edit")
@@ -1060,8 +1456,108 @@ class ResourceManagerScreen(Screen[None]):
         raw = self.app.config.raw
         return _normalised_entries(raw.get("key_vaults") if "key_vaults" in raw else raw.get("vaults"))
 
+    def _service_server_entries(self) -> list[dict[str, Any]]:
+        return _normalised_entries(self.app.config.remote_service_servers())
+
+    def _custom_drm_entries(self) -> list[dict[str, Any]]:
+        return _normalised_entries(self.app.config.custom_drm_servers())
+
+    def _custom_drm_rows(self) -> list[ResourceRow | None]:
+        entries = self._custom_drm_entries()
+        rows: list[ResourceRow | None] = [None]
+        if not entries:
+            rows.append(
+                ResourceRow(
+                    "drm-empty",
+                    tr("resource.row.no_custom_drm", default="No custom URDP v1 servers configured"),
+                    tr("resource.row.no_custom_drm_detail", default="Press ^n or Add remote to add a self-hosted DRM server"),
+                    True,
+                )
+            )
+            return rows
+        for idx, entry in enumerate(entries):
+            name = _text(entry.get("name")) or f"DRM Server {idx + 1}"
+            endpoint = _text(entry.get("endpoint") or entry.get("url"))
+            host = urlparse(endpoint).netloc or endpoint
+            raw_systems = entry.get("systems")
+            if isinstance(raw_systems, (list, tuple)):
+                sys_list = [str(s).strip().lower() for s in raw_systems if str(s).strip()]
+            elif isinstance(raw_systems, str) and raw_systems.strip():
+                sys_list = [s.strip().lower() for s in re.split(r"[,;\s]+", raw_systems) if s.strip()]
+            else:
+                sys_list = []
+            sys_summary = ", ".join(sys_list) if sys_list else tr("resource.custom_drm_any", default="auto")
+            bits = ["URDP v1", host, sys_summary]
+            if _bool(entry.get("allow_http"), False):
+                bits.append("HTTP")
+            rows.append(
+                ResourceRow(
+                    "drm-remote",
+                    name,
+                    " · ".join(bit for bit in bits if bit),
+                    _bool(entry.get("enabled"), True),
+                    entry,
+                )
+            )
+        return rows
+
+    def _service_rows(self) -> list[ResourceRow | None]:
+        from ..core.remote_service import configured_custom_servers
+
+        entries = self._service_server_entries()
+        servers = configured_custom_servers(self.app.config)
+        manager = getattr(self.app, "remote_service_manager", None)
+        rows: list[ResourceRow | None] = [None]
+        if not entries:
+            rows.append(
+                ResourceRow(
+                    "service-empty",
+                    tr("resource.row.no_remote_services", default="No custom URSP v1 servers configured"),
+                    tr("resource.row.no_remote_services_detail", default="Press ^n or Add remote to add a self-hosted server"),
+                    True,
+                )
+            )
+            return rows
+        for idx, entry in enumerate(entries):
+            name = _text(entry.get("name")) or f"Server {idx + 1}"
+            endpoint = _text(entry.get("endpoint") or entry.get("url"))
+            host = urlparse(endpoint).netloc if _valid_url(endpoint) else tr("resource.need_url")
+            server = servers.get(idx)
+            cached_count = (
+                len(manager.cache.get_source(server.effective_cache_key)[0])
+                if manager is not None and server is not None
+                else 0
+            )
+            bits = [
+                "URSP v1",
+                host,
+                tr("resource.service_cached_count", count=cached_count, default=f"{cached_count} cached"),
+            ]
+            if _bool(entry.get("allow_http"), False):
+                bits.append("HTTP")
+            rows.append(
+                ResourceRow(
+                    "service-remote",
+                    name,
+                    " · ".join(bit for bit in bits if bit),
+                    _bool(entry.get("enabled"), True),
+                    entry,
+                    source_key=server.effective_cache_key if server else None,
+                )
+            )
+        return rows
+
+    def refresh_remote_services_ui(self, *, rebuild: bool = False) -> None:
+        if not self.is_attached or not self.is_mounted:
+            return
+        if self._tab == "service":
+            self.rebuild()
+
     def _cdm_rows(self) -> list[ResourceRow | None]:
         current = self.app.config.device_name_for("") or tr("resource.automatic")
+        descriptor = drm_system(str(self.app.globals.get("drm_system") or ""))
+        if descriptor is not None and not descriptor.requires_device:
+            current = descriptor.option_label()
         rows: list[ResourceRow | None] = [
             None,
             ResourceRow(
@@ -1157,21 +1653,48 @@ class ResourceManagerScreen(Screen[None]):
         previous = self._selected()
         wanted = previous.identity if previous is not None else None
         option_list.clear_options()
-        self._rows = self._cdm_rows() if self._tab == "cdm" else self._vault_rows()
-        section = tr("resource.section.cdm") if self._tab == "cdm" else tr("resource.section.vault")
+        if self._tab == "cdm":
+            self._rows = self._cdm_rows()
+            section = tr("resource.section.cdm")
+        elif self._tab == "service":
+            self._rows = self._service_rows()
+            section = tr("resource.section.remote_services", default="Remote service servers")
+        elif self._tab == "drm":
+            self._rows = self._custom_drm_rows()
+            section = tr("resource.section.custom_drm", default="Custom Remote DRM servers")
+        else:
+            self._rows = self._vault_rows()
+            section = tr("resource.section.vault")
         cdm_help = f"[$muted]{tr('resource.help.cdm')}[/]"
         vault_help = f"[$muted]{tr('resource.help.vault')}[/]"
-        self.query_one("#resource-manager-help", Static).update(
-            stable_help(cdm_help if self._tab == "cdm" else vault_help, (cdm_help, vault_help))
+        service_help = (
+            f"[$muted]{tr('resource.help.service', default='Third-party URSP v1 servers configured in unidl.yaml. Official Remote UniDL services are managed in Settings → Remote UniDL.')}[/]"
         )
+        drm_help = (
+            f"[$muted]{tr('resource.help.custom_drm', default='Third-party URDP v1 servers for FairPlay, Nagra, or custom DRM engines. Official Remote UniDL Cloud DRM is managed in Settings → Remote UniDL.')}[/]"
+        )
+        active_help = {
+            "cdm": cdm_help,
+            "vault": vault_help,
+            "service": service_help,
+            "drm": drm_help,
+        }.get(self._tab, cdm_help)
+        self.query_one("#resource-manager-help", Static).update(
+            stable_help(active_help, (cdm_help, vault_help, service_help, drm_help))
+        )
+        entry_count = sum(row is not None and row.kind not in {"service-empty", "drm-empty"} for row in self._rows)
         self.query_one("#crumbs-pill", Static).update(
-            f"[$dim]{tr('resource.entries', section=section, count=sum(row is not None for row in self._rows))}[/]"
+            f"[$dim]{tr('resource.entries', section=section, count=entry_count)}[/]"
         )
 
         if self._tab == "cdm":
             headers = [tr("resource.section.drm")]
             if any(row is not None and row.kind == "cdm-remote" for row in self._rows):
                 headers.append(tr("resource.section.remote_cdms"))
+        elif self._tab == "service":
+            headers = [tr("resource.section.remote_services", default="Custom URSP v1 servers")]
+        elif self._tab == "drm":
+            headers = [tr("resource.section.custom_drm", default="Custom URDP v1 servers")]
         else:
             headers = []
             if any(row is not None and row.kind == "vault-local" for row in self._rows):
@@ -1193,7 +1716,7 @@ class ResourceManagerScreen(Screen[None]):
         self._refresh_actions()
 
     def _row_markup(self, row: ResourceRow) -> SettingRow:
-        if row.kind in {"drm-system", "cdm-rules"}:
+        if row.kind in {"drm-system", "cdm-rules", "service-empty", "drm-empty"}:
             enabled = ""
         else:
             enabled = f"[$ok]{tr('resource.enabled')}[/]" if row.enabled else f"[$warn]{tr('resource.disabled')}[/]"
@@ -1223,13 +1746,20 @@ class ResourceManagerScreen(Screen[None]):
 
     def _refresh_actions(self) -> None:
         vault_tab = self._tab == "vault"
+        service_tab = self._tab == "service"
+        drm_tab = self._tab == "drm"
         selected = self._selected()
         use = self.query_one("#resource-use", Button)
         use.label = {
             "drm-system": tr("resource.change_drm"),
             "cdm-rules": tr("resource.edit_rules"),
+            "service-remote": tr("resource.sync_service", default="Sync now"),
+            "service-empty": tr("resource.add_remote"),
+            "drm-remote": tr("resource.test_custom_drm", default="Test server"),
+            "drm-empty": tr("resource.add_remote"),
         }.get(selected.kind if selected is not None else "", tr("resource.use_cdm"))
         use.display = not vault_tab
+        use.disabled = bool(service_tab and selected and selected.kind == "service-remote" and not selected.source_key)
         self.query_one("#resource-policy", Button).display = vault_tab
         self.query_one("#resource-add", Button).display = True
         import_local = self.query_one("#resource-add-local", Button)
@@ -1237,9 +1767,16 @@ class ResourceManagerScreen(Screen[None]):
         import_local.disabled = self._scanning_local_vaults
         import_local.label = tr("resource.scanning_local" if self._scanning_local_vaults else "resource.import_local")
         self.query_one("#resource-toggle", Button).display = True
-        self.query_one("#resource-edit", Button).disabled = selected is None or selected.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local", "vault-local"}
-        self.query_one("#resource-toggle", Button).disabled = selected is None or selected.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local"}
-        self.query_one("#resource-delete", Button).disabled = selected is None or selected.kind not in {"cdm-remote", "vault-remote"}
+        self.query_one("#resource-edit", Button).disabled = (
+            selected is None or selected.kind not in {"cdm-remote", "vault-remote", "service-remote", "drm-remote"}
+        )
+        self.query_one("#resource-toggle", Button).disabled = (
+            selected is None
+            or selected.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local", "service-empty", "drm-empty"}
+        )
+        self.query_one("#resource-delete", Button).disabled = (
+            selected is None or selected.kind not in {"cdm-remote", "vault-remote", "service-remote", "drm-remote"}
+        )
         bar = self.query(KeyBar)
         if bar:
             if vault_tab:
@@ -1250,6 +1787,26 @@ class ResourceManagerScreen(Screen[None]):
                     ("^e", "edit"),
                     ("^x", "delete"),
                     ("p", "vault policy"),
+                    ("^b", "back"),
+                    ("esc", "quit"),
+                )
+            elif service_tab:
+                pairs = (
+                    ("enter", "sync / add"),
+                    ("^n", "add remote"),
+                    ("^e", "edit"),
+                    ("^d", "enable / disable"),
+                    ("^x", "delete"),
+                    ("^b", "back"),
+                    ("esc", "quit"),
+                )
+            elif drm_tab:
+                pairs = (
+                    ("enter", "test / add"),
+                    ("^n", "add remote"),
+                    ("^e", "edit"),
+                    ("^d", "enable / disable"),
+                    ("^x", "delete"),
                     ("^b", "back"),
                     ("esc", "quit"),
                 )
@@ -1304,7 +1861,8 @@ class ResourceManagerScreen(Screen[None]):
             if value is None:
                 return
             self.app.globals.set("drm_system", value)
-            if self.app.active_device_system() != value:
+            descriptor = drm_system(value)
+            if (descriptor is None or descriptor.requires_device) and self.app.active_device_system() != value:
                 match = next((device for device in self.app.devices() if device.system == value), None)
                 if match is not None:
                     self.app.set_device(match.name)
@@ -1343,6 +1901,72 @@ class ResourceManagerScreen(Screen[None]):
             self._choose_cdm()
         elif row.kind == "cdm-remote":
             self.action_edit()
+        elif row.kind == "service-empty":
+            self.action_add()
+        elif row.kind == "service-remote":
+            if not row.source_key:
+                return
+            self.app.trigger_remote_services_refresh(
+                manual=True,
+                source_key=row.source_key,
+                on_done=lambda _summary: self.refresh_remote_services_ui(rebuild=True),
+            )
+        elif row.kind == "drm-empty":
+            self.action_add()
+        elif row.kind == "drm-remote" and row.entry is not None:
+            self._test_custom_drm_server(row.entry)
+
+    def _test_custom_drm_server(self, entry: dict[str, Any]) -> None:
+        name = _text(entry.get("name")) or "Custom DRM"
+        endpoint = _text(entry.get("endpoint") or entry.get("url"))
+        token = _text(entry.get("token") or entry.get("api_key") or entry.get("secret"))
+        allow_http = _bool(entry.get("allow_http"), False)
+        try:
+            timeout = float(entry.get("timeout") or 25.0)
+        except (TypeError, ValueError):
+            timeout = 25.0
+        spec = CustomRemoteDrmSpec(
+            id=_text(entry.get("id")) or "custom_drm",
+            name=name,
+            endpoint=endpoint,
+            token=token,
+            enabled=True,
+            allow_http=allow_http,
+            timeout=timeout,
+            is_official=False,
+        )
+        self.notify(tr("resource.notify.testing_custom_drm", name=name, default=f"Testing {name}..."), timeout=3)
+
+        def probe() -> None:
+            try:
+                client = CustomRemoteDrmClient(spec)
+                systems = [info.system for info in client.list_systems() if info.enabled]
+                msg = CustomDrmTestFinished(name, systems)
+            except (CustomRemoteDrmError, ValueError, OSError) as exc:
+                msg = CustomDrmTestFinished(name, [], str(exc) or type(exc).__name__)
+            try:
+                self.post_message(msg)
+            except RuntimeError:
+                pass
+
+        Thread(target=probe, name="unidl-custom-drm-test", daemon=True).start()
+
+    @on(CustomDrmTestFinished)
+    def _custom_drm_test_finished(self, event: CustomDrmTestFinished) -> None:
+        if not self.is_attached:
+            return
+        if event.error is not None:
+            self.notify(
+                tr("resource.notify.custom_drm_test_fail", name=event.name, error=event.error, default=f"{event.name}: {event.error}"),
+                severity="error",
+                timeout=8,
+            )
+            return
+        found = ", ".join(event.systems) if event.systems else "none"
+        self.notify(
+            tr("resource.notify.custom_drm_test_ok", name=event.name, systems=found, default=f"{event.name} OK · systems: {found}"),
+            timeout=6,
+        )
 
     def _choose_cdm(self) -> None:
         from .cdm_screen import CdmScreen
@@ -1376,6 +2000,10 @@ class ResourceManagerScreen(Screen[None]):
     def action_add(self) -> None:
         if self._tab == "cdm":
             self.app.push_screen(_RemoteCdmEditor(), self._save_remote_cdm)
+        elif self._tab == "service":
+            self.app.push_screen(_RemoteServiceServerEditor(), self._save_remote_service_server)
+        elif self._tab == "drm":
+            self.app.push_screen(_CustomDrmServerEditor(), self._save_custom_drm_server)
         else:
             self.app.push_screen(_RemoteVaultEditor(), self._save_remote_vault)
 
@@ -1463,13 +2091,30 @@ class ResourceManagerScreen(Screen[None]):
             self.app.push_screen(_RemoteCdmEditor(row.entry), lambda value: self._save_remote_cdm(value, row.name))
         elif row.kind == "vault-remote":
             self.app.push_screen(_RemoteVaultEditor(row.entry), lambda value: self._save_remote_vault(value, row.name))
+        elif row.kind == "service-remote":
+            self.app.push_screen(
+                _RemoteServiceServerEditor(row.entry),
+                lambda value: self._save_remote_service_server(value, row.name),
+            )
+        elif row.kind == "drm-remote":
+            self.app.push_screen(
+                _CustomDrmServerEditor(row.entry),
+                lambda value: self._save_custom_drm_server(value, row.name),
+            )
 
     def action_toggle(self) -> None:
         row = self._selected()
-        if row is None or row.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local"}:
+        if row is None or row.kind in {"drm-system", "cdm-rules", "cdm-choice", "cdm-local", "service-empty", "drm-empty"}:
             self.notify(tr("resource.notify.local_toggle"), timeout=5)
             return
-        entries = self._remote_cdms() if row.kind == "cdm-remote" else self._vault_entries()
+        if row.kind == "cdm-remote":
+            entries = self._remote_cdms()
+        elif row.kind == "service-remote":
+            entries = self._service_server_entries()
+        elif row.kind == "drm-remote":
+            entries = self._custom_drm_entries()
+        else:
+            entries = self._vault_entries()
         if not entries and row.kind == "vault-local":
             entries = [{"type": "sqlite", "name": "local"}]
         index = self._entry_index(entries, row.name)
@@ -1487,6 +2132,10 @@ class ResourceManagerScreen(Screen[None]):
                     # A disabled endpoint is intentionally not selectable; do
                     # not leave the status line pointing at it until restart.
                     self.app.set_device("")
+            elif row.kind == "service-remote":
+                self.app.config.save_remote_service_servers(entries)
+            elif row.kind == "drm-remote":
+                self.app.config.save_custom_drm_servers(entries)
             else:
                 self.app.config.save_vault_specs(entries)
             self.app.refresh_resources()
@@ -1499,7 +2148,7 @@ class ResourceManagerScreen(Screen[None]):
 
     def action_delete(self) -> None:
         row = self._selected()
-        if row is None or row.kind not in {"cdm-remote", "vault-remote"}:
+        if row is None or row.kind not in {"cdm-remote", "vault-remote", "service-remote", "drm-remote"}:
             self.notify(tr("resource.notify.delete_local"), timeout=5)
             return
 
@@ -1507,11 +2156,14 @@ class ResourceManagerScreen(Screen[None]):
             if ok:
                 self._delete_row(row)
 
+        noun = {
+            "cdm-remote": tr("resource.noun.cdm"),
+            "vault-remote": tr("resource.noun.vault"),
+            "service-remote": tr("resource.noun.service", default="remote service server"),
+            "drm-remote": tr("resource.noun.custom_drm", default="custom remote DRM server"),
+        }[row.kind]
         self.app.push_screen(
-            _DeleteConfirm(
-                tr("resource.noun.cdm") if row.kind == "cdm-remote" else tr("resource.noun.vault"),
-                row.name,
-            ),
+            _DeleteConfirm(noun, row.name),
             confirmed,
         )
 
@@ -1652,8 +2304,67 @@ class ResourceManagerScreen(Screen[None]):
         self.notify(tr("resource.notify.saved_vault", name=_text(value.get("name"))), timeout=4)
         self.rebuild()
 
+    def _save_remote_service_server(self, value: dict[str, Any] | None, old_name: str = "") -> None:
+        if value is None:
+            return
+        entries = self._service_server_entries()
+        try:
+            self._check_name(entries, _text(value.get("name")), old_name)
+            index = self._entry_index(entries, old_name) if old_name else None
+            if index is None:
+                entries.append(value)
+            else:
+                entries[index] = value
+            self.app.config.save_remote_service_servers(entries)
+            self.app.refresh_resources()
+        except (OSError, ValueError) as exc:
+            self.notify(
+                tr("resource.notify.save_service_fail", error=exc, default=f"Could not save server: {exc}"),
+                severity="error",
+                timeout=8,
+            )
+            return
+        self.notify(
+            tr("resource.notify.saved_service", name=_text(value.get("name")), default=f"Saved {_text(value.get('name'))}"),
+            timeout=4,
+        )
+        self.rebuild()
+
+    def _save_custom_drm_server(self, value: dict[str, Any] | None, old_name: str = "") -> None:
+        if value is None:
+            return
+        entries = self._custom_drm_entries()
+        try:
+            self._check_name(entries, _text(value.get("name")), old_name)
+            index = self._entry_index(entries, old_name) if old_name else None
+            if index is None:
+                entries.append(value)
+            else:
+                entries[index] = value
+            self.app.config.save_custom_drm_servers(entries)
+            self.app.refresh_resources()
+        except (OSError, ValueError) as exc:
+            self.notify(
+                tr("resource.notify.save_custom_drm_fail", error=exc, default=f"Could not save DRM server: {exc}"),
+                severity="error",
+                timeout=8,
+            )
+            return
+        self.notify(
+            tr("resource.notify.saved_custom_drm", name=_text(value.get("name")), default=f"Saved {_text(value.get('name'))}"),
+            timeout=4,
+        )
+        self.rebuild()
+
     def _delete_row(self, row: ResourceRow) -> None:
-        entries = self._remote_cdms() if row.kind == "cdm-remote" else self._vault_entries()
+        if row.kind == "cdm-remote":
+            entries = self._remote_cdms()
+        elif row.kind == "service-remote":
+            entries = self._service_server_entries()
+        elif row.kind == "drm-remote":
+            entries = self._custom_drm_entries()
+        else:
+            entries = self._vault_entries()
         index = self._entry_index(entries, row.name)
         if index is None:
             self.notify(tr("resource.notify.missing"), severity="warning", timeout=5)
@@ -1664,6 +2375,10 @@ class ResourceManagerScreen(Screen[None]):
             if row.kind == "cdm-remote":
                 self.app.config.save_remote_cdms(entries)
                 self._rename_cdm_references(row.name, "")
+            elif row.kind == "service-remote":
+                self.app.config.save_remote_service_servers(entries)
+            elif row.kind == "drm-remote":
+                self.app.config.save_custom_drm_servers(entries)
             else:
                 self.app.config.save_vault_specs(entries)
                 self._rename_vault_targets(row.name, "")
@@ -1752,8 +2467,12 @@ class ResourceManagerScreen(Screen[None]):
 
 
 def _valid_url(value: str) -> bool:
-    parsed = urlparse(value)
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    try:
+        parsed = urlparse(value)
+        _ = parsed.port
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+    except ValueError:
+        return False
 
 
 def _optional_int(value: str, label: str) -> int | None:

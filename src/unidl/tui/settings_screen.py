@@ -1888,7 +1888,10 @@ class SettingsScreen(Screen):
             # allowing e.g. PlayReady + a .wvd to be persisted. Keep both ways of
             # editing the same choice consistent.
             system = str(scope.get(spec.key) or "widevine")
-            if self.app.active_device_system() != system:
+            from ..core.drm import get as get_drm_system
+
+            descriptor = get_drm_system(system)
+            if (descriptor is None or descriptor.requires_device) and self.app.active_device_system() != system:
                 match = next((d for d in self.app.devices() if d.system == system), None)
                 if match is not None:
                     self.app.set_device(match.name)

@@ -43,6 +43,7 @@ from threading import Lock
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
+from ..downloader.cbcs_media.adapters import SampleAesDecryptor, normalize_sample_aes_records
 from .attachments import Attachment
 from .chapters import Chapter
 from .lyrics import Lyrics
@@ -231,6 +232,9 @@ class Entry:
     hls_key: str = ""
     hls_iv: str = ""
     hls_method: str = ""
+    hls_sample_aes: tuple[dict[str, str], ...] = ()
+    #: Portable Custom Remote DRM key/IV records (preserved in Export, restored on import).
+    custom_drm_materials: tuple[dict[str, Any], ...] = ()
     #: "kid:key", exactly the strings the vault and UniDL use
     keys: list[str] = field(default_factory=list)
     #: the ladder as it stood, each row marked taken or left
@@ -259,6 +263,10 @@ class Entry:
             kid = str(pair).partition(":")[0].strip().lower().replace("-", "")
             if kid and kid not in found:
                 found.append(kid)
+        for record in self.hls_sample_aes:
+            kid = str(record.get("kid") or "").strip().lower().replace("-", "")
+            if kid and kid not in found:
+                found.append(kid)
         return found
 
     def label(self) -> str:
@@ -278,6 +286,8 @@ class Entry:
         without one line of the download path knowing an import happened.
         """
         title = self.title if self.title is not None else Title(id="", kind=TitleKind.MOVIE, name="")
+        sample_aes = normalize_sample_aes_records(self.hls_sample_aes) if self.hls_sample_aes else ()
+        sample_aes_decryptor = SampleAesDecryptor.from_records(sample_aes) if sample_aes else None
         drm = None
         if any(
             (
@@ -288,6 +298,8 @@ class Entry:
                 self.hls_key,
                 self.hls_iv,
                 self.hls_method,
+                sample_aes,
+                self.custom_drm_materials,
             )
         ):
             drm = DrmInfo(
@@ -298,6 +310,10 @@ class Entry:
                 hls_key=self.hls_key or None,
                 hls_iv=self.hls_iv or None,
                 hls_method=self.hls_method or None,
+                hls_sample_aes=sample_aes,
+                hls_decryptor=sample_aes_decryptor,
+                custom_drm_materials=tuple(dict(row) for row in self.custom_drm_materials),
+                allow_local_vault=not bool(self.custom_drm_materials),
             )
         return Playback(
             title=title,
@@ -323,6 +339,11 @@ class Entry:
             is_live=self.is_live,
             drm=drm,
             keys=list(self.keys),
+            display_keys=(
+                sample_aes_decryptor.display_keys()
+                if sample_aes_decryptor is not None and not self.keys
+                else []
+            ),
             note=self.note,
             requested=self.requested,
             returned=self.returned,
@@ -393,6 +414,10 @@ class Entry:
             drm["hls_iv"] = self.hls_iv
         if self.hls_method:
             drm["hls_method"] = self.hls_method
+        if self.hls_sample_aes:
+            drm["hls_sample_aes"] = [dict(row) for row in self.hls_sample_aes]
+        if self.custom_drm_materials:
+            drm["custom_drm_materials"] = [dict(row) for row in self.custom_drm_materials]
         if drm:
             document["drm"] = drm
         if self.tracks:
@@ -452,6 +477,13 @@ def _entry_from(document: dict[str, Any]) -> Entry:
     raw_tracks = document.get("tracks")
     if raw_tracks is not None and not isinstance(raw_tracks, list):
         raise ExportError("tracks must be a list")
+    raw_sample_aes = drm.get("hls_sample_aes")
+    if raw_sample_aes is not None and not isinstance(raw_sample_aes, list):
+        raise ExportError("drm.hls_sample_aes must be a list")
+    try:
+        hls_sample_aes = normalize_sample_aes_records(raw_sample_aes) if raw_sample_aes is not None else ()
+    except (TypeError, ValueError) as exc:
+        raise ExportError(f"invalid drm.hls_sample_aes metadata ({exc})") from exc
     return Entry(
         save_name=_text(document.get("save_name")),
         release_name_base=_text(document.get("release_name_base")),
@@ -478,6 +510,12 @@ def _entry_from(document: dict[str, Any]) -> Entry:
         hls_key=_text(drm.get("hls_key")),
         hls_iv=_text(drm.get("hls_iv")),
         hls_method=_text(drm.get("hls_method")),
+        hls_sample_aes=hls_sample_aes,
+        custom_drm_materials=tuple(
+            dict(row)
+            for row in (drm.get("custom_drm_materials") or ())
+            if isinstance(row, dict)
+        ),
         keys=[str(key) for key in (raw_keys or [])],
         tracks=[str(row) for row in (raw_tracks or [])],
         summary=_text(document.get("summary")),
@@ -754,6 +792,39 @@ def entry_for(
             ])
         json_manifest = with_subtitle_sources(json_manifest, subtitles)
         manifest_url, alternate_manifest_urls, merge_manifests = "", (), False
+    exported_custom_drm: tuple[dict[str, Any], ...] = ()
+    sample_aes: tuple[dict[str, str], ...] = ()
+    if drm is not None:
+        raw_mats = getattr(drm, "custom_drm_materials", ()) or ()
+        if not raw_mats and drm.hls_decryptor is not None:
+            exporter = getattr(drm.hls_decryptor, "export_custom_drm_materials", None)
+            if callable(exporter):
+                raw_mats = exporter() or ()
+        exported_custom_drm = tuple(dict(r) for r in raw_mats if isinstance(r, dict))
+        raw_sample_aes: Any = ()
+        if drm.hls_decryptor is not None:
+            saes_exporter = getattr(drm.hls_decryptor, "export_sample_aes_records", None)
+            if callable(saes_exporter):
+                raw_sample_aes = saes_exporter() or ()
+        if not raw_sample_aes:
+            raw_sample_aes = getattr(drm, "hls_sample_aes", ()) or ()
+        if raw_sample_aes:
+            sample_aes = normalize_sample_aes_records(raw_sample_aes)
+    merged_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for raw_k in playback.keys:
+        item = str(raw_k).strip()
+        if item and item.lower() not in seen_keys:
+            seen_keys.add(item.lower())
+            merged_keys.append(item)
+    for row in sample_aes:
+        kid = row.get("kid")
+        key = row.get("key")
+        if kid and key:
+            pair = f"{kid}:{key}"
+            if pair.lower() not in seen_keys:
+                seen_keys.add(pair.lower())
+                merged_keys.append(pair)
     return Entry(
         save_name=playback.save_name,
         release_name_base=playback.release_name_base,
@@ -776,7 +847,9 @@ def entry_for(
         hls_key=_text(drm.hls_key) if drm is not None else "",
         hls_iv=_text(drm.hls_iv) if drm is not None else "",
         hls_method=_text(drm.hls_method) if drm is not None else "",
-        keys=list(playback.keys),
+        hls_sample_aes=sample_aes,
+        custom_drm_materials=exported_custom_drm,
+        keys=merged_keys,
         tracks=rows,
         summary=summary,
         chapters=list(playback.chapters),

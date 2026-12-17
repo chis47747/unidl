@@ -40,6 +40,12 @@ class CloudServerStatus:
     daily_limit: int
     daily_remaining: int
     devices: tuple[CloudDeviceInfo, ...]
+    services_endpoint: str = ""
+    services: tuple[dict[str, Any], ...] = ()
+    services_present: bool = False
+    custom_drm_endpoint: str = ""
+    drm_systems: tuple[dict[str, Any], ...] = ()
+    drm_systems_present: bool = False
 
     @property
     def host_label(self) -> str:
@@ -168,6 +174,45 @@ def probe_cloud_server(
     daily_used = counter("daily_used")
     daily_limit = counter("daily_limit")
     daily_remaining = counter("daily_remaining", max(0, daily_limit - daily_used))
+
+    services_endpoint = ""
+    custom_drm_endpoint = ""
+    raw_endpoints = payload.get("endpoints")
+    if isinstance(raw_endpoints, dict):
+        raw_svc_ep = str(raw_endpoints.get("services") or "").strip()
+        if raw_svc_ep:
+            try:
+                services_endpoint = normalize_cloud_server_url(
+                    raw_svc_ep, require_https=require_https
+                )
+            except CloudConnectError:
+                services_endpoint = ""
+        raw_drm_ep = str(raw_endpoints.get("custom_drm") or "").strip()
+        if raw_drm_ep:
+            for suffix in ("/v1/drm",):
+                if raw_drm_ep.lower().endswith(suffix):
+                    raw_drm_ep = raw_drm_ep[: -len(suffix)].rstrip("/")
+            try:
+                custom_drm_endpoint = normalize_cloud_server_url(
+                    raw_drm_ep, require_https=require_https
+                )
+            except CloudConnectError:
+                custom_drm_endpoint = ""
+
+    raw_services = payload.get("services")
+    services: list[dict[str, Any]] = []
+    if isinstance(raw_services, list):
+        for item in raw_services:
+            if isinstance(item, dict) and str(item.get("id") or "").strip():
+                services.append(dict(item))
+
+    raw_drm_systems = payload.get("drm_systems")
+    drm_systems: list[dict[str, Any]] = []
+    if isinstance(raw_drm_systems, list):
+        for item in raw_drm_systems:
+            if isinstance(item, dict) and str(item.get("system") or "").strip():
+                drm_systems.append(dict(item))
+
     return CloudServerStatus(
         base_url=base,
         key_prefix=str(payload.get("key_prefix") or "").strip(),
@@ -176,6 +221,12 @@ def probe_cloud_server(
         daily_limit=daily_limit,
         daily_remaining=daily_remaining,
         devices=tuple(devices),
+        services_endpoint=services_endpoint,
+        services=tuple(services),
+        services_present="services" in payload and isinstance(raw_services, list),
+        custom_drm_endpoint=custom_drm_endpoint,
+        drm_systems=tuple(drm_systems),
+        drm_systems_present="drm_systems" in payload and isinstance(raw_drm_systems, list),
     )
 
 

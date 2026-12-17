@@ -4112,6 +4112,14 @@ def _apply_hls_crypto(
     retries: int = 3,
     request_timeout: int = 30,
 ) -> bytes:
+    if hls_crypto and str(hls_crypto.method).upper() in {"FAIRPLAY", "CUSTOM_REMOTE_DRM"}:
+        decryptor = hls_crypto.decryptor
+        if not callable(getattr(decryptor, "decrypt", None)):
+            raise DownloadError("Custom media decryptor is unavailable", url=segment.url)
+        try:
+            return decryptor.decrypt(data, segment)
+        except Exception as exc:
+            raise DownloadError("Custom media decryption failed", url=segment.url) from exc
     if hls_crypto and _hls_method(hls_crypto.method) == "NONE":
         return data
     segment_method = _hls_method(segment.encryption_scheme)

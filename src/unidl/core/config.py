@@ -447,7 +447,8 @@ class Paths:
         from .drm import all_systems  # noqa: PLC0415 - optional at import time
 
         for system in all_systems():
-            (self.cdm / system.id).mkdir(parents=True, exist_ok=True)
+            if system.requires_device and system.suffix:
+                (self.cdm / system.id).mkdir(parents=True, exist_ok=True)
 
         # These trees can all carry credentials, signed URLs, device private
         # material or content keys. Tighten existing files as well as new ones so
@@ -650,6 +651,28 @@ class Config:
     def save_vault_specs(self, entries: list[dict[str, Any]]) -> Path:
         """Write the canonical key-vault list from the resource manager."""
         return self.save_managed_section("key_vaults", entries, aliases=("vaults",))
+
+    def remote_service_servers(self) -> list[dict[str, Any]]:
+        """Return user-defined custom URSP v1 remote service server entries."""
+        raw = self.raw.get("remote_services")
+        if not isinstance(raw, list):
+            return []
+        return [dict(item) for item in raw if isinstance(item, dict)]
+
+    def save_remote_service_servers(self, entries: list[dict[str, Any]]) -> Path:
+        """Persist custom URSP v1 remote service server entries to unidl.yaml."""
+        return self.save_managed_section("remote_services", entries)
+
+    def custom_drm_servers(self) -> list[dict[str, Any]]:
+        """Return user-defined custom URDP v1 Custom Remote DRM server entries."""
+        raw = self.raw.get("custom_drm_servers")
+        if not isinstance(raw, list):
+            return []
+        return [dict(item) for item in raw if isinstance(item, dict)]
+
+    def save_custom_drm_servers(self, entries: list[dict[str, Any]]) -> Path:
+        """Persist custom URDP v1 Custom Remote DRM server entries to unidl.yaml."""
+        return self.save_managed_section("custom_drm_servers", entries)
 
     def save_path_overrides(self, updates: dict[str, str | Path | None]) -> Path:
         """Merge UI-managed output paths into ``paths`` without touching peers.

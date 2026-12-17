@@ -275,4 +275,117 @@ def _read(path: Path) -> bytes:
     return path.read_bytes()
 
 
-__all__ = ["ReloadError", "ReloadResult", "ServiceReloader"]
+_REMOTE_CLIENT_MODULES: tuple[str, ...] = (
+    "unidl.core.remote_service_protocol",
+    "unidl.core.custom_remote_drm",
+    "unidl.core.remote_service",
+)
+_REMOTE_CLIENT_SNAPSHOTS: dict[str, tuple[int, int]] = {}
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def snapshot_remote_client_runtime() -> dict[str, tuple[int, int]]:
+    """Record on-disk stamps for currently loaded remote-service client modules."""
+    for name in _REMOTE_CLIENT_MODULES:
+        module = sys.modules.get(name)
+        if not isinstance(module, ModuleType):
+            continue
+        path = _source_path(module)
+        if path is None:
+            continue
+        stamp = _file_stamp(path)
+        if stamp is not None:
+            _REMOTE_CLIENT_SNAPSHOTS[name] = stamp
+    return dict(_REMOTE_CLIENT_SNAPSHOTS)
+
+
+def reload_remote_client_runtime(*, force: bool = False) -> tuple[str, ...]:
+    """Safely reload edited remote-service client modules in dependency order.
+
+    Returns the tuple of reloaded module names, or ``()`` when nothing on disk
+    changed since startup/last reload (preserving mocks and class identity during
+    normal operation and tests).
+    """
+    loaded: dict[str, ModuleType] = {}
+    stamps: dict[str, tuple[int, int]] = {}
+    changed = False
+    for name in _REMOTE_CLIENT_MODULES:
+        module = sys.modules.get(name)
+        if not isinstance(module, ModuleType):
+            continue
+        path = _source_path(module)
+        if path is None:
+            continue
+        stamp = _file_stamp(path)
+        if stamp is None:
+            continue
+        loaded[name] = module
+        stamps[name] = stamp
+        prev = _REMOTE_CLIENT_SNAPSHOTS.get(name)
+        if prev is None:
+            _REMOTE_CLIENT_SNAPSHOTS[name] = stamp
+        elif prev != stamp:
+            changed = True
+
+    if not loaded or (not force and not changed):
+        return ()
+
+    order = [name for name in _REMOTE_CLIENT_MODULES if name in loaded]
+    # Validate syntax of every file before mutating any loaded module.
+    sources = _compile_sources(order, loaded)
+    mid_edit = [
+        str(path) for path, expected in sources.values() if _read(path) != expected
+    ]
+    if mid_edit:
+        raise ReloadError("remote client files changed mid-reload: " + ", ".join(mid_edit[:3]))
+
+    importlib.invalidate_caches()
+    # reload() mutates a module in place, even when its execution fails.
+    # Restore the original namespaces (including imported class identities)
+    # as a unit and leave all changed stamps pending for the next attempt.
+    previous = {name: vars(loaded[name]).copy() for name in order}
+    try:
+        for name in order:
+            module = loaded[name]
+            cached = getattr(module, "__cached__", None)
+            if cached:
+                try:
+                    Path(cached).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            importlib.reload(module)
+        if any(_read(path) != expected for path, expected in sources.values()):
+            raise ReloadError("remote client files changed during reload")
+    except BaseException:
+        for name in reversed(order):
+            namespace = vars(loaded[name])
+            namespace.clear()
+            namespace.update(previous[name])
+        raise
+    _REMOTE_CLIENT_SNAPSHOTS.update(stamps)
+
+    # Keep resource_manager's top-level Custom Remote DRM references aligned.
+    drm_mod = sys.modules.get("unidl.core.custom_remote_drm")
+    rm_mod = sys.modules.get("unidl.tui.resource_manager")
+    if isinstance(drm_mod, ModuleType) and isinstance(rm_mod, ModuleType):
+        for attr in ("CustomRemoteDrmClient", "CustomRemoteDrmError", "CustomRemoteDrmSpec"):
+            if hasattr(drm_mod, attr) and hasattr(rm_mod, attr):
+                setattr(rm_mod, attr, getattr(drm_mod, attr))
+
+    return tuple(order)
+
+
+__all__ = [
+    "ReloadError",
+    "ReloadResult",
+    "ServiceReloader",
+    "reload_remote_client_runtime",
+    "snapshot_remote_client_runtime",
+]

@@ -76,6 +76,8 @@ configuration contracts, and service-extension rules.
 
 - [Writing a service](writing-a-service.md) — package layout, registration,
   Flow asks, playback, DRM, credentials, and testing.
+- [Remote service protocol](remote-service-protocol.md) — self-hosted
+  services, client permissions, and the URSP session lifecycle.
 - [Compiled-only services](compiled-services.md) — native extension manifests
   and ABI/platform compatibility.
 - [External helpers](external-helpers.md) — declaring and resolving helpers.

@@ -8,7 +8,7 @@ configuration tabs remain locked and hidden.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from textual import events, work
@@ -32,6 +32,8 @@ from ..core.remote_unidl import (
     DEFAULT_REMOTE_UNIDL_ENDPOINT,
     DEFAULT_REMOTE_UNIDL_PORTAL,
     LOW_QUOTA_WARN_PCTS,
+    SERVICE_PRIORITIES,
+    SERVICE_REFRESH_INTERVALS,
     VAULT_PRIORITIES,
     RemoteUniDLConfig,
     RemoteUniDLKeyProfile,
@@ -797,6 +799,8 @@ class RemoteUniDLScreen(Screen[None]):
     ) -> None:
         # Only the network operation runs off-thread. Never let a stale result
         # re-create a deleted profile, reconnect or change the user's selection.
+        before = find_key_profile(self._cfg(), key_id) if key_id else None
+        base_sync = before.services_synced_at if before else None
         try:
             status = await asyncio.to_thread(probe_cloud_server, endpoint, token)
             error = None
@@ -827,6 +831,10 @@ class RemoteUniDLScreen(Screen[None]):
                 self._save_and_rebuild(cfg)
             self._show_error(str(error), bool(key_id))
             return
+        if target and target.services_synced_at != base_sync:
+            # A concurrent catalog refresh or revocation won. Quota and other
+            # account details are still useful, but the old service list isn't.
+            status = replace(status, services=(), services_present=False, services_endpoint="")
         apply_ping_status(cfg, status, token, label=label, key_id=key_id)
         if reconnect and target:
             set_active_key(cfg, target.id)
@@ -989,6 +997,96 @@ class RemoteUniDLScreen(Screen[None]):
                 if spec.system != "playready":
                     continue
                 rows.append((None, self._tier_row(cfg, spec)))
+            rows.append(
+                (
+                    tr("remote_unidl.section.custom_drm", default="Custom Remote DRM (URDP v1)"),
+                    None,
+                )
+            )
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "custom_drm_enabled",
+                        tr("remote_unidl.custom_drm.enable", default="Enable Cloud Custom DRM"),
+                        self._bool_pill(cfg.custom_drm_enabled),
+                        tr(
+                            "remote_unidl.custom_drm.enable_help",
+                            default="Allow Remote Services and authorized tiers to invoke cloud Custom DRM engines (FairPlay, reserved Nagra) with zero local protocol logic or certificate caching.",
+                        ),
+                    ),
+                )
+            )
+            discovered_drms = list(cfg.discovered_drm_systems or ())
+            if not discovered_drms:
+                discovered_drms = [
+                    {
+                        "system": "fairplay",
+                        "display_name": "FairPlay (FPS)",
+                        "available": True,
+                        "enabled": True,
+                        "via_remote_service": True,
+                        "direct_api": False,
+                    },
+                    {
+                        "system": "nagra",
+                        "display_name": "Nagra PRM",
+                        "available": False,
+                        "enabled": False,
+                        "via_remote_service": False,
+                        "direct_api": False,
+                    },
+                ]
+            for drm_item in discovered_drms:
+                sys_id = str(drm_item.get("system") or "").strip().lower()
+                if not sys_id:
+                    continue
+                disp = str(drm_item.get("display_name") or sys_id.upper()).strip()
+                avail = bool(drm_item.get("available", False))
+                srv_on = bool(drm_item.get("enabled", False))
+                via_svc = bool(drm_item.get("via_remote_service", False))
+                direct_ok = bool(drm_item.get("direct_api", False))
+                if not avail:
+                    val = f"[$dim]{escape_markup(tr('remote_unidl.custom_drm.reserved', default='Reserved · coming soon'))}[/]"
+                    help_msg = tr(
+                        "remote_unidl.custom_drm.reserved_help",
+                        name=disp,
+                        default=f"{disp} interface is reserved for future cloud integration.",
+                    )
+                elif not srv_on:
+                    val = f"[$warn]{escape_markup(tr('remote_unidl.custom_drm.server_off', default='Disabled on server'))}[/]"
+                    help_msg = tr(
+                        "remote_unidl.custom_drm.server_off_help",
+                        name=disp,
+                        default=f"{disp} is currently disabled by the server administrator.",
+                    )
+                else:
+                    local_on = cfg.custom_drm_system_enabled(sys_id)
+                    if via_svc and direct_ok:
+                        access = tr("remote_unidl.custom_drm.access_full", default="Remote Service + Direct API")
+                    elif via_svc:
+                        access = tr("remote_unidl.custom_drm.access_svc", default="Remote Service")
+                    else:
+                        access = tr("remote_unidl.custom_drm.access_tier_locked", default="Tier upgrade required")
+                    val = f"{self._bool_pill(local_on)}  [$dim]{escape_markup(access)}[/]"
+                    help_msg = tr(
+                        "remote_unidl.custom_drm.system_help",
+                        name=disp,
+                        access=access,
+                        default=f"Cloud {disp} ({access}). Press Enter to toggle locally. Keys bypass local Vault by default, stay portable in Exports, and sync with Cloud Remote Vault.",
+                    )
+                rows.append(
+                    (
+                        None,
+                        _RemoteRow(
+                            f"custom_drm:{sys_id}",
+                            disp,
+                            val,
+                            help_msg,
+                            disabled=False,
+                        ),
+                    )
+                )
             return rows
 
         if self._tab == "vaults":
@@ -1094,19 +1192,193 @@ class RemoteUniDLScreen(Screen[None]):
             )
             return rows
 
-        return [
+        return self._services_rows(cfg)
+
+    @staticmethod
+    def _service_refresh_label(minutes: int) -> str:
+        if minutes <= 0:
+            return tr("remote_unidl.services.refresh_off", default="Manual only")
+        if minutes < 60:
+            return tr("remote_unidl.services.refresh_min", minutes=minutes, default=f"Every {minutes} min")
+        hours = minutes // 60
+        return tr("remote_unidl.services.refresh_hour", hours=hours, default=f"Every {hours} h")
+
+    @staticmethod
+    def _service_priority_label(priority: str) -> str:
+        return {
+            "local_first": tr("remote_unidl.services.priority_local_first", default="Local first"),
+            "remote_first": tr("remote_unidl.services.priority_remote_first", default="Remote first"),
+            "ask": tr("remote_unidl.services.priority_ask", default="Always ask"),
+        }.get(priority, priority)
+
+    def _services_rows(self, cfg: RemoteUniDLConfig) -> list[tuple[str | None, _RemoteRow | None]]:
+        manager = getattr(self.app, "remote_service_manager", None)
+        descriptors = manager.descriptors_for_official() if manager is not None else []
+        refreshing = bool(getattr(self.app, "_remote_services_refreshing", False))
+        last_sync = getattr(manager, "official_synced_at", 0) or cfg.services_synced_at
+        if refreshing:
+            sync_val = f"[$accent]{escape_markup(tr('home.remote.syncing', default='Syncing…'))}[/]"
+        elif last_sync > 0:
+            synced_str = datetime.fromtimestamp(last_sync).strftime("%Y-%m-%d %H:%M")
+            sync_val = (
+                f"[$ok]{escape_markup(tr('remote_unidl.services.synced_count', count=len(descriptors), default=f'{len(descriptors)} synced'))}[/]"
+                f"  [$dim]· {escape_markup(synced_str)}[/]"
+            )
+        else:
+            sync_val = f"[$dim]{escape_markup(tr('remote_unidl.services.never_synced', default='Not synced yet · press Enter to refresh'))}[/]"
+
+        rows: list[tuple[str | None, _RemoteRow | None]] = [
             (tr("remote_unidl.section.services"), None),
             (
                 None,
                 _RemoteRow(
-                    "services_reserved",
-                    tr("remote_unidl.services.entry"),
-                    f"[$dim]{escape_markup(tr('remote_unidl.services.coming_soon'))}[/]",
-                    tr("remote_unidl.services.help"),
+                    "services_enabled",
+                    tr("remote_unidl.services.enable", default="Enable Remote UniDL services"),
+                    self._bool_pill(cfg.services_enabled),
+                    tr(
+                        "remote_unidl.services.enable_help",
+                        default="Load cloud-hosted URSP v1 services authorized for the active API key. All provider requests still use your local network and proxy.",
+                    ),
+                ),
+            ),
+            (
+                None,
+                _RemoteRow(
+                    "services_endpoint",
+                    tr("remote_unidl.services.endpoint", default="Services endpoint"),
+                    f"[$dim]{escape_markup(cfg.effective_services_endpoint)}[/]",
+                    tr(
+                        "remote_unidl.services.endpoint_help",
+                        default="Discovered automatically from /v1/ping (defaults to https://svc.unidlapp.com). Third-party URSP servers are managed under Remote resources → Services.",
+                    ),
                     disabled=True,
                 ),
             ),
+            (
+                None,
+                _RemoteRow(
+                    "services_refresh_minutes",
+                    tr("remote_unidl.services.refresh_interval", default="Auto-refresh catalog"),
+                    f"[$accent]{escape_markup(self._service_refresh_label(cfg.services_refresh_minutes))}[/]",
+                    tr(
+                        "remote_unidl.services.refresh_interval_help",
+                        default="How often UniDL checks in the background for newly added or updated remote services. Cached services load instantly without blocking Home.",
+                    ),
+                ),
+            ),
+            (
+                None,
+                _RemoteRow(
+                    "services_refresh_now",
+                    tr("remote_unidl.services.refresh_now", default="Refresh remote services now"),
+                    sync_val,
+                    tr(
+                        "remote_unidl.services.refresh_now_help",
+                        default="Sync the remote service list immediately to pick up newly added services or server-side adapter updates.",
+                    ),
+                ),
+            ),
+            (
+                None,
+                _RemoteRow(
+                    "services_timeout",
+                    tr("remote_unidl.services.timeout", default="Request timeout"),
+                    f"[$accent]{cfg.services_timeout:g}s[/]",
+                    tr(
+                        "remote_unidl.services.timeout_help",
+                        default="Network timeout in seconds for each remote service protocol round-trip.",
+                    ),
+                ),
+            ),
+            (
+                tr("remote_unidl.section.services_routing", default="Routing & conflict priority"),
+                None,
+            ),
+            (
+                None,
+                _RemoteRow(
+                    "services_priority",
+                    tr("remote_unidl.services.priority", default="When local & remote both match"),
+                    f"[$accent]{escape_markup(self._service_priority_label(cfg.services_priority))}[/]",
+                    tr(
+                        "remote_unidl.services.priority_help",
+                        default="Choose which service wins when pasting a URL or searching in Auto mode and both a local plugin and a remote service match.",
+                    ),
+                ),
+            ),
+            (
+                tr("remote_unidl.section.services_authorized", default="Authorized remote services"),
+                None,
+            ),
         ]
+
+        if not descriptors:
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "services_empty",
+                        tr("remote_unidl.services.none_label", default="No remote services cached"),
+                        f"[$dim]{escape_markup(tr('remote_unidl.services.none_value', default='Select Refresh above'))}[/]",
+                        tr(
+                            "remote_unidl.services.none_help",
+                            default="No URSP v1 remote services are currently cached for this API key. Press Enter on Refresh remote services now to sync.",
+                        ),
+                        disabled=True,
+                    ),
+                )
+            )
+            return rows
+
+        for desc in descriptors:
+            enabled = cfg.service_enabled(desc.id)
+            hosts_preview = ", ".join(desc.allowed_hosts[:2])
+            if len(desc.allowed_hosts) > 2:
+                hosts_preview += f" +{len(desc.allowed_hosts) - 2}"
+            perms_text = ", ".join(desc.permissions) if desc.permissions else "none"
+            geo_text = f" · geo: {', '.join(desc.geofence)}" if desc.geofence else ""
+            val = (
+                f"{self._bool_pill(enabled)}  [$dim]· v{escape_markup(desc.version)}"
+                + (f" · {escape_markup(hosts_preview)}" if hosts_preview else "")
+                + "[/]"
+            )
+            help_text = tr(
+                "remote_unidl.services.item_help",
+                id=desc.id,
+                version=desc.version,
+                hosts=", ".join(desc.allowed_hosts) or "—",
+                permissions=perms_text,
+                default=f"ID: {desc.id} · v{desc.version}{geo_text}\nAllowed hosts: {', '.join(desc.allowed_hosts) or '—'} · Permissions: {perms_text}",
+            )
+            rows.append((None, _RemoteRow(f"svc_toggle:{desc.id}", desc.name, val, help_text)))
+            if "read_cookies" in desc.permissions:
+                cookie_on = cfg.cookie_read_enabled(desc.id)
+                rows.append(
+                    (
+                        None,
+                        _RemoteRow(
+                            f"svc_cookie:{desc.id}",
+                            tr(
+                                "remote_unidl.services.cookie_consent",
+                                name=desc.name,
+                                default=f"  ↳ Allow cookie reads ({desc.name})",
+                            ),
+                            self._bool_pill(cookie_on),
+                            tr(
+                                "remote_unidl.services.cookie_consent_help",
+                                name=desc.name,
+                                default=f"Explicit opt-in: allow {desc.name} to read cookie values from its local cookie jar. Off by default for security.",
+                            ),
+                        ),
+                    )
+                )
+        return rows
+
+    def refresh_remote_services_ui(self, *, rebuild: bool = False) -> None:
+        if not self.is_attached or not self.is_mounted or self._gate_visible():
+            return
+        if self._tab in {"services", "overview"}:
+            self._rebuild_unlocked()
 
     def _tier_row(self, cfg: RemoteUniDLConfig, spec) -> _RemoteRow:
         label = tr(spec.label_key, default=spec.default_label)
@@ -1373,6 +1645,34 @@ class RemoteUniDLScreen(Screen[None]):
             cfg.cdm_enabled = not cfg.cdm_enabled
             self._save_and_rebuild(cfg)
             return
+        if row.key == "custom_drm_enabled":
+            cfg.custom_drm_enabled = not cfg.custom_drm_enabled
+            self._save_and_rebuild(cfg)
+            return
+        if row.key.startswith("custom_drm:"):
+            sys_id = row.key.split(":", 1)[1]
+            info = next(
+                (
+                    item
+                    for item in (cfg.discovered_drm_systems or ())
+                    if str(item.get("system") or "").strip().lower() == sys_id
+                ),
+                None,
+            )
+            if info is not None and not info.get("available"):
+                self.notify(
+                    tr(
+                        "remote_unidl.notify.drm_reserved",
+                        name=row.label,
+                        default=f"{row.label} is a reserved Custom Remote DRM slot.",
+                    ),
+                    severity="warning",
+                    timeout=5,
+                )
+                return
+            cfg.set_custom_drm_system_enabled(sys_id, not cfg.custom_drm_system_enabled(sys_id))
+            self._save_and_rebuild(cfg)
+            return
         if row.key == "cdm_timeout":
             self._invalidate_probe()
             self.app.push_screen(
@@ -1467,8 +1767,63 @@ class RemoteUniDLScreen(Screen[None]):
             cfg.key_auto_refresh_on_open = not cfg.key_auto_refresh_on_open
             self._save_and_rebuild(cfg)
             return
-        if row.key == "services_reserved":
-            self.notify(tr("remote_unidl.notify.services_soon"), timeout=4)
+        if row.key == "services_enabled":
+            cfg.services_enabled = not cfg.services_enabled
+            self._save_and_rebuild(cfg)
+            return
+        if row.key == "services_refresh_minutes":
+            cur = cfg.services_refresh_minutes
+            idx = (
+                SERVICE_REFRESH_INTERVALS.index(cur)
+                if cur in SERVICE_REFRESH_INTERVALS
+                else SERVICE_REFRESH_INTERVALS.index(720)
+            )
+            cfg.services_refresh_minutes = SERVICE_REFRESH_INTERVALS[(idx + 1) % len(SERVICE_REFRESH_INTERVALS)]
+            self._save_and_rebuild(cfg)
+            return
+        if row.key == "services_refresh_now":
+            self.app.trigger_remote_services_refresh(
+                manual=True,
+                on_done=lambda _summary: self.refresh_remote_services_ui(rebuild=True),
+            )
+            self._rebuild_unlocked()
+            return
+        if row.key == "services_timeout":
+            self._invalidate_probe()
+            self.app.push_screen(
+                _TimeoutModal(
+                    tr("remote_unidl.services.timeout", default="Request timeout"),
+                    cfg.services_timeout,
+                ),
+                self._apply_services_timeout,
+            )
+            return
+        if row.key == "services_priority":
+            idx = (
+                SERVICE_PRIORITIES.index(cfg.services_priority)
+                if cfg.services_priority in SERVICE_PRIORITIES
+                else 0
+            )
+            cfg.services_priority = SERVICE_PRIORITIES[(idx + 1) % len(SERVICE_PRIORITIES)]
+            self._save_and_rebuild(cfg)
+            return
+        if row.key.startswith("svc_toggle:"):
+            svc_id = row.key.split("svc_toggle:", 1)[1]
+            cfg.set_service_enabled(svc_id, not cfg.service_enabled(svc_id))
+            self._save_and_rebuild(cfg)
+            return
+        if row.key.startswith("svc_cookie:"):
+            svc_id = row.key.split("svc_cookie:", 1)[1]
+            cfg.set_cookie_read_enabled(svc_id, not cfg.cookie_read_enabled(svc_id))
+            self._save_and_rebuild(cfg)
+            return
+
+    def _apply_services_timeout(self, value: float | None) -> None:
+        if value is None:
+            return
+        cfg = self._cfg()
+        cfg.services_timeout = value
+        self._save_and_rebuild(cfg)
 
     def _apply_cdm_timeout(self, value: float | None) -> None:
         if value is None:

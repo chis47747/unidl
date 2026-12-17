@@ -171,6 +171,7 @@ class TextAsk(ManualLines, Ask):
     default: str = ""
     password: bool = False
     lines: list[str | tuple[str, str]] = field(default_factory=list)
+    qr: QrPresentation | None = None
 
 
 @dataclass
@@ -183,6 +184,7 @@ class Field:
     default: str = ""
     #: masked while typing, and revealable on the screen that draws it
     password: bool = False
+    required: bool = False
 
 
 @dataclass
@@ -429,6 +431,7 @@ class FlowContext:
         password: bool = False,
         lines: Sequence[str | tuple[str, str]] | None = None,
         scope: str = SCOPE_FLOW,
+        qr: QrPresentation | None = None,
     ) -> TextAsk:
         """Ask for one value, optionally after something has to be done elsewhere.
 
@@ -444,6 +447,7 @@ class FlowContext:
             placeholder=placeholder,
             default=default,
             password=password,
+            qr=add_activation_code(qr, lines or []) if qr else None,
             lines=list(lines or []),
             scope=scope,
         )

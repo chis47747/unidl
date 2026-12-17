@@ -111,9 +111,16 @@ class RecentServiceChip(Static):
             self.service = service
 
     def __init__(self, service: type[Service]) -> None:
-        super().__init__(visual_markup(service.NAME), classes="recent-chip")
+        is_remote = bool(getattr(service, "IS_REMOTE", False))
+        label = (
+            f"{visual_markup(service.NAME)} [$manifest](Remote)[/]"
+            if is_remote
+            else visual_markup(service.NAME)
+        )
+        super().__init__(label, classes="recent-chip")
         self.service = service
-        self.tooltip = f"{service.NAME} ({service.tag()})"
+        suffix = " [Remote]" if is_remote else ""
+        self.tooltip = f"{service.NAME}{suffix} ({service.tag()})"
 
     def on_click(self, event) -> None:
         event.stop()
@@ -129,6 +136,7 @@ class HomeScreen(Screen):
         Binding("ctrl+s", "app.global_settings", "Settings", show=False),
         Binding("escape", "app.global_quit", "Quit", show=False),
         Binding("ctrl+g", "cycle_service_view", "Service view", show=False),
+        Binding("ctrl+l", "toggle_service_source", "Local / Remote", show=False),
         Binding("ctrl+e", "toggle_pin_service", "Pin / Unpin", show=False),
         Binding("v", "cycle_service_view", "Service view", show=False),
         Binding("slash", "app.global_search", "Search", show=False),
@@ -151,6 +159,8 @@ class HomeScreen(Screen):
         self._numbered: dict[int, type[Service]] = {}
         self._built_service_ids: tuple[str, ...] = ()
         self._built_view = ""
+        self._service_source: str = "local"
+        self._built_source = "local"
         self._no_match: Static | None = None
         self._chip_widths: dict[str, int] = {}
         self._ready_result: tuple[str, int, int] | None = None
@@ -201,6 +211,16 @@ class HomeScreen(Screen):
             yield Horizontal(id="recent-bar")
             with Horizontal(id="service-list-head", classes="section-head"):
                 yield Static("", id="service-list-summary")
+                yield StatusChip(
+                    "toggle_service_source",
+                    id="service-source-chip",
+                    classes="service-view",
+                )
+                yield StatusChip(
+                    "refresh_remote_services",
+                    id="service-refresh-chip",
+                    classes="service-view",
+                )
                 yield StatusChip(
                     "cycle_service_view",
                     id="service-view",
@@ -264,7 +284,7 @@ class HomeScreen(Screen):
         if found:
             found.first(Input).placeholder = tr("home.filter_placeholder")
         self._render_caption()
-        self._render_services_heading(len(self.app.home_services))
+        self._render_services_heading(len(self._active_source_services()))
         if self.USES_SERVICE_GRID and self._service_view() != "alphabetical" and self._heads:
             groups = self._groups_for_view(list(self.app.home_services))
             for head, (title, note, _group) in zip(self._heads, groups, strict=False):
@@ -368,6 +388,11 @@ class HomeScreen(Screen):
         # claiming a system that was not going to run.
         declared = drm_registry.get(system)
         system_label = declared.label if declared else system
+        if declared is not None and not declared.requires_device:
+            device_source = ""
+            device_shown = declared.option_label()
+            remote = None
+            device = "service-managed"
         # amber when the selected system's library is not installed
         system_colour = "$ok" if (declared and declared.available) else "$warn"
         mode = str(self.app.globals.get("after_resolve", "download"))
@@ -831,7 +856,7 @@ class HomeScreen(Screen):
         one system also has its own choice, in its own settings, which wins for
         that service.
         """
-        systems = drm_registry.all_systems()
+        systems = [s for s in drm_registry.all_systems() if s.requires_device]
         if not systems:
             return
         current = str(self.app.globals.get("drm_system", WIDEVINE))
@@ -840,7 +865,7 @@ class HomeScreen(Screen):
         system = systems[(position + 1) % len(systems)]
         self.app.globals.set("drm_system", system.id)
 
-        if self.app.active_device_system() != system.id:
+        if system.requires_device and self.app.active_device_system() != system.id:
             match = next((d for d in self.app.devices() if d.system == system.id), None)
             if match is not None:
                 self.app.set_device(match.name)
@@ -934,9 +959,11 @@ class HomeScreen(Screen):
         self._grids = []
         self._columns = self._column_count()
 
-        services = list(self.app.home_services)
+        services = list(self._active_source_services())
         self._built_service_ids = tuple(service.ID for service in services)
+        self._built_remote_classes = tuple(services) if self._service_source == "remote" else ()
         self._built_view = self._service_view()
+        self._built_source = self._service_source
         self._built_pinned_ids = (
             self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
         )
@@ -1130,13 +1157,120 @@ class HomeScreen(Screen):
         await area.remove_children()
         self._populate(area, needle)
 
+    def _active_source_services(self) -> list[type[Service]]:
+        if self._service_source == "remote":
+            return list(getattr(self.app, "remote_services", ()))
+        return list(self.app.home_services)
+
+    def _render_service_source_chips(self) -> None:
+        local_count = len(self.app.home_services)
+        remote_count = len(getattr(self.app, "remote_services", ()))
+        source_chips = self.query("#service-source-chip")
+        if source_chips:
+            chip = source_chips.first(StatusChip)
+            local_lbl = tr("home.source.local", default="Local")
+            remote_lbl = tr("home.source.remote", default="Remote")
+            if self._service_source == "remote":
+                markup = (
+                    f"[$dim]{local_lbl} ({local_count})[/] [$gutter]·[/] "
+                    f"[bold $manifest]{remote_lbl} ({remote_count})[/]"
+                )
+            else:
+                markup = (
+                    f"[bold $foreground]{local_lbl} ({local_count})[/] [$gutter]·[/] "
+                    f"[$manifest]{remote_lbl} ({remote_count})[/]"
+                )
+            chip.update(markup)
+            chip.tooltip = tr(
+                "home.source.tooltip",
+                default="Switch between local services and remote services (Ctrl+L)",
+            )
+        refresh_chips = self.query("#service-refresh-chip")
+        if refresh_chips:
+            rchip = refresh_chips.first(StatusChip)
+            refreshing = bool(getattr(self.app, "_remote_services_refreshing", False))
+            has_servers = bool(
+                self.app.config.remote_unidl_config().is_active
+                or self.app.config.remote_service_servers()
+            )
+            rchip.display = self._service_source == "remote" or has_servers
+            if refreshing:
+                rchip.update(f"[$warn]↻ {tr('home.remote.syncing', default='Syncing…')}[/]")
+            else:
+                rchip.update(f"[$dim]↻ {tr('home.remote.refresh', default='Refresh')}[/]")
+            rchip.tooltip = tr(
+                "home.remote.refresh_tooltip",
+                default="Sync newly added or updated remote services from configured servers",
+            )
+
+    def refresh_remote_services_ui(self, *, rebuild: bool = False) -> None:
+        if not self.USES_SERVICE_GRID:
+            return
+        self._render_service_source_chips()
+        if rebuild:
+            self.rebuild()
+
+    async def action_toggle_service_source(self) -> None:
+        """Toggle Classic Home grid between local services and cached remote services."""
+        if not self.USES_SERVICE_GRID:
+            return
+        if self._service_source == "local":
+            has_servers = bool(
+                self.app.config.remote_unidl_config().is_active
+                or self.app.config.remote_service_servers()
+            )
+            if not has_servers:
+                self.notify(
+                    tr(
+                        "home.remote.not_configured",
+                        default="Activate Remote UniDL or add a custom URSP server in Settings first.",
+                    ),
+                    severity="warning",
+                    timeout=5,
+                )
+                return
+            self._service_source = "remote"
+            # If never synced yet, trigger a non-blocking background fetch automatically
+            mgr = getattr(self.app, "remote_service_manager", None)
+            if mgr is not None and not mgr.classes and mgr.last_synced_at == 0:
+                self.app.trigger_remote_services_refresh(manual=False)
+        else:
+            self._service_source = "local"
+        needle = self.query_one("#filter", Input).value
+        await self._rebuild_services(needle)
+        self.query_one("#filter", Input).focus()
+
+    def action_refresh_remote_services(self) -> None:
+        """Manually refresh cached remote services in the background."""
+        has_servers = bool(
+            self.app.config.remote_unidl_config().is_active
+            or self.app.config.remote_service_servers()
+        )
+        if not has_servers:
+            self.notify(
+                tr(
+                    "home.remote.not_configured",
+                    default="Activate Remote UniDL or add a custom URSP server in Settings first.",
+                ),
+                severity="warning",
+                timeout=5,
+            )
+            return
+        self.app.trigger_remote_services_refresh(manual=True)
+
     def _render_services_heading(self, count: int) -> None:
-        """Keep the list summary and its far-right view control current."""
+        """Keep the list summary, Local/Remote switcher, Refresh chip, and view control current."""
         summary = self.query_one("#service-list-summary", Static)
+        heading_label = (
+            tr("home.section.remote_services", default="REMOTE SERVICES").upper()
+            if self._service_source == "remote"
+            else tr("home.section.services").upper()
+        )
         summary.update(
-            f"[$muted]{tr('home.section.services').upper()}[/]  "
+            f"[$muted]{heading_label}[/]  "
             f"[$dim]{tr('home.count_available', count=count)}[/]"
         )
+        self._render_service_source_chips()
         self._render_service_view()
 
     def _add_section(
@@ -1178,14 +1312,16 @@ class HomeScreen(Screen):
             found = self.query("#filter")
             needle = found.first(Input).value if found else ""
         if self.USES_SERVICE_GRID:
-            current_ids = tuple(service.ID for service in self.app.home_services)
+            current_ids = tuple(service.ID for service in self._active_source_services())
             current_pinned = (
                 self.app.pinned_service_ids() if hasattr(self.app, "pinned_service_ids") else ()
             )
             if (
                 current_ids != self._built_service_ids
+                or (self._service_source == "remote" and tuple(self.app.remote_services) != getattr(self, "_built_remote_classes", ()))
                 or current_pinned != getattr(self, "_built_pinned_ids", ())
                 or self._service_view() != self._built_view
+                or self._service_source != getattr(self, "_built_source", "local")
             ):
                 self.run_worker(
                     self._rebuild_services(needle),
@@ -1210,9 +1346,15 @@ class HomeScreen(Screen):
         self._refresh_recent_bar(visible=not needle)
         by_url = None
         if needle.startswith(("http://", "https://")):
-            candidate = self.app.registry.for_url(needle)
-            if candidate is not None and candidate in self.app.home_services:
-                by_url = candidate
+            active_pool = self._active_source_services()
+            for candidate in active_pool:
+                if candidate.SUPPORTS_URL and candidate.matches_url(needle):
+                    by_url = candidate
+                    break
+            if by_url is None:
+                candidate = self.app.registry.for_url(needle)
+                if candidate is not None and candidate in active_pool:
+                    by_url = candidate
         visible = 0
 
         with self.app.batch_update():
@@ -1237,6 +1379,12 @@ class HomeScreen(Screen):
                 self._no_match.update(
                     f"[$foreground]{tr('home.no_match_title', needle=visual_markup(needle))}[/]\n"
                     f"[$dim]{tr('home.no_match_hint')}[/]"
+                )
+                self._no_match.display = True
+            elif not needle and visible == 0 and self._service_source == "remote":
+                self._no_match.update(
+                    f"[$foreground]{tr('home.remote.empty_title', default='No remote services cached yet')}[/]\n"
+                    f"[$dim]{tr('home.remote.empty_hint', default='Click ↻ Refresh to sync from your active API key or custom URSP server.')}[/]"
                 )
                 self._no_match.display = True
             else:
@@ -1450,6 +1598,27 @@ class HomeScreen(Screen):
                     timeout=3,
                 )
             return
+        if value.lower().startswith(("http://", "https://")):
+            from .beta_home import _ChoicePicker, link_matches, preferred_link
+
+            candidates = link_matches(self.app.all_services, value)
+            if candidates:
+                priority = self.app.config.remote_unidl_config().services_priority
+                chosen = preferred_link(candidates, priority)
+                if chosen is not None:
+                    self.app.open_service(chosen, target=value)
+                else:
+                    choices = [
+                        (svc, svc.NAME, getattr(svc, "REMOTE_SOURCE_NAME", svc.ID))
+                        for svc in candidates
+                    ]
+
+                    def open_choice(service) -> None:
+                        if service is not None:
+                            self.app.open_service(service, target=value)
+
+                    self.app.push_screen(_ChoicePicker(tr("beta.choose_service"), choices), open_choice)
+                return
         shown = self._shown()
         if shown:
             self._open(shown[0][0].service)

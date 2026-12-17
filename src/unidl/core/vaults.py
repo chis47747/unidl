@@ -105,7 +105,8 @@ class LocalVault:
         return self.vault.get_keys(kids, service)
 
     def add_pairs(self, service: str, pairs: Iterable[str], **meta: Any) -> int:
-        return self.vault.add_pairs(service, pairs, **meta)
+        clean_meta = {k: v for k, v in meta.items() if k not in {"key_ivs", "drm_scheme"}}
+        return self.vault.add_pairs(service, pairs, **clean_meta)
 
     def describe(self) -> str:
         return f"{self.name}  sqlite  {self.vault.path}"
@@ -190,18 +191,51 @@ class ApiVault:
 
     def add_pairs(self, service: str, pairs: Iterable[str], **meta: Any) -> int:
         tag = (service or "").lower()
+        key_ivs = meta.get("key_ivs") if isinstance(meta.get("key_ivs"), Mapping) else {}
+        drm_scheme = str(meta.get("drm_scheme") or "").strip().lower()
         added = 0
         for entry in pairs:
             parsed = split_pair(entry)
             if not parsed:
                 continue
             kid, key = parsed
-            data = self._call(
-                "post", f"{self.uri}/{tag}/{kid}", json={"content_key": key}
-            )
+            body: dict[str, Any] = {"content_key": key}
+            if kid in key_ivs and key_ivs[kid]:
+                body["key_iv"] = str(key_ivs[kid])
+            if drm_scheme:
+                body["drm_scheme"] = drm_scheme
+            data = self._call("post", f"{self.uri}/{tag}/{kid}", json=body)
             if data.get("added") or data.get("updated"):
                 added += 1
         return added
+
+    def lookup_drm_material(
+        self,
+        service: str,
+        *,
+        kid: str = "",
+        key_uri: str = "",
+    ) -> dict[str, Any] | None:
+        """Query ``POST {uri}/drm/lookup`` for Custom DRM key+IV material when supported."""
+        tag = (service or "").lower() or "generic"
+        payload: dict[str, Any] = {"service": tag}
+        if kid:
+            payload["kid"] = kid
+        if key_uri:
+            payload["key_uri"] = key_uri
+        try:
+            data = self._call("post", f"{self.uri}/drm/lookup", json=payload)
+        except VaultError:
+            return None
+        if not data.get("hit") or not data.get("content_key"):
+            return None
+        return {
+            "service": str(data.get("service") or tag),
+            "kid": str(data.get("kid") or kid),
+            "content_key": str(data.get("content_key") or ""),
+            "key_iv": str(data.get("key_iv") or ""),
+            "drm_scheme": str(data.get("drm_scheme") or ""),
+        }
 
     def _call(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
         response = self.session.request(

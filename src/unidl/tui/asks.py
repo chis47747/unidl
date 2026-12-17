@@ -955,12 +955,14 @@ class TextWidget(ManualStep, AskWidget):
 
     @property
     def manual(self) -> bool:
-        return bool(self.ask.lines)
+        return bool(self.ask.lines or self.ask.qr)
 
     def compose(self):
         if self.manual:
             if self.ask.title:
                 yield Label(visual_markup(self.ask.title), classes="await-title")
+            if self.ask.qr is not None:
+                yield QrWidget(self.ask.qr)
             yield from self.manual_rows()
             # no digit keys here: the field has the focus, so a digit is a digit
             keys = [tr("ask.copy_value")] if self.ask.actions else []
@@ -1111,7 +1113,7 @@ class FormWidget(ManualStep, AskWidget):
         yield from self.manual_rows()
         for spec in self.ask.fields:
             yield Label(
-                f"[$muted]{visual_markup(spec.label)}[/]", classes="await-label form-label"
+                f"[$muted]{visual_markup(spec.label)}{' *' if spec.required else ''}[/]", classes="await-label form-label"
             )
             yield Input(
                 value=spec.default,
@@ -1156,6 +1158,11 @@ class FormWidget(ManualStep, AskWidget):
         submitted from its last field is a form that looks stuck.
         """
         event.stop()
+        for spec, box in zip(self.ask.fields, self.query(Input), strict=False):
+            if spec.required and not box.value.strip():
+                box.focus()
+                self.notify(f"{spec.label} *", severity="warning")
+                return
         self.answer(self.values())
 
     def values(self) -> dict[str, str]:

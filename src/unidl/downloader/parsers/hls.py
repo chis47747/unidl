@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import base64
 import re
-from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlparse
+from dataclasses import dataclass, field
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from ..loader import LoadError, load_text
 from ..models import SegmentInfo, StreamInfo
@@ -21,6 +21,7 @@ class MediaPlaylistSummary:
     extension: str | None
     media_sequence: int = 0
     target_duration: float | None = None
+    variables: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -38,7 +39,13 @@ _HLS_VAR_RE = re.compile(r"\{\$([A-Za-z0-9_-]+)\}")
 def _query_params_map(uri: str) -> dict[str, str]:
     if "?" not in uri:
         return {}
-    return dict(parse_qsl(urlparse(uri).query, keep_blank_values=True))
+    # QUERYPARAM variables are substituted into URIs verbatim. Decoding a
+    # value as form data changes signatures, "+" and escaped delimiters.
+    params = {}
+    for pair in urlparse(uri).query.split("&"):
+        name, _, value = pair.partition("=")
+        params[unquote(name)] = value
+    return params
 
 
 def _apply_hls_define(
@@ -111,20 +118,23 @@ def parse_hls(
     if not lines or not lines[0].startswith("#EXTM3U"):
         raise ValueError("Not an M3U/M3U8 playlist.")
 
-    local_vars = _collect_hls_defines(uri, lines, parent_vars=variables)
-    if local_vars:
-        lines = [_expand_hls_variables(line, local_vars) for line in lines]
     if _is_master(lines):
-        streams = _parse_master(uri, lines, headers, fetch_child_playlists, local_vars)
-        if local_vars:
-            for stream in streams:
-                stream.extra["hls_variables"] = dict(local_vars)
-                stream.extra["_hls_parent_variables"] = dict(local_vars)
-        return streams
+        return _parse_master(uri, lines, headers=headers, fetch_child_playlists=fetch_child_playlists, variables=variables)
     if _looks_like_hls_media(lines):
-        summary = _parse_media_playlist(uri, lines)
+        summary = _parse_media_playlist(uri, lines, parent_vars=variables)
         media_type = _infer_media_type_from_segments(summary.segments)
         codecs = "H.266" if media_type == "video" and looks_like_h266(uri) else None
+        extra: dict[str, object] = {
+            "media_sequence": summary.media_sequence,
+            "target_duration": summary.target_duration,
+            "key_id": _summary_or_session_key_id(summary, None),
+            "key_ids": _key_ids_from_summary_or_session(summary, None),
+            "muxed_audio": media_type == "video" and summary.extension in {"ts", "m2ts", "mts", "bbts"},
+        }
+        if variables:
+            extra["_hls_parent_variables"] = dict(variables)
+        if summary.variables:
+            extra["hls_variables"] = dict(summary.variables)
         return [
             StreamInfo(
                 manifest_type="hls",
@@ -140,15 +150,7 @@ def parse_hls(
                 encryption_scheme=summary.encryption_scheme,
                 is_live=summary.is_live,
                 segments=summary.segments,
-                extra={
-                    **({"_hls_parent_variables": dict(variables)} if variables else {}),
-                    **({"hls_variables": local_vars} if local_vars else {}),
-                    "media_sequence": summary.media_sequence,
-                    "target_duration": summary.target_duration,
-                    "key_id": _summary_or_session_key_id(summary, None),
-                    "key_ids": _key_ids_from_summary_or_session(summary, None),
-                    "muxed_audio": media_type == "video" and summary.extension in {"ts", "m2ts", "mts", "bbts"},
-                },
+                extra=extra,
             )
         ]
     return _parse_plain_m3u(uri, lines)
@@ -159,21 +161,23 @@ def _parse_master(
     lines: list[str],
     headers: dict[str, str] | None,
     fetch_child_playlists: bool,
-    parent_vars: dict[str, str] | None = None,
+    variables: dict[str, str] | None = None,
 ) -> list[StreamInfo]:
     streams: list[StreamInfo] = []
     pending_variant: dict[str, str] | None = None
-    session_key = _session_key_info(uri, lines)
+    master_vars = _collect_hls_defines(uri, lines, parent_vars=variables)
+    session_key = _session_key_info(uri, lines, master_vars)
+    fairplay_session_keys = _fairplay_session_keys(uri, lines, master_vars)
     media_hints = _master_media_hints(lines)
     captions = []
 
     for line in lines[1:]:
-        if line.startswith("#EXT-X-SESSION-KEY:"):
+        if line.startswith("#EXT-X-DEFINE:") or line.startswith("#EXT-X-SESSION-KEY:"):
             continue
         if line.startswith("#EXT-X-MEDIA:"):
             attrs = parse_attribute_list(line.split(":", 1)[1])
             media_type = _hls_media_type(attrs.get("TYPE"))
-            child_uri = attrs.get("URI")
+            child_uri = _expand_hls_variables(attrs.get("URI") or "", master_vars)
             if attrs.get("TYPE", "").upper() == "CLOSED-CAPTIONS" and not child_uri:
                 attrs["LANGUAGE"] = _hls_language(attrs.get("LANGUAGE"))
                 captions.append(attrs)
@@ -181,7 +185,7 @@ def _parse_master(
             if not child_uri:
                 continue
             child_url = join_uri(uri, child_uri)
-            summary = _load_child_summary(child_url, headers, fetch_child_playlists, parent_vars)
+            summary = _load_child_summary(child_url, headers, fetch_child_playlists, parent_vars=master_vars)
             hint = media_hints.get((media_type, attrs.get("GROUP-ID") or ""))
             media_session_key = session_key if media_type not in {"subtitle", "subtitles", "text"} else None
             _apply_session_key_to_summary(summary, media_session_key)
@@ -189,6 +193,23 @@ def _parse_master(
             audio_atmos = _hls_audio_is_atmos(attrs, child_url, hint)
             if media_type == "audio" and audio_atmos and pretty_codec(codecs, "audio") == "AC-3":
                 codecs = "ec-3"
+            extra = {
+                "default": attrs.get("DEFAULT"),
+                "autoselect": attrs.get("AUTOSELECT"),
+                "media_sequence": summary.media_sequence if summary else None,
+                "target_duration": summary.target_duration if summary else None,
+                "key_id": _summary_or_session_key_id(summary, media_session_key),
+                "key_ids": _key_ids_from_summary_or_session(summary, media_session_key),
+                "audio_atmos": 1 if media_type == "audio" and audio_atmos else None,
+                "channels_raw": attrs.get("CHANNELS"),
+            }
+            if master_vars:
+                extra["_hls_parent_variables"] = dict(master_vars)
+            resolved_vars = summary.variables if summary and summary.variables else master_vars
+            if resolved_vars:
+                extra["hls_variables"] = dict(resolved_vars)
+            if fairplay_session_keys and media_type not in {"subtitle", "subtitles", "text"}:
+                extra["hls_session_fairplay_keys"] = list(fairplay_session_keys)
             streams.append(
                 StreamInfo(
                     manifest_type="hls",
@@ -209,16 +230,7 @@ def _parse_master(
                     encryption_scheme=_summary_or_session_scheme(summary, media_session_key),
                     is_live=summary.is_live if summary else False,
                     segments=summary.segments if summary else [],
-                    extra={
-                        "default": attrs.get("DEFAULT"),
-                        "autoselect": attrs.get("AUTOSELECT"),
-                        "media_sequence": summary.media_sequence if summary else None,
-                        "target_duration": summary.target_duration if summary else None,
-                        "key_id": _summary_or_session_key_id(summary, media_session_key),
-                        "key_ids": _key_ids_from_summary_or_session(summary, media_session_key),
-                        "audio_atmos": 1 if media_type == "audio" and audio_atmos else None,
-                        "channels_raw": attrs.get("CHANNELS"),
-                    },
+                    extra=extra,
                 )
             )
         elif line.startswith("#EXT-X-I-FRAME-STREAM-INF:"):
@@ -229,9 +241,19 @@ def _parse_master(
         elif line.startswith("#"):
             continue
         elif pending_variant is not None:
-            streams.append(_stream_from_variant(
-                uri, line, pending_variant, headers, fetch_child_playlists, session_key, parent_vars,
-            ))
+            resolved_line = _expand_hls_variables(line, master_vars)
+            streams.append(
+                _stream_from_variant(
+                    uri,
+                    resolved_line,
+                    pending_variant,
+                    headers,
+                    fetch_child_playlists,
+                    session_key,
+                    parent_vars=master_vars,
+                    fairplay_session_keys=fairplay_session_keys,
+                )
+            )
             pending_variant = None
 
     from ..captions import add_caption_rows
@@ -347,7 +369,11 @@ def _video_codec_token(codecs: str | None) -> str | None:
     return None
 
 
-def _session_key_info(uri: str, lines: list[str]) -> HlsKeyInfo | None:
+def _session_key_info(
+    uri: str,
+    lines: list[str],
+    variables: dict[str, str] | None = None,
+) -> HlsKeyInfo | None:
     found: HlsKeyInfo | None = None
     found_with_key_id: HlsKeyInfo | None = None
     found_cmaf_drm: HlsKeyInfo | None = None
@@ -358,6 +384,8 @@ def _session_key_info(uri: str, lines: list[str]) -> HlsKeyInfo | None:
         method = (attrs.get("METHOD") or "NONE").upper()
         if method == "NONE":
             continue
+        if attrs.get("URI"):
+            attrs["URI"] = _expand_hls_variables(attrs["URI"], variables)
         info = HlsKeyInfo(
             encrypted=True,
             encryption_scheme=_normalize_encryption(method, attrs),
@@ -371,6 +399,34 @@ def _session_key_info(uri: str, lines: list[str]) -> HlsKeyInfo | None:
             found_with_key_id = found_with_key_id or info
         found = found or info
     return found_cmaf_drm or found_with_key_id or found
+
+
+def _fairplay_session_keys(
+    uri: str,
+    lines: list[str],
+    variables: dict[str, str] | None = None,
+) -> list[tuple[str, str | None]]:
+    """Return unique FairPlay ``(skd_uri, key_id)`` pairs from Master ``#EXT-X-SESSION-KEY``."""
+    entries: list[tuple[str, str | None]] = []
+    for line in lines[1:]:
+        if not line.startswith("#EXT-X-SESSION-KEY:"):
+            continue
+        attrs = parse_attribute_list(line.split(":", 1)[1])
+        method = (attrs.get("METHOD") or "NONE").upper()
+        if method == "NONE":
+            continue
+        key_format = (attrs.get("KEYFORMAT") or "").lower()
+        raw_uri = _expand_hls_variables(attrs.get("URI") or "", variables) if attrs.get("URI") else ""
+        key_uri = _hls_key_uri(uri, raw_uri) or raw_uri
+        if not key_uri:
+            continue
+        if "com.apple.streamingkeydelivery" not in key_format and not key_uri.lower().startswith("skd://"):
+            continue
+        key_id = _key_id_from_hls_key({**attrs, "URI": key_uri})
+        pair = (key_uri, key_id)
+        if pair not in entries:
+            entries.append(pair)
+    return entries
 
 
 def _summary_or_session_encrypted(summary: MediaPlaylistSummary | None, session_key: HlsKeyInfo | None) -> bool:
@@ -425,15 +481,37 @@ def _stream_from_variant(
     fetch_child_playlists: bool,
     session_key: HlsKeyInfo | None = None,
     parent_vars: dict[str, str] | None = None,
+    fairplay_session_keys: list[tuple[str, str | None]] | None = None,
 ) -> StreamInfo:
     child_url = join_uri(master_uri, child_reference)
     codecs = attrs.get("CODECS")
     media_type = _infer_media_type_from_variant(attrs)
     if media_type == "video" and not pretty_codec(codecs, "video") and looks_like_h266(child_url, codecs):
         codecs = "H.266"
-    summary = _load_child_summary(child_url, headers, fetch_child_playlists, parent_vars)
+    summary = _load_child_summary(child_url, headers, fetch_child_playlists, parent_vars=parent_vars)
     _apply_session_key_to_summary(summary, session_key)
     bandwidth = _int_or_none(attrs.get("AVERAGE-BANDWIDTH")) or _int_or_none(attrs.get("BANDWIDTH"))
+    extra = {
+        "audio_id": attrs.get("AUDIO"),
+        "video_id": attrs.get("VIDEO"),
+        "video_layout": attrs.get("REQ-VIDEO-LAYOUT") or attrs.get("VIDEO-LAYOUT"),
+        "subtitle_id": attrs.get("SUBTITLES"),
+        "closed_caption_ids": [attrs["CLOSED-CAPTIONS"]] if attrs.get("CLOSED-CAPTIONS", "NONE") != "NONE" else [],
+        "muxed_audio": _variant_has_muxed_audio(attrs, media_type),
+        "media_sequence": summary.media_sequence if summary else None,
+        "target_duration": summary.target_duration if summary else None,
+        "key_id": _summary_or_session_key_id(summary, session_key),
+        "key_ids": _key_ids_from_summary_or_session(summary, session_key),
+        "audio_atmos": 1 if media_type == "audio" and _hls_audio_is_atmos(attrs, child_url, None) else None,
+        "channels_raw": attrs.get("CHANNELS"),
+    }
+    if parent_vars:
+        extra["_hls_parent_variables"] = dict(parent_vars)
+    resolved_vars = summary.variables if summary and summary.variables else parent_vars
+    if resolved_vars:
+        extra["hls_variables"] = dict(resolved_vars)
+    if fairplay_session_keys and media_type not in {"subtitle", "subtitles", "text"}:
+        extra["hls_session_fairplay_keys"] = list(fairplay_session_keys)
     stream = StreamInfo(
         manifest_type="hls",
         media_type=media_type,
@@ -455,20 +533,7 @@ def _stream_from_variant(
         encryption_scheme=_summary_or_session_scheme(summary, session_key),
         is_live=summary.is_live if summary else False,
         segments=summary.segments if summary else [],
-        extra={
-            "audio_id": attrs.get("AUDIO"),
-            "video_id": attrs.get("VIDEO"),
-            "video_layout": attrs.get("REQ-VIDEO-LAYOUT") or attrs.get("VIDEO-LAYOUT"),
-            "subtitle_id": attrs.get("SUBTITLES"),
-            "closed_caption_ids": [attrs["CLOSED-CAPTIONS"]] if attrs.get("CLOSED-CAPTIONS", "NONE") != "NONE" else [],
-            "muxed_audio": _variant_has_muxed_audio(attrs, media_type),
-            "media_sequence": summary.media_sequence if summary else None,
-            "target_duration": summary.target_duration if summary else None,
-            "key_id": _summary_or_session_key_id(summary, session_key),
-            "key_ids": _key_ids_from_summary_or_session(summary, session_key),
-            "audio_atmos": 1 if media_type == "audio" and _hls_audio_is_atmos(attrs, child_url, None) else None,
-            "channels_raw": attrs.get("CHANNELS"),
-        },
+        extra=extra,
     )
     if media_type == "video" and not stream.video_range:
         stream.video_range = "SDR"
@@ -569,14 +634,16 @@ def _load_child_summary(
     child_lines = _meaningful_lines(child.text or "")
     if not _looks_like_hls_media(child_lines):
         return None
-    local_vars = _collect_hls_defines(child.uri, child_lines, parent_vars)
-    if local_vars:
-        child_lines = [_expand_hls_variables(line, local_vars) for line in child_lines]
-    return _parse_media_playlist(child.uri, child_lines)
+    return _parse_media_playlist(child.uri, child_lines, parent_vars=parent_vars)
 
 
-def _parse_media_playlist(uri: str, lines: list[str]) -> MediaPlaylistSummary:
+def _parse_media_playlist(
+    uri: str,
+    lines: list[str],
+    parent_vars: dict[str, str] | None = None,
+) -> MediaPlaylistSummary:
     segments: list[SegmentInfo] = []
+    local_vars: dict[str, str] = {}
     current_duration: float | None = None
     current_key_scheme: str | None = None
     current_key_id: str | None = None
@@ -594,7 +661,10 @@ def _parse_media_playlist(uri: str, lines: list[str]) -> MediaPlaylistSummary:
     media_index = 0
 
     for line in lines[1:]:
-        if line.startswith("#EXTINF:"):
+        if line.startswith("#EXT-X-DEFINE:"):
+            attrs = parse_attribute_list(line.split(":", 1)[1])
+            _apply_hls_define(attrs, local_vars, uri=uri, parent_vars=parent_vars)
+        elif line.startswith("#EXTINF:"):
             value = line.split(":", 1)[1].split(",", 1)[0]
             current_duration = _float_or_none(value)
         elif line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
@@ -606,7 +676,7 @@ def _parse_media_playlist(uri: str, lines: list[str]) -> MediaPlaylistSummary:
             current_program_time = line.split(":", 1)[1].strip()
         elif line.startswith("#EXT-X-MAP:"):
             attrs = parse_attribute_list(line.split(":", 1)[1])
-            map_uri = attrs.get("URI")
+            map_uri = _expand_hls_variables(attrs.get("URI") or "", local_vars)
             if map_uri:
                 byte_range, previous_range_end = _parse_hls_range(attrs.get("BYTERANGE", ""), previous_range_end)
                 map_url = join_uri(uri, map_uri)
@@ -626,6 +696,8 @@ def _parse_media_playlist(uri: str, lines: list[str]) -> MediaPlaylistSummary:
                 )
         elif line.startswith("#EXT-X-KEY:") or line.startswith("#EXT-X-SESSION-KEY:"):
             attrs = parse_attribute_list(line.split(":", 1)[1])
+            if attrs.get("URI"):
+                attrs["URI"] = _expand_hls_variables(attrs["URI"], local_vars)
             method = (attrs.get("METHOD") or "NONE").upper()
             if method == "NONE":
                 current_key_scheme = None
@@ -651,7 +723,7 @@ def _parse_media_playlist(uri: str, lines: list[str]) -> MediaPlaylistSummary:
         elif line.startswith("#"):
             continue
         else:
-            absolute_url = join_uri(uri, line)
+            absolute_url = join_uri(uri, _expand_hls_variables(line, local_vars))
             query_range = _byte_range_from_segment_query(absolute_url) if pending_range is None else None
             extension = extension or _extension_from_segment(absolute_url)
             segment_is_bbts = _is_bbts_segment(absolute_url)
@@ -688,6 +760,7 @@ def _parse_media_playlist(uri: str, lines: list[str]) -> MediaPlaylistSummary:
         extension=extension,
         media_sequence=media_sequence,
         target_duration=target_duration,
+        variables=local_vars,
     )
     return summary
 

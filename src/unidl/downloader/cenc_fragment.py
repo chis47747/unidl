@@ -81,6 +81,7 @@ class CencInitMetadata:
     schemes: frozenset[bytes]
     default_groups_by_track: dict[int, _SeigGroup]
     sample_entry_encrypted_by_track: dict[int, tuple[bool, ...]] = field(default_factory=dict)
+    hvcc_by_track: dict[int, bytes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,12 +387,14 @@ def _decrypt_cenc_fragment_stream(
             init_data = moov_blob if _same_file(init, source) else init.read_bytes()
             init_metadata = parse_cenc_init_metadata(init_data, expected_kids)
         sample_entry_encrypted_by_track: dict[int, tuple[bool, ...]] = {}
+        hvcc_by_track: dict[int, bytes] = {}
         if init_metadata is not None:
             schemes = init_metadata.schemes
             if schemes and not any(scheme in CTR_SCHEMES or scheme in CBC_SCHEMES for scheme in schemes):
                 return None
             default_groups_by_track = dict(init_metadata.default_groups_by_track)
             sample_entry_encrypted_by_track = dict(init_metadata.sample_entry_encrypted_by_track)
+            hvcc_by_track = dict(init_metadata.hvcc_by_track)
         if default_constant_iv:
             default_groups_by_track = _with_default_constant_iv(default_groups_by_track, default_constant_iv)
         has_constant_iv_defaults = any(group.constant_iv for group in default_groups_by_track.values())
@@ -486,6 +489,7 @@ def _decrypt_cenc_fragment_stream(
                                 decrypter=decrypter,
                                 file_offset=frag_start,
                                 implicit_base=implicit_base,
+                                hvcc_by_track=hvcc_by_track,
                             )
                             if res.data_end is not None:
                                 implicit_base = res.data_end
@@ -674,12 +678,14 @@ def _decrypt_cenc_fragment_buffer(
         init_data = data if _same_file(init, source) else init.read_bytes()
         init_metadata = parse_cenc_init_metadata(init_data, expected_kids)
     sample_entry_encrypted_by_track: dict[int, tuple[bool, ...]] = {}
+    hvcc_by_track: dict[int, bytes] = {}
     if init_metadata is not None:
         schemes = init_metadata.schemes
         if schemes and not any(scheme in CTR_SCHEMES or scheme in CBC_SCHEMES for scheme in schemes):
             return None
         default_groups_by_track = dict(init_metadata.default_groups_by_track)
         sample_entry_encrypted_by_track = dict(init_metadata.sample_entry_encrypted_by_track)
+        hvcc_by_track = dict(init_metadata.hvcc_by_track)
     if default_constant_iv:
         default_groups_by_track = _with_default_constant_iv(default_groups_by_track, default_constant_iv)
     has_constant_iv_defaults = any(group.constant_iv for group in default_groups_by_track.values())
@@ -720,6 +726,7 @@ def _decrypt_cenc_fragment_buffer(
         release_callback,
         progress_callback,
         decrypter=decrypter,
+        hvcc_by_track=hvcc_by_track,
     )
     if not result.changed and not result.handled_clear:
         return None
@@ -741,6 +748,7 @@ def parse_cenc_init_metadata(data: bytes | bytearray, expected_kids: Iterable[st
         schemes=frozenset(_mp4_schemes(data)),
         default_groups_by_track=_default_groups_from_init(data, expected_kids),
         sample_entry_encrypted_by_track=_sample_entry_encryption_states_from_init(data),
+        hvcc_by_track=_hvcc_from_init(data),
     )
 
 
@@ -792,6 +800,7 @@ def _decrypt_fragment_data(
     release_callback: Callable[[int], None] | None = None,
     progress_callback: CencProgressCallback | None = None,
     decrypter: str = "python",
+    hvcc_by_track: dict[int, bytes] | None = None,
 ) -> _FragmentDecryptResult:
     mdat_ranges = _top_level_mdat_payload_ranges(data)
     if not mdat_ranges:
@@ -825,6 +834,7 @@ def _decrypt_fragment_data(
                     view=view,
                     decrypter=decrypter,
                     implicit_base=implicit_base,
+                    hvcc_by_track=hvcc_by_track,
                 )
                 if not result.complete:
                     return _FragmentDecryptResult()
@@ -863,6 +873,7 @@ def _decrypt_traf(
     decrypter: str = "python",
     file_offset: int = 0,
     implicit_base: int | None = None,
+    hvcc_by_track: dict[int, bytes] | None = None,
 ) -> _FragmentDecryptResult:
     default_sample_size: int | None = None
     track_id: int | None = None
@@ -907,7 +918,8 @@ def _decrypt_traf(
         elif box_type == b"senc" or (
             box_type == b"uuid" and _is_piff_sample_encryption_box(data, position, size, header_size)
         ):
-            has_senc = True
+            if _senc_has_entries(data, position, size, header_size, is_piff=(box_type == b"uuid")):
+                has_senc = True
         elif box_type == b"saiz":
             has_saiz = True
         elif box_type == b"saio":
@@ -981,6 +993,31 @@ def _decrypt_traf(
     sample_groups = _expand_sample_groups(groups, sbgp_entries, sample_count)
     if not sample_groups:
         return _FragmentDecryptResult()
+
+    # FairPlay / HLS HEVC CBCS tracks sometimes omit ``senc``/``saiz``/``saio``
+    # entirely, keeping NAL length prefixes and HEVC slice headers clear while
+    # encrypting slice data after the header with ``tenc.constant_iv``.
+    hvcc_body = (hvcc_by_track or {}).get(metadata_track_id) if metadata_track_id is not None else None
+    if (
+        hvcc_body
+        and not has_senc
+        and not (has_saiz and has_saio)
+        and any(
+            g.is_protected and g.scheme == b"cbcs" and g.iv_size == 0 and g.constant_iv is not None
+            for g in groups
+        )
+    ):
+        no_senc_res = _try_decrypt_hevc_no_senc_traf(
+            data,
+            runs,
+            sample_groups,
+            hvcc_body,
+            key_map,
+            fallback_key,
+            tuple(data_ranges),
+        )
+        if no_senc_res is not None:
+            return no_senc_res
 
     rust_kernel = require_rust_kernel() if use_rust_decrypter(decrypter) else None
     rust_ops: list[tuple[list[tuple[int, int]], bytes, bytes, bool, int, int]] | None = (
@@ -1430,6 +1467,23 @@ def _expand_sample_groups(groups: list[_SeigGroup], sbgp_entries: list[tuple[int
     return expanded[:sample_count]
 
 
+def _senc_has_entries(
+    data: bytes | bytearray,
+    position: int,
+    size: int,
+    header_size: int,
+    *,
+    is_piff: bool,
+) -> bool:
+    """Return True when a ``senc`` or PIFF box carries non-zero sample entries.
+
+    Some live CBCS packagers (such as AWS MediaLive) emit an empty 16-byte
+    ``senc`` box with ``sample_count = 0`` alongside ``constant_iv`` in ``tenc``.
+    """
+    payload = position + header_size + (len(PIFF_SAMPLE_ENCRYPTION_UUID) if is_piff else 0)
+    return payload + 8 <= position + size and _STRUCT_U32.unpack_from(data, payload + 4)[0] > 0
+
+
 def _parse_senc(data: bytes | bytearray, traf_start: int, traf_end: int, iv_size: int) -> list[_SampleEncryption]:
     unpack_u16 = _STRUCT_U16.unpack_from
     unpack_sub = _STRUCT_SUBSAMPLE.unpack_from
@@ -1680,6 +1734,127 @@ def _is_piff_sample_encryption_box(
     uuid_start = position + header_size
     uuid_end = uuid_start + len(PIFF_SAMPLE_ENCRYPTION_UUID)
     return uuid_end <= position + size and bytes(data[uuid_start:uuid_end]) == PIFF_SAMPLE_ENCRYPTION_UUID
+
+
+def _hvcc_from_init(data: bytes | bytearray) -> dict[int, bytes]:
+    """Extract raw ``hvcC`` box payloads per track ID for no-``senc`` HEVC CBCS."""
+    hvcc_map: dict[int, bytes] = {}
+    for moov_position, moov_size, moov_type, moov_header in _mp4_boxes(data):
+        if moov_type != b"moov":
+            continue
+        moov_end = moov_position + moov_size
+        for trak_position, trak_size, trak_type, trak_header in _mp4_boxes(data, moov_position + moov_header, moov_end):
+            if trak_type != b"trak":
+                continue
+            trak_end = trak_position + trak_size
+            track_id = _trak_track_id(data, trak_position + trak_header, trak_end)
+            if track_id is None:
+                continue
+            for mdia_pos, mdia_size, mdia_type, mdia_hdr in _mp4_boxes(data, trak_position + trak_header, trak_end):
+                if mdia_type != b"mdia":
+                    continue
+                for minf_pos, minf_size, minf_type, minf_hdr in _mp4_boxes(data, mdia_pos + mdia_hdr, mdia_pos + mdia_size):
+                    if minf_type != b"minf":
+                        continue
+                    for stbl_pos, stbl_size, stbl_type, stbl_hdr in _mp4_boxes(data, minf_pos + minf_hdr, minf_pos + minf_size):
+                        if stbl_type != b"stbl":
+                            continue
+                        for stsd_pos, stsd_size, stsd_type, stsd_hdr in _mp4_boxes(data, stbl_pos + stbl_hdr, stbl_pos + stbl_size):
+                            if stsd_type != b"stsd":
+                                continue
+                            entries_start = stsd_pos + stsd_hdr + 8
+                            stsd_end = stsd_pos + stsd_size
+                            if entries_start >= stsd_end:
+                                continue
+                            for ent_pos, ent_size, ent_type, ent_hdr in _mp4_boxes(data, entries_start, stsd_end):
+                                if ent_type not in {b"encv", b"hvc1", b"hev1"}:
+                                    continue
+                                child_start = ent_pos + ent_hdr + 78
+                                ent_end = ent_pos + ent_size
+                                if child_start >= ent_end:
+                                    continue
+                                for cpos, csize, ctype, chdr in _mp4_boxes(data, child_start, ent_end):
+                                    if ctype == b"hvcC":
+                                        hvcc_map[track_id] = bytes(data[cpos + chdr : cpos + csize])
+                                        break
+    return hvcc_map
+
+
+def _try_decrypt_hevc_no_senc_traf(
+    data: bytearray,
+    runs: list[tuple[int, _TrunInfo]],
+    sample_groups: list[_SeigGroup],
+    hvcc_body: bytes,
+    key_map: dict[str, bytes],
+    fallback_key: bytes | None,
+    data_ranges: tuple[tuple[int, int], ...],
+) -> _FragmentDecryptResult | None:
+    """Decrypt a no-``senc`` HEVC ``cbcs`` ``traf`` by parsing clear HEVC slice headers."""
+    from .cbcs_media.crypto import expand_cbc_iv
+    from .cbcs_media.hevc import (
+        HevcBitstreamError,
+        decrypt_hevc_no_senc_sample,
+        looks_like_clear_length_prefixed_hevc,
+        parse_hevc_param_sets,
+    )
+
+    try:
+        params = parse_hevc_param_sets(hvcc_body)
+    except HevcBitstreamError:
+        return None
+
+    probe_samples: list[bytes] = []
+    for sample_start, trun in runs:
+        pos = sample_start
+        for sample_size in trun.sample_sizes:
+            if sample_size > 0:
+                probe_samples.append(bytes(data[pos : pos + sample_size]))
+                if len(probe_samples) >= 3:
+                    break
+            pos += sample_size
+        if len(probe_samples) >= 3:
+            break
+    if not probe_samples or not any(looks_like_clear_length_prefixed_hevc(s, params) for s in probe_samples):
+        return None
+
+    changed = False
+    handled_clear = False
+    sample_index = 0
+    for sample_start, trun in runs:
+        pos = sample_start
+        for sample_size in trun.sample_sizes:
+            group = sample_groups[sample_index]
+            sample_index += 1
+            if not group.is_protected or sample_size == 0:
+                handled_clear = True
+                pos += sample_size
+                continue
+            if group.constant_iv is None:
+                return None
+            key = key_map.get(group.kid) or fallback_key
+            if key is None:
+                raise CencFragmentKeyError(group.kid)
+            raw_sample = bytes(data[pos : pos + sample_size])
+            try:
+                clear_sample = decrypt_hevc_no_senc_sample(
+                    raw_sample,
+                    key,
+                    expand_cbc_iv(group.constant_iv),
+                    params,
+                    crypt_byte_block=group.crypt_byte_block,
+                    skip_byte_block=group.skip_byte_block,
+                )
+            except HevcBitstreamError:
+                return None
+            if len(clear_sample) != sample_size:
+                return None
+            if clear_sample != raw_sample:
+                data[pos : pos + sample_size] = clear_sample
+                changed = True
+            else:
+                handled_clear = True
+            pos += sample_size
+    return _FragmentDecryptResult(changed=changed, handled_clear=handled_clear, data_ranges=data_ranges)
 
 
 def _default_groups_from_init(data: bytes | bytearray, expected_kids: Iterable[str | None] | None) -> dict[int, _SeigGroup]:

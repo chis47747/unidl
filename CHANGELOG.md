@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.9.2] - 2026-12-17
+
+### Remote services
+
+- Added Remote Services on Home, with background catalogue refresh, local/remote filtering, and a configurable priority when both sources matched.
+- Added management of authorized services in Remote UniDL and connections to self-hosted URSP and custom remote DRM servers.
+- Documented the UniDL Remote Service Protocol in English and Simplified Chinese.
+
+### Playback, exports, and delivery
+
+- Improved FairPlay and SAMPLE-CBC compatibility for HLS and fragmented MP4, and preserved the associated decryption metadata in JSON exports.
+- Kept finished media available for recovery when final publication to the destination failed.
+
+### Rust crypto kernel
+
+- Included the optional Rust 0.1.1 binaries for macOS, Linux, and Windows on x86-64 and ARM64, with a SHA-256 checksum manifest, in the GitHub Release.
+
 ## [2.9.1] - 2026-12-17
 
 ### Service help

@@ -19,7 +19,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -38,6 +38,8 @@ from unidl.downloader.mux_subtitle import (
 from unidl.downloader.selection import SelectionOptions, SelectionResult, select_streams, select_streams_detailed
 from unidl.downloader.utils import is_url, looks_like_h266, source_path
 
+from ..downloader.cbcs_media.adapters import extract_sample_aes_kid
+from ..downloader.sample_aes import uses_legacy_sample_aes
 from . import cdmrules, exports, key_verification, vaults
 from . import drm as drm_registry
 from .cdm import WIDEVINE, CdmError
@@ -73,7 +75,7 @@ from .diagnostics import DebugRecorder, activate, safe_log_text
 from .manifest_sources import manifest_json, merge_source_metadata, subtitle_source_identity, with_subtitle_sources
 from .network import network_checkpoint, network_get
 from .output_paths import finished_download_root, render_episode_folder, render_sports_folder
-from .playback import Playback, normalize_live_record_limit
+from .playback import Playback, inspectable_key_rows, normalize_live_record_limit
 from .redact import redact
 from .secureio import atomic_write_bytes, atomic_write_text, locked_path, private_directory, private_file, safe_filename
 from .settings import Settings, license_action, normalize_drop_video_pattern
@@ -1674,7 +1676,181 @@ class Engine:
                         add(kid)
             except Exception:  # noqa: BLE001 - malformed optional init data is ignored
                 pass
+        elif drm.system == drm_registry.FAIRPLAY:
+            for value in drm.context.get("license_track_kids") or []:
+                add(value)
+            for uri in (
+                drm.init_data,
+                drm.context.get("apple_key_uri"),
+                *(drm.context.get("netflix_fairplay_uris") or ()),
+            ):
+                if kid := extract_sample_aes_kid(str(uri or "")):
+                    add(kid)
         return found
+
+    def _fairplay_inventory_kids(
+        self,
+        playback: Playback,
+        tracks: TrackSet | None,
+    ) -> list[str]:
+        """Extract FairPlay KIDs from track metadata, session keys, and HLS ``skd://`` URIs."""
+        if tracks is None:
+            return []
+        encrypted = [stream for stream in tracks.streams if stream.encrypted]
+        if not encrypted:
+            return []
+        kids: list[str] = []
+
+        def add(value: object) -> None:
+            kid = normalize_hex(value)
+            if kid and kid not in kids:
+                kids.append(kid)
+
+        for value in self.downloader.key_ids(encrypted):
+            add(value)
+        for stream in encrypted:
+            extra = getattr(stream, "extra", None)
+            if isinstance(extra, dict):
+                for item in extra.get("hls_session_fairplay_keys") or ():
+                    if isinstance(item, (list, tuple)) and item:
+                        if len(item) > 1 and item[1]:
+                            add(item[1])
+                        if kid := extract_sample_aes_kid(str(item[0] or "")):
+                            add(kid)
+            for seg in getattr(stream, "segments", ()) or ():
+                if not getattr(seg, "encrypted", False):
+                    continue
+                if kid := getattr(seg, "key_id", None):
+                    add(kid)
+                if kid := extract_sample_aes_kid(str(getattr(seg, "key_uri", "") or "")):
+                    add(kid)
+        del playback
+        return kids
+
+    @staticmethod
+    def _legacy_implicit_iv_kids(
+        playback: Playback,
+        tracks: TrackSet | None,
+    ) -> set[str]:
+        """Return FairPlay KIDs tied to legacy SAMPLE-AES tracks missing explicit IVs.
+
+        A ``KID:KEY`` vault row cannot reconstruct the 16-byte CKC IV, so those
+        tracks must still complete cloud license exchange unless key material is
+        already attached to the playback.
+        """
+        drm = getattr(playback, "drm", None)
+        if tracks is None or drm is None or drm.hls_decryptor is not None or getattr(drm, "hls_sample_aes", ()):
+            return set()
+        needed: set[str] = set()
+        for stream in tracks.streams:
+            if not stream.encrypted or not uses_legacy_sample_aes(stream):
+                continue
+            for segment in getattr(stream, "segments", ()) or ():
+                if not getattr(segment, "encrypted", False) or getattr(segment, "key_iv", None) is not None:
+                    continue
+                kid = normalize_hex(getattr(segment, "key_id", None)) or extract_sample_aes_kid(
+                    str(getattr(segment, "key_uri", "") or "")
+                )
+                if kid:
+                    needed.add(kid)
+        return needed
+
+    def _populate_fairplay_init_kids(self, playback: Playback, tracks: TrackSet) -> None:
+        """Probe bounded ``#EXT-X-MAP`` init segments to learn opaque FairPlay ``tenc`` KIDs."""
+        drm = playback.drm
+        if drm is None:
+            return
+        from ..downloader.cbcs_media.bmff import parse_init as bmff_parse_init
+
+        # 1. Check inline manifest or cached master #EXT-X-SESSION-KEY entries first
+        session_kids: list[str] = []
+        for stream in tracks.streams:
+            extra = getattr(stream, "extra", None)
+            if not isinstance(extra, dict):
+                continue
+            for item in extra.get("hls_session_fairplay_keys") or ():
+                if isinstance(item, (list, tuple)) and item:
+                    kid = normalize_hex(item[1] if len(item) > 1 else "") or extract_sample_aes_kid(
+                        str(item[0] or "")
+                    )
+                    if kid and kid not in session_kids:
+                        session_kids.append(kid)
+        if session_kids:
+            drm.context["license_track_kids"] = session_kids
+            return
+
+        # 2. Sample at most one representative encrypted stream per media_type (or all in selected mode)
+        selected_only = drm.context.get("license_inventory_mode") == "selected"
+        encrypted = [
+            stream
+            for stream in tracks.streams
+            if stream.encrypted and getattr(stream, "media_type", "") in {"video", "audio"}
+        ]
+        if not encrypted:
+            return
+        if selected_only:
+            target_streams = encrypted
+        else:
+            best_by_media: dict[str, StreamInfo] = {}
+            for stream in encrypted:
+                mt = str(getattr(stream, "media_type", "") or "")
+                cur = best_by_media.get(mt)
+                if cur is None or int(getattr(stream, "bandwidth", 0) or 0) > int(
+                    getattr(cur, "bandwidth", 0) or 0
+                ):
+                    best_by_media[mt] = stream
+            target_streams = list(best_by_media.values())
+
+        probe_tracks = replace(tracks, streams=target_streams, selected=target_streams)
+        identities: list[tuple[str, tuple[int, int] | None]] = []
+        seen_identities: set[tuple[str, tuple[int, int] | None]] = set()
+        for stream in probe_tracks.streams:
+            for seg in getattr(stream, "segments", ()) or ():
+                if getattr(seg, "index", None) != -1:
+                    continue
+                seg_range = getattr(seg, "byte_range", None)
+                byte_range = (
+                    (int(seg_range[0]), int(seg_range[1]))
+                    if isinstance(seg_range, tuple) and len(seg_range) == 2
+                    else None
+                )
+                seg_url = str(getattr(seg, "url", "") or "")
+                if not getattr(seg, "data", None) and not seg_url.startswith(("http://", "https://")):
+                    continue
+                ident = (seg_url, byte_range)
+                if ident not in seen_identities:
+                    seen_identities.add(ident)
+                    identities.append(ident)
+        if not identities:
+            return
+        init_payloads = self.fetch_init_segments(playback, probe_tracks, collect_all=True)
+        if not init_payloads:
+            return
+        from . import pssh as pssh_tools
+
+        found: list[str] = []
+        for init_data in init_payloads:
+            try:
+                parsed_init = bmff_parse_init(init_data)
+                for track in parsed_init.tracks:
+                    for entry in track.sample_entries:
+                        if entry.tenc is not None and entry.tenc.is_protected and entry.tenc.kid:
+                            cand = normalize_hex(entry.tenc.kid.hex())
+                            if cand and cand not in found:
+                                found.append(cand)
+            except Exception:  # noqa: BLE001 - fall back to generic PSSH/tenc scanner
+                pass
+            for kid in pssh_tools.key_ids_from_init_segment(init_data):
+                normalized = normalize_hex(kid)
+                if normalized and normalized not in found:
+                    found.append(normalized)
+        if found:
+            drm.context["license_track_kids"] = found
+            return
+        if not any(pssh_tools.init_segment_has_protection(data) for data in init_payloads):
+            drm.clear = True
+            self._mark_tracks_clear(tracks)
+            self.log("FairPlay init segment is clear; skipping license")
 
     def vault_lookup(
         self,
@@ -1727,7 +1903,12 @@ class Engine:
         if not encrypted and not declared:
             return []
         selected_only = playback.drm.context.get("license_inventory_mode") == "selected"
-        inventory_kids = declared or self.downloader.key_ids(encrypted)
+        is_fairplay = str(getattr(playback.drm, "system", "") or "").lower() == drm_registry.FAIRPLAY
+        inventory_kids = declared or (
+            self._fairplay_inventory_kids(playback, tracks)
+            if is_fairplay
+            else self.downloader.key_ids(encrypted)
+        )
         kids: list[str] = []
         # Full-manifest mode supplements stream metadata with every PSSH/WRM
         # object discovered while scanning the manifest. In selected-only mode
@@ -1754,6 +1935,7 @@ class Engine:
         if not kids:
             return []
         checking = key_verification.enabled(playback, settings)
+        legacy_iv_kids = self._legacy_implicit_iv_kids(playback, tracks) if is_fairplay else set()
         sources = {}
         tracking = {"sources": sources}
         if checking:
@@ -1769,20 +1951,31 @@ class Engine:
             **tracking,
         )
         if checking:
-            key_verification.record_sources(playback, found, sources)
+            verified_hits = (
+                {kid: key for kid, key in found.items() if kid not in legacy_iv_kids}
+                if legacy_iv_kids
+                else found
+            )
+            key_verification.record_sources(playback, verified_hits, sources)
         cached = self._merge_key_pairs(
-            [f"{kid}:{found[kid]}" for kid in kids if kid in found]
+            [f"{kid}:{found[kid]}" for kid in kids if kid in found and kid not in legacy_iv_kids]
         )
         if playback.drm is not None and cached:
-            # Service-specific DRM code (notably PlayReady) can use this to avoid
-            # asking a header whose KID is already covered by the vault.
+            # Service-specific DRM code (notably PlayReady and FairPlay) can use this to avoid
+            # asking a header/URI whose KID is already covered by the vault.
             playback.drm.context["vault_keys"] = cached
-        missing = [kid for kid in kids if kid not in found]
+        missing = [kid for kid in kids if kid not in found or kid in legacy_iv_kids]
         if missing:
-            self._log_vault_status(
-                playback,
-                f"vault: {len(found)}/{len(kids)} keys cached, requesting a license",
-            )
+            if legacy_iv_kids and not any(kid for kid in kids if kid not in found):
+                self._log_vault_status(
+                    playback,
+                    "vault: legacy SAMPLE-AES stream requires IV material, requesting a license",
+                )
+            else:
+                self._log_vault_status(
+                    playback,
+                    f"vault: {len(found)}/{len(kids)} keys cached, requesting a license",
+                )
             return []
         suppliers = dict.fromkeys(sources[kid].name for kid in kids if kid in sources)
         where = ", ".join(suppliers) or "selected"
@@ -1869,9 +2062,20 @@ class Engine:
         written to, and that asymmetry is the point of having two switches rather
         than one.
         """
-        if not playback.keys:
+        allow_local_vault = bool(
+            getattr(playback.drm, "allow_local_vault", True)
+            if playback.drm is not None
+            else True
+        )
+        pairs = list(playback.keys)
+        if not pairs and not allow_local_vault and playback.display_keys:
+            pairs = [
+                str(k).strip()
+                for k in playback.display_keys
+                if ":" in str(k or "")
+            ]
+        if not pairs:
             return 0
-        pairs = playback.keys
         if key_verification.enabled(playback, settings):
             pairs = key_verification.verified_writes(playback)
             if not pairs:
@@ -1887,7 +2091,7 @@ class Engine:
                 and getattr(sources.get(value), "remote", False)
                 and getattr(sources.get(value), "backfill_local", True)
             }
-            if remote_pairs:
+            if remote_pairs and allow_local_vault:
                 self.vaults._backfill(service.ID, remote_pairs, local_names=write_local)
             # A lookup may copy inward, never outward. Remote write policy is
             # still only for freshly licensed keys, not a vault-to-vault sync.
@@ -1897,33 +2101,49 @@ class Engine:
         cdm_used = self.device_used(playback, service) or ""
         from .remote_unidl import REMOTE_UNIDL_CDM_PREFIX, REMOTE_UNIDL_VAULT_NAME
 
-        # Official Remote UniDL CDMs automatically write server-extracted keys into
-        # the Remote UniDL Vault during get_keys (even for read-only / trial keys).
-        # Skip the redundant client-side POST /vault to avoid burning extra quota or
-        # logging a misleading read-only warning.
-        server_recorded_unidl = cdm_used.startswith(REMOTE_UNIDL_CDM_PREFIX) and any(
+        drm_ctx = playback.drm.context if (playback.drm is not None and isinstance(playback.drm.context, dict)) else {}
+        server_recorded_custom_drm = bool(drm_ctx.get("remote_unidl_drm_recorded"))
+        # Official Remote UniDL CDMs & Cloud Custom DRM automatically write server-extracted
+        # keys into the Remote UniDL Vault server-side (even for read-only / trial keys).
+        # Skip redundant client-side POST /vault to avoid burning extra quota or misleading warnings.
+        server_recorded_unidl = (
+            cdm_used.startswith(REMOTE_UNIDL_CDM_PREFIX) or server_recorded_custom_drm
+        ) and any(
             v.name.casefold() == REMOTE_UNIDL_VAULT_NAME and getattr(v, "enabled", True)
             for v in self.vaults.vaults
         )
         exclude = (REMOTE_UNIDL_VAULT_NAME,) if server_recorded_unidl else None
+        key_ivs: dict[str, str] = {}
+        drm_scheme = ""
+        if playback.drm is not None:
+            drm_scheme = str(playback.drm.system or "").strip().lower()
+            for mat in getattr(playback.drm, "custom_drm_materials", ()) or ():
+                if isinstance(mat, Mapping):
+                    m_kid = str(mat.get("kid") or "").strip().lower()
+                    m_iv = str(mat.get("iv") or "").strip().lower()
+                    if m_kid and m_iv:
+                        key_ivs[m_kid] = m_iv
         reports = self.vaults.add_pairs_report(
             service.ID,
             pairs,
-            use_local=True,
+            use_local=allow_local_vault,
             # None selects all targets; only () disables remote writes.
             use_remote=write_remote != (),
-            local_names=write_local,
+            local_names=write_local if allow_local_vault else (),
             remote_names=write_remote,
             exclude_names=exclude,
             title=playback.save_name,
             pssh=playback.drm.pssh if playback.drm else None,
             source="license",
-            cdm=cdm_used or None,
+            cdm=cdm_used or (str(playback.drm.system) if playback.drm and playback.drm.system else None),
+            key_ivs=key_ivs or None,
+            drm_scheme=drm_scheme,
         )
         if server_recorded_unidl:
+            what_rec = "custom remote DRM" if server_recorded_custom_drm else "remote CDM"
             self.log(
                 f'remote vault "{REMOTE_UNIDL_VAULT_NAME}": '
-                "keys recorded server-side by remote CDM"
+                f"keys recorded server-side by {what_rec}"
             )
         explicit_remote_targets = (
             {str(name).strip().casefold() for name in write_remote}
@@ -2463,9 +2683,38 @@ class Engine:
         if not drm.system:
             declared = getattr(service, "drm_default", lambda: "")()
             chosen = settings.inherited("drm_system", "") if settings is not None else ""
+            preference = drm_registry.get(chosen)
+            if preference is not None and preference.service_managed:
+                chosen = getattr(service, "drm_system", lambda: WIDEVINE)()
             drm.system = str(declared or chosen or WIDEVINE)
 
-        system = drm_registry.require(drm.system)
+        system = drm_registry.get(drm.system)
+        if system is None:
+            system = drm_registry.register_custom_remote(drm.system)
+        if system.service_managed and callable(system.prepare_playback):
+            if (
+                system.id == drm_registry.FAIRPLAY
+                and inventory_tracks is not None
+                and not getattr(playback, "from_export", False)
+                and not drm.context.get("license_track_kids")
+                and not self._fairplay_inventory_kids(playback, inventory_tracks)
+            ):
+                try:
+                    self._populate_fairplay_init_kids(playback, inventory_tracks)
+                except Exception as exc:  # noqa: BLE001 - remote/service owns fallback scan
+                    self.log(f"FairPlay init-data probe skipped ({exc})")
+                if drm.clear:
+                    playback.keys = []
+                    return playback.keys
+            resolved = list(system.prepare_playback(playback, service, inventory_tracks, self.log) or [])
+            if resolved:
+                playback.keys = self._format_keys(service, playback, resolved)
+            shown = list(dict.fromkeys([*(playback.display_keys or ()), *(playback.keys or ())]))
+            for key in shown:
+                self.log(f"key {key}")
+            if not getattr(playback, "from_export", False) and shown:
+                self.store_keys(playback, service, settings)
+            return playback.keys
         if inventory_tracks is not None:
             prepare = getattr(service, "prepare_drm", None)
             if callable(prepare) and (not declared_custom or action == "custom"):
@@ -3017,7 +3266,12 @@ class Engine:
                              stream.extra.get("subtitle_kind") or stream.group_id or "normal") in claimed
                     )
                 ]
-                if len(native) != len(tracks.streams):
+                direct = [s for s in extra if not s.extra.get("service_sidecar")] if getattr(service, "IS_REMOTE", False) else []
+                if direct:
+                    extra = [s for s in extra if s.extra.get("service_sidecar")]
+                    native.extend(direct)
+                    tracks.origins.update({id(s): playback for s in direct})
+                if direct or len(native) != len(tracks.streams):
                     tracks.streams = native
                     if tracks.manifest is not None:
                         tracks.manifest = self.downloader.adopt(tracks.manifest.request, native)
@@ -3037,7 +3291,8 @@ class Engine:
             return self._split_muxed_audio(playback, tracks)
         visible = list(visible)
         visible_ids = {id(stream) for stream in visible}
-        visible.extend(stream for stream in tracks.sidecars if id(stream) not in visible_ids)
+        if not getattr(service, "IS_REMOTE", False):
+            visible.extend(stream for stream in tracks.sidecars if id(stream) not in visible_ids)
         known = {id(stream) for stream in tracks.selectable_streams}
         foreign = [stream for stream in visible if id(stream) not in known]
         if foreign:
@@ -4749,9 +5004,10 @@ class Engine:
             f"subtitle_selection={playback.subtitle_selection or settings.get('subtitle_selection', 'all') or 'all'}"
         )
         note()
-        if playback.keys:
+        printed_keys = inspectable_key_rows(playback)
+        if printed_keys:
             note("keys:")
-            lines += [f"#   {key}" for key in playback.keys]
+            lines += [f"#   {value}" for _label, value in printed_keys]
             note()
         if tracks:
             note(f"tracks: {tracks.summary()}")

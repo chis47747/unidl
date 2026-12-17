@@ -199,8 +199,12 @@ def decrypt_ts(data: bytes, key: bytes, iv: bytes) -> bytes:
                     codecs[track["pid"]] = "h264"
                 elif kind in {0x0F, 0xCF}:
                     codecs[track["pid"]] = "aac"
-                elif kind not in {0x15, 0x06}:
-                    raise ValueError("Unsupported SAMPLE-AES TS codec; expected H.264/AAC")
+                elif kind in {0x81, 0xC1}:
+                    codecs[track["pid"]] = "ac3"
+                elif kind in {0x87, 0xC2}:
+                    codecs[track["pid"]] = "eac3"
+                elif kind not in {0x15, 0x06, 0x86}:
+                    raise ValueError("Unsupported SAMPLE-AES TS codec; expected H.264/AAC/AC-3/E-AC-3")
         if pid not in codecs or offset is None or offset == 188:
             continue
         if begins:
@@ -217,10 +221,15 @@ def decrypt_ts(data: bytes, key: bytes, iv: bytes) -> bytes:
     # then map removed EPBs back to PES boundaries without moving timestamps.
     for pid, groups in samples.items():
         es = b"".join(payload for _, _, payload in groups)
-        if codecs[pid] == "h264":
+        codec = codecs[pid]
+        if codec == "h264":
             clear, removed = _decrypt_h264(es, key, iv)
-        else:
+        elif codec == "aac":
             clear, removed = decrypt_aac(es, key, iv), []
+        elif codec == "ac3":
+            clear, removed = decrypt_ac3(es, key, iv), []
+        else:
+            clear, removed = decrypt_eac3(es, key, iv), []
         cursor = 0
         for packets, prefix, payload in groups:
             begin = cursor - bisect_left(removed, cursor)

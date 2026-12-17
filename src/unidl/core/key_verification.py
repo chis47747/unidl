@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from ..downloader import api
+from ..downloader.cbcs_media.adapters import extract_sample_aes_kid
 from ..downloader.embedding import DownloadCancelled
 from ..downloader.key_probe import KeyProbe, Verdict, key_token, stream_token
 from ..downloader.postprocess import RawKey
@@ -103,11 +104,33 @@ class _LicenseOnlySettings:
         return getattr(self.original, key)
 
 
+def _stream_kids(playback, stream) -> list[str]:
+    kids = api.stream_key_ids(stream)
+    if kids:
+        return kids
+    if str(getattr(getattr(playback, "drm", None), "system", "") or "").lower() != "fairplay":
+        return []
+    return [
+        kid
+        for kid in dict.fromkeys(
+            extract_sample_aes_kid(str(getattr(segment, "key_uri", "") or ""))
+            for segment in (getattr(stream, "segments", ()) or ())
+        )
+        if kid
+    ]
+
+
 def verify_selected_keys(engine, playback, tracks, settings, *, service=None, cancel=None):
     if not enabled(playback, settings) or tracks is None:
         return
     raw = [RawKey(pair[1], pair[0]) for value in playback.keys if (pair := split_pair(value))]
-    token = (tuple((id(stream), stream_token(stream, raw, api.stream_key_ids(stream))) for stream in tracks.selected), key_token(raw))
+    token = (
+        tuple(
+            (id(stream), stream_token(stream, raw, _stream_kids(tracks.origins.get(id(stream), playback), stream)))
+            for stream in tracks.selected
+        ),
+        key_token(raw),
+    )
     if state(playback).token == token:
         return
     probe = KeyProbe(cancel=cancel)
@@ -123,7 +146,7 @@ def verify_selected_keys(engine, playback, tracks, settings, *, service=None, ca
             continue
         origin = tracks.origins.get(id(stream), playback)
         groups = origins.setdefault(id(origin), (origin, {}))[1]
-        for kid in api.stream_key_ids(stream):
+        for kid in _stream_kids(origin, stream):
             if kid == "0" * 32:
                 continue
             representatives = groups.setdefault(kid, {})
@@ -190,7 +213,13 @@ def verify_selected_keys(engine, playback, tracks, settings, *, service=None, ca
             else:
                 pending[kid] = (streams, rejected)
         if pending:
-            if service is None or getattr(service, "_NO_LICENSE_IMPORT", False) or origin.drm is None:
+            if (
+                service is None
+                or getattr(service, "_NO_LICENSE_IMPORT", False)
+                or origin.drm is None
+                or getattr(origin, "from_export", False)
+                or getattr(playback, "from_export", False)
+            ):
                 raise CdmError(tr("key_verify.no_fallback"))
             # A single service-owned licence pass for the failing inventory.
             # It never reuses poisoned vault_keys or another profile's auth.
@@ -216,6 +245,7 @@ def verify_selected_keys(engine, playback, tracks, settings, *, service=None, ca
     # a saved command has no marker and will validate again when executed.
     final_keys = [RawKey(pair[1], pair[0]) for value in playback.keys if (pair := split_pair(value))]
     for stream in tracks.selected:
-        stream.extra["_key_verification_token"] = stream_token(stream, final_keys, api.stream_key_ids(stream))
+        origin = tracks.origins.get(id(stream), playback)
+        stream.extra["_key_verification_token"] = stream_token(stream, final_keys, _stream_kids(origin, stream))
     state(playback).token = (tuple((id(stream), stream.extra["_key_verification_token"]) for stream in tracks.selected), key_token(final_keys))
     state(playback).sample_sizes = dict(getattr(probe, "resource_sizes", {}))

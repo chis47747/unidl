@@ -177,12 +177,18 @@ def _declared(registry) -> dict[str, tuple[Helper, list[str]]]:
 def _drm_items() -> list[Item]:
     items = []
     for system in drm_registry.all_systems():
+        if system.is_custom_remote:
+            detail = "cloud / custom remote DRM (URDP v1)"
+        elif system.service_managed:
+            detail = "service-managed backend"
+        else:
+            detail = f"{system.suffix} devices" if system.available else "library not installed"
         items.append(
             Item(
                 group="drm",
                 label=system.label,
                 ok=system.available,
-                detail=f"{system.suffix} devices" if system.available else "library not installed",
+                detail=detail,
                 hint="" if system.available else system.install_hint,
                 without="cannot be selected as the DRM system",
                 level=GLOBAL,
@@ -234,6 +240,8 @@ def _cdm_items(config) -> list[Item]:
 
     items: list[Item] = []
     for system in drm_registry.all_systems():
+        if not system.requires_device:
+            continue
         count = by_system.get(system.id, 0)
         # A device row is useful once the local library can consume it, or when
         # a remote device is configured.  Otherwise the library row already

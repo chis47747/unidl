@@ -554,7 +554,11 @@ class Service:
         and read before both. It is not narrower than a device named on the
         playback itself, which is a decision about one request.
         """
-        return cdm_choice(self.settings, system or self.drm_system())
+        system = system or self.drm_system()
+        descriptor = drm_registry.get(system)
+        if descriptor is not None and not descriptor.requires_device:
+            return ""
+        return cdm_choice(self.settings, system)
 
     def _auto_match_cdm(self, system: str, requested: str | None) -> bool:
         """Whether an app-wide device may be replaced by a system match.
@@ -572,6 +576,9 @@ class Service:
 
     def _device_for_drm(self, system: str, requested: str | None) -> Path | None:
         """Resolve the local device used by one DRM exchange."""
+        descriptor = drm_registry.get(system)
+        if descriptor is not None and not descriptor.requires_device:
+            return None
         return self.ctx.config.device_for(
             self.ID,
             requested,
@@ -583,6 +590,9 @@ class Service:
     def cdm_name(self, system: str = "") -> str:
         """Short label for the CDM this service will actually use."""
         system = system or self.drm_system()
+        descriptor = drm_registry.get(system)
+        if descriptor is not None and not descriptor.requires_device:
+            return descriptor.label
         requested = self.cdm_choice(system) or None
         remote = self.ctx.config.remote_cdm_for(
             self.ID,
@@ -611,6 +621,9 @@ class Service:
         which callers should read as "no reason to assume a restriction".
         """
         system = system or self.drm_system()
+        descriptor = drm_registry.get(system)
+        if descriptor is not None and not descriptor.requires_device:
+            return ""
         requested = self.cdm_choice(system) or None
         remote = self.ctx.config.remote_cdm_for(
             self.ID, requested, system=system, legacy_ids=self.LEGACY_IDS
@@ -637,6 +650,11 @@ class Service:
 
     def refresh_device(self) -> None:
         """Re-resolve the context's CDM, honouring this service's own choice."""
+        descriptor = drm_registry.get(self.drm_system())
+        if descriptor is not None and not descriptor.requires_device:
+            self.ctx.device_path = None
+            self.ctx.device_name = ""
+            return
         self.ctx.refresh_device(self.cdm_choice())
 
     def drm_system(self) -> str:
@@ -652,8 +670,11 @@ class Service:
         declared = self.drm_default()
         if declared:
             return declared
-        chosen = self.settings.inherited("drm_system", WIDEVINE)
-        return str(chosen or WIDEVINE).lower()
+        chosen = str(self.settings.inherited("drm_system", WIDEVINE) or WIDEVINE).lower()
+        descriptor = drm_registry.get(chosen)
+        if descriptor is not None and descriptor.service_managed and chosen not in self.DRM_SYSTEMS:
+            return self.DRM_SYSTEMS[0] if self.DRM_SYSTEMS else WIDEVINE
+        return chosen
 
     @classmethod
     def drm_default(cls) -> str:
@@ -1479,6 +1500,16 @@ class Service:
             return []
 
         system = drm_registry.require(drm.system or WIDEVINE)
+        if getattr(system, "service_managed", False):
+            return system.get_keys(
+                drm_registry.Exchange(
+                    device=None,
+                    init_data="",
+                    drm=drm,
+                    service=self,
+                    log=log or (lambda _message: None),
+                )
+            )
 
         # What this playback asked for, else what this service's own settings say,
         # else - by passing nothing on - whatever is set app-wide. The service

@@ -221,9 +221,18 @@ def _drm_system_setting(
     PlayReady" and "I generally prefer PlayReady" are different statements and
     the second should not have to be repeated per service.
     """
-    from .drm import all_systems, get
+    from .drm import all_systems, get, register_custom_remote
 
-    systems = [s for s in (get(i) for i in (system_ids or [])) if s] if system_ids else all_systems()
+    if system_ids:
+        systems = []
+        for sid in system_ids:
+            found = get(sid)
+            if found is None and str(sid or "").strip():
+                found = register_custom_remote(str(sid))
+            if found is not None:
+                systems.append(found)
+    else:
+        systems = [s for s in all_systems() if s.requires_device]
     options: list[tuple[Any, str]] = []
     if inheritable:
         options.append(("", "Use the app-wide setting"))
@@ -379,26 +388,51 @@ def _cdm_device_setting(system_id: str, label: str, config: Any) -> Setting:
     )
 
 
+def custom_drm_backend_setting(system_ids: list[str], config: Any = None) -> Setting:
+    """Per-service Custom Remote DRM (URDP v1) server selection."""
+    from .custom_remote_drm import configured_custom_drm_servers
+
+    options: list[tuple[Any, str]] = [
+        ("auto", "Auto (Remote UniDL Cloud / default)"),
+    ]
+    seen: set[str] = {"auto"}
+    for srv in configured_custom_drm_servers(config):
+        if any(srv.supports_system(sid) for sid in system_ids):
+            key = srv.id
+            if key not in seen:
+                seen.add(key)
+                label = f"{srv.name} ({', '.join(srv.systems) or 'all'})"
+                options.append((key, label))
+    sys_names = ", ".join(s.upper() for s in system_ids)
+    return _choice(
+        "custom_drm_backend",
+        "Custom Remote DRM",
+        options,
+        "auto",
+        f"Which URDP v1 server handles {sys_names} for this service. "
+        "Auto uses Remote UniDL Cloud (zero local protocol logic or cert cache); "
+        "self-hosted servers can be added under Remote Resources -> Custom DRMs.",
+    )
+
+
 def cdm_device_settings(system_ids: list[str] | None = None, config: Any = None) -> list[Setting]:
-    """A service's own CDM, one setting per DRM system it can use.
+    """A service's own CDM / Custom Remote DRM settings per declared DRM system."""
+    from .drm import get, register_custom_remote
 
-    One per system rather than one field, because the two are different files
-    holding different provisioning: a ``.prd`` cannot answer a Widevine challenge,
-    so a single field would have to be re-picked every time the DRM choice above
-    it changed - and the point of a per-service setting is that it is set once and
-    left alone. With one each, "this service uses that PlayReady device and that
-    Widevine device" is stated once and both halves stay true.
-
-    A service that declares no systems gets a single system-less field instead:
-    it follows the app-wide DRM choice, so which system its device must serve is
-    not known here.
-    """
-    from .drm import get
-
-    systems = [s for s in (get(i) for i in (system_ids or [])) if s]
+    systems = []
+    for sid in system_ids or []:
+        found = get(sid)
+        if found is None and str(sid or "").strip():
+            found = register_custom_remote(str(sid))
+        if found is not None:
+            systems.append(found)
     if not systems:
         return [_cdm_device_setting("", "CDM device", config)]
-    return [_cdm_device_setting(system.id, f"{system.label} CDM", config) for system in systems]
+    return [
+        _cdm_device_setting(system.id, f"{system.label} CDM", config)
+        for system in systems
+        if system.requires_device
+    ]
 
 
 def live_settings() -> list[Setting]:
@@ -660,7 +694,16 @@ def service_license_settings(config: Any = None, *, custom_license: bool = False
 
 
 #: App-wide settings, editable from the main screen and inside any service.
-BETA_AUTO_RESULT_TYPES = ("services", "exports", "vault", "settings", "justwatch", "catalog", "url")
+BETA_AUTO_RESULT_TYPES = (
+    "services",
+    "remote_services",
+    "exports",
+    "vault",
+    "settings",
+    "justwatch",
+    "catalog",
+    "url",
+)
 
 
 GLOBAL_SETTINGS: list[Setting] = [
@@ -1086,7 +1129,8 @@ GLOBAL_SETTINGS: list[Setting] = [
         "Beta home Auto result types",
         "multi",
         options=[Option(value, label) for value, label in (
-            ("services", "Services"), ("exports", "Export files"),
+            ("services", "Services"), ("remote_services", "Remote services"),
+            ("exports", "Export files"),
             ("vault", "Local vault keys"), ("settings", "Settings"),
             ("justwatch", "JustWatch"), ("catalog", "Search within a service"),
             ("url", "Link matching"),

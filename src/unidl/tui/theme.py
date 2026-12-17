@@ -65,6 +65,7 @@ class Palette:
 
     # Auto search categories: quiet, separate inks, not stream/status colours
     search_services: str
+    search_remote_services: str
     search_exports: str
     search_vault: str
     search_settings: str
@@ -123,6 +124,7 @@ DARK = Palette(
     stereo="#91b9c5",
     original="#8eaaa4",
     search_services="#9baec2",
+    search_remote_services="#b1a6c8",
     search_exports="#b9aa92",
     search_vault="#9ab5a0",
     search_settings="#b4a0bb",
@@ -179,6 +181,7 @@ LIGHT = Palette(
     stereo="#386477",
     original="#42665e",
     search_services="#4a6078",
+    search_remote_services="#665976",
     search_exports="#6b593f",
     search_vault="#4f6651",
     search_settings="#6b5273",
@@ -221,6 +224,7 @@ TOKYO_NIGHT = Palette(
     stereo="#7dcfff",
     original="#73daca",
     search_services="#9baec2",
+    search_remote_services="#b1a6c8",
     search_exports="#b9aa92",
     search_vault="#9ab5a0",
     search_settings="#b4a0bb",
@@ -260,6 +264,7 @@ CATPPUCCIN = Palette(
     stereo="#74c7ec",
     original="#94e2d5",
     search_services="#94b0d6",
+    search_remote_services="#b1a6c8",
     search_exports="#cbb89e",
     search_vault="#9bc4a4",
     search_settings="#bfa6cc",
@@ -299,6 +304,7 @@ NORD = Palette(
     stereo="#8fbcbb",
     original="#8fbcbb",
     search_services="#9bb4ce",
+    search_remote_services="#b1a6c8",
     search_exports="#c5b49b",
     search_vault="#a3be8c",
     search_settings="#b89eb3",
@@ -338,6 +344,7 @@ GRUVBOX = Palette(
     stereo="#83a598",
     original="#8ec07c",
     search_services="#9ab4a7",
+    search_remote_services="#b1a6c8",
     search_exports="#d5b884",
     search_vault="#b8bb6a",
     search_settings="#cfa0ae",
@@ -377,6 +384,7 @@ HIGH_CONTRAST = Palette(
     stereo="#7ae6ff",
     original="#7ef2d4",
     search_services="#9ecaff",
+    search_remote_services="#b1a6c8",
     search_exports="#e6cc9e",
     search_vault="#8ef0a2",
     search_settings="#deb0ff",
@@ -758,6 +766,7 @@ def textual_theme(palette: Palette) -> Theme:
             "stereo": palette.stereo,
             "original": palette.original,
             "search-services": palette.search_services,
+            "search-remote_services": palette.search_remote_services,
             "search-exports": palette.search_exports,
             "search-vault": palette.search_vault,
             "search-settings": palette.search_settings,
@@ -1867,12 +1876,12 @@ AddKeysScreen.narrow #vault-destination-choose { min-width: 6; padding: 0 1; }
     width: 1fr;
     height: 1;
 }
-#service-view {
+#service-view, #service-source-chip, #service-refresh-chip {
     width: auto;
     height: 1;
     padding: 0 1;
 }
-#service-view:hover {
+#service-view:hover, #service-source-chip:hover, #service-refresh-chip:hover {
     background: $highlight;
     color: $foreground;
     text-style: underline;

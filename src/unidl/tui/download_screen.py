@@ -31,6 +31,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
 from ..core.i18n import localize_progress_line, tr
+from ..core.playback import inspectable_key_rows
 from ..core.terminal_cells import cell_width, fit_middle
 from .askhost import AskHost
 from .audio import AudioPreview, AudioPreviewWidget
@@ -1236,8 +1237,8 @@ class DownloadScreen(AskHost):
                     kids = self.controller.engine.downloader.key_ids([stream])
                     if kids:
                         field("KID", ", ".join(kids), palette.warn)
-            for pair in playback.keys:
-                field("KID:KEY", pair, palette.ok)
+            for label, value in inspectable_key_rows(playback):
+                field(label, value, palette.ok)
             if playback.chapters:
                 from ..core.chapters import summary as chapter_summary
                 from ..core.chapters import timestamp as chapter_timestamp

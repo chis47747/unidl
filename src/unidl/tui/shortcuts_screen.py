@@ -131,6 +131,7 @@ def _slash_commands() -> list[tuple[str, str]]:
     return [
         ("/auto", tr("beta.mode.auto")),
         ("/service", tr("beta.mode.services")),
+        ("/remote", tr("beta.mode.remote_services", default="Remote services")),
         ("/justwatch", tr("beta.mode.justwatch")),
         ("/url", tr("beta.mode.url")),
         ("/open", tr("beta.mode.open")),

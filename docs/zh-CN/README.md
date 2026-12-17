@@ -52,6 +52,7 @@
 ## 扩展与贡献
 
 - [编写服务](writing-a-service.md) — 包目录结构、注册、Flow ask、播放、DRM、凭据与测试。
+- [远程服务协议](remote-service-protocol.md) — 自托管服务、客户端权限及 URSP 会话流程。
 - [仅编译服务](compiled-services.md) — 原生扩展清单与 ABI/平台兼容性。
 - [外部工具（Helper）](external-helpers.md) — 外部依赖声明与解析规则。
 - [合作方授权](partner-authorization.md) — 服务间登录交接契约。

@@ -85,6 +85,7 @@ def decrypt_sample_aes_parts(
     *,
     temp_dir: Path | None = None,
     event_callback: Callable[[str], None] | None = None,
+    key_provider: Callable[[SegmentInfo], tuple[bytes, bytes]] | None = None,
 ) -> Path:
     """Decrypt each segment and rebuild a private, clear local playlist.
 
@@ -114,8 +115,15 @@ def decrypt_sample_aes_parts(
         duration = segment.duration
         if duration is None or not math.isfinite(duration) or duration <= 0:
             raise ValueError("SAMPLE-AES segment requires a positive playlist duration")
-        key = _segment_key(segment, keys) if segment.encrypted else None
-        iv = segment.key_iv
+        if segment.encrypted and callable(key_provider):
+            key, iv = key_provider(segment)
+            if not isinstance(key, bytes) or len(key) != 16:
+                raise ValueError("SAMPLE-AES service context returned an invalid AES key")
+            if iv is not None and (not isinstance(iv, bytes) or len(iv) != 16):
+                raise ValueError("SAMPLE-AES service context returned an invalid CBC IV")
+        else:
+            key = _segment_key(segment, keys) if segment.encrypted else None
+            iv = segment.key_iv
         if key and iv is None:
             if segment.index is None or not 0 <= segment.index < 1 << 128:
                 raise ValueError("SAMPLE-AES needs an IV or valid media sequence")
@@ -138,7 +146,8 @@ def decrypt_sample_aes_parts(
     )
     parent.mkdir(parents=True, exist_ok=True)
     if event_callback:
-        event_callback("engine: segment-bound SAMPLE-AES; FFmpeg local remux/validation")
+        label = "session key/IV; " if callable(key_provider) else ""
+        event_callback(f"engine: {label}segment-bound SAMPLE-AES; FFmpeg local remux/validation")
     with tempfile.TemporaryDirectory(prefix="sample-aes-", dir=parent) as directory:
         work = Path(directory)
         # Keep decrypted intermediates private regardless of the process umask.

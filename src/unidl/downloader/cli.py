@@ -159,6 +159,7 @@ from .postprocess import (
     split_fragmented_mp4_init_media,
 )
 from .sample_aes import decrypt_sample_aes_parts, uses_legacy_sample_aes
+from .sample_cbc import decrypt_sample_cbc_fmp4_parts
 from .selection import SelectionOptions, select_streams
 from .subtitles import SubtitleConversionError, convert_subtitle_file
 from .track_resume import TrackCheckpoint, task_cache_lock
@@ -1069,6 +1070,7 @@ def _download_impl(args: argparse.Namespace) -> int:
     with mux_step("prepare", "create task workspace"):
         task_workspace = _task_workspace_root(task_temp_root)
     args._unidown_task_workspace = task_workspace
+    args._unidown_recoverable_output = None
     args._unidown_commit_targets = {}
     args._unidown_sibling_failure = threading.Event()
     staged_output_dir = task_workspace / "tracks"
@@ -2671,7 +2673,17 @@ def _download_selected_stream(
                 headers=headers,
                 workers=effective_workers,
                 retries=args.retries,
-                keep_temp=args.keep_temp or _stream_needs_fragment_parts(stream) or (uses_legacy_sample_aes(stream) and not args.no_decrypt) or (_stream_uses_webm_container(stream) and stream.encrypted and not args.no_decrypt),
+                keep_temp=(
+                    args.keep_temp
+                    or _stream_needs_fragment_parts(stream)
+                    or (uses_legacy_sample_aes(stream) and not args.no_decrypt)
+                    or (
+                        getattr(getattr(args, "hls_decryptor", None), "sample_postprocess_mode", "")
+                        in {"sample_cbc_whole", "sample_material"}
+                        and not args.no_decrypt
+                    )
+                    or (_stream_uses_webm_container(stream) and stream.encrypted and not args.no_decrypt)
+                ),
                 downloader=args.downloader,
                 progress=progress,
                 temp_dir=_task_temp_subdir(args, "vod"),
@@ -2779,6 +2791,59 @@ def _download_selected_stream(
                 cleanup_paths.append(current_path)
             status.update("Downloaded ✓", "Decrypted ✓")
             _log_line(args, f"Decrypted: {current_path}")
+        elif (
+            getattr(getattr(args, "hls_decryptor", None), "sample_postprocess_mode", "")
+            in {"sample_cbc_whole", "sample_material"}
+            and (
+                not callable(getattr(args.hls_decryptor, "handles_stream", None))
+                or args.hls_decryptor.handles_stream(stream, keys)
+            )
+            and stream.encrypted
+            and not args.no_decrypt
+        ):
+            previous_path = current_path
+            decrypt_context = _decrypt_event_context(original_index, stream)
+            decrypt_events, decrypt_event = _new_decrypt_event_recorder(args, decrypt_context)
+            try:
+                with status.spinning("Downloaded ✓", "Decrypting {spinner}"):
+                    key_provider = getattr(args.hls_decryptor, "sample_aes_material", None)
+                    stream_type = "audio" if stream.media_type == "audio" else "video"
+                    decrypter = _decrypter_for_stream(args.decrypter, stream)
+                    if uses_legacy_sample_aes(stream):
+                        current_path = decrypt_sample_aes_parts(
+                            result.parts or ([current_path] if len(stream.segments) == 1 else []),
+                            stream,
+                            keys,
+                            bounded_path(
+                                current_path.with_suffix(f".dec{current_path.suffix}"),
+                                max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT,
+                            ),
+                            temp_dir=_task_temp_subdir(args, "postprocess"),
+                            event_callback=decrypt_event,
+                            key_provider=key_provider,
+                        )
+                    else:
+                        current_path = decrypt_sample_cbc_fmp4_parts(
+                            result.parts or ([current_path] if len(stream.segments) == 1 else []),
+                            stream.segments,
+                            material_provider=key_provider,
+                            stream_type=stream_type,
+                            decrypter=decrypter,
+                            output_path=bounded_path(
+                                current_path.with_suffix(f".dec{current_path.suffix}"),
+                                max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT,
+                            ),
+                            event_callback=decrypt_event,
+                        )
+            except Exception:
+                _flush_track_decrypt_events(status, decrypt_events, emit, colors, decrypt_context)
+                raise
+            _flush_track_decrypt_events(status, decrypt_events, emit, colors, decrypt_context)
+            _cleanup_replaced_intermediate(previous_path, current_path, args, colors)
+            if current_path not in cleanup_paths:
+                cleanup_paths.append(current_path)
+            status.update("Downloaded ✓", "Decrypted ✓")
+            _log_line(args, f"Decrypted: {current_path}")
         elif _stream_needs_external_decryption(stream, hls_crypto) and not args.no_decrypt:
             previous_path = current_path
             decrypt_context = _decrypt_event_context(original_index, stream)
@@ -2788,11 +2853,15 @@ def _download_selected_stream(
                     stream_type = "audio" if stream.media_type == "audio" else "video"
                     decrypter = _decrypter_for_stream(args.decrypter, stream)
                     if uses_legacy_sample_aes(stream):
+                        key_provider = getattr(
+                            getattr(args, "hls_decryptor", None), "sample_aes_material", None
+                        )
                         current_path = decrypt_sample_aes_parts(
                             result.parts or ([current_path] if len(stream.segments) == 1 else []), stream, keys,
                             bounded_path(current_path.with_suffix(f".dec{current_path.suffix}"), max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT),
                             temp_dir=_task_temp_subdir(args, "postprocess"),
                             event_callback=decrypt_event,
+                            key_provider=key_provider,
                         )
                     elif _should_decrypt_fragmented_parts(stream, result) and not (
                         result.sections and (audio_periods or _stream_sections_need_timestamp_restamp(stream))
@@ -3037,6 +3106,11 @@ def _use_hls_section_sources(stream, args, hls_crypto) -> bool:
         or not _stream_uses_fragmented_mp4_sections(stream)
         or _stream_sections_need_whole_file_decryption(stream)
         or uses_legacy_sample_aes(stream)
+        or (
+            getattr(getattr(args, "hls_decryptor", None), "sample_postprocess_mode", "")
+            in {"sample_cbc_whole", "sample_material"}
+            and stream.encrypted
+        )
     ):
         return False
     return _stream_needs_external_decryption(stream, hls_crypto) or (
@@ -3210,6 +3284,12 @@ def _download_parts_needed_for_postprocess(stream, result, hls_crypto, args) -> 
     if getattr(result, "sections", None) and _dash_audio_section_durations(stream):
         return True
     if uses_legacy_sample_aes(stream):
+        return True
+    if (
+        getattr(getattr(args, "hls_decryptor", None), "sample_postprocess_mode", "")
+        in {"sample_cbc_whole", "sample_material"}
+        and stream.encrypted
+    ):
         return True
     if _stream_uses_webm_container(stream) and _stream_needs_external_decryption(stream, hls_crypto):
         return _should_decrypt_webm_parts(stream, result)
@@ -3769,6 +3849,8 @@ def _stream_hls_crypto_can_decrypt(stream, hls_crypto: HlsCrypto | None) -> bool
 
 
 def _stream_needs_external_decryption(stream, hls_crypto: HlsCrypto | None) -> bool:
+    if hls_crypto is not None and _normalized_scheme(hls_crypto.method) in {"FAIRPLAY", "CUSTOM_REMOTE_DRM"}:
+        return False
     if not getattr(stream, "encrypted", False):
         return False
     if is_vgc_stream(stream):
@@ -5816,7 +5898,26 @@ def _record_live_streams(live_streams, all_streams, args, headers, keys, output,
             try:
                 with status.spinning("Recorded ✓", "Decrypting {spinner}"):
                     stream_type = "audio" if result.stream.media_type == "audio" else "video"
-                    if _live_result_needs_fragment_decryption(result):
+                    if uses_legacy_sample_aes(result.stream):
+                        recorded_stream = (
+                            replace(result.stream, segments=list(result.segments))
+                            if result.segments
+                            else result.stream
+                        )
+                        key_provider = getattr(getattr(args, "hls_decryptor", None), "sample_aes_material", None)
+                        current_path = decrypt_sample_aes_parts(
+                            result.parts or ([current_path] if len(recorded_stream.segments) == 1 else []),
+                            recorded_stream,
+                            keys,
+                            bounded_path(
+                                current_path.with_suffix(f".dec{current_path.suffix}"),
+                                max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT,
+                            ),
+                            temp_dir=_task_temp_subdir(args, "postprocess"),
+                            key_provider=key_provider,
+                            event_callback=decrypt_event,
+                        )
+                    elif _live_result_needs_fragment_decryption(result):
                         current_path = decrypt_fragmented_mp4_parts(
                             result.parts or [],
                             result.segments or [],
@@ -8925,7 +9026,10 @@ def _publish_no_replace(source: Path, destination: Path) -> None:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error), dst) from exc
     else:
-        source.unlink()
+        # link() committed a complete file. Cleanup must not turn that
+        # successful publication into an error or cause a duplicate retry.
+        with contextlib.suppress(OSError):
+            source.unlink()
 
 
 @mux_step("commit", "publish staged file")
@@ -9009,11 +9113,15 @@ def _commit_task_outputs(
     }
     moved: dict[str, Path] = {}
 
-    def commit(path: Path) -> Path:
+    def commit(path: Path, *, media: bool = False) -> Path:
         path = Path(path).expanduser()
         key = _path_key(path)
         if key in moved:
             return moved[key]
+        # From here through the commit (including name resolution and cancellation)
+        # this finished media must survive the outer workspace cleanup on failure.
+        if media and _path_is_under(path, workspace):
+            args._unidown_recoverable_output = path
         live_tracks = getattr(args, "_unidown_live_tracks_dir", None)
         if not _path_is_under(path, workspace) and not (
             live_tracks is not None and _path_is_under(path, Path(live_tracks))
@@ -9028,11 +9136,12 @@ def _commit_task_outputs(
         try:
             committed = _move_staged_artifact(path, destination, checkpoint=lambda: _check_embedding_cancelled(args))
         except OSError as exc:
-            raise RuntimeError(f"Could not publish finished file to {destination}: {exc}") from exc
+            raise RuntimeError(f"Could not publish finished file to {destination}: {exc}. Source: {path}") from exc
+        args._unidown_recoverable_output = None
         moved[key] = committed
         return committed
 
-    committed_paths = [commit(Path(path)) for path in protected_paths]
+    committed_paths = [commit(Path(path), media=True) for path in protected_paths]
     committed_metadata = [commit(Path(path)) for path in metadata_paths]
     for track in tracks:
         key = _path_key(Path(track.path))
@@ -9112,6 +9221,12 @@ def _settle_task_workspace(args: argparse.Namespace, *, success: bool) -> None:
         return
     workspace = Path(workspace).expanduser()
     if not workspace.exists():
+        return
+    recovery = getattr(args, "_unidown_recoverable_output", None)
+    if not success and recovery is not None:
+        message = f"Kept finished media after publication failed: {recovery}"
+        print(message, file=sys.stderr)
+        _log_line(args, message)
         return
     if not success and getattr(args, "keep_failed_intermediates", False):
         message = f"Kept failed intermediates: {workspace}"
@@ -9267,9 +9382,11 @@ def _custom_hls_crypto(args: argparse.Namespace) -> HlsCrypto | None:
     key_value = getattr(args, "custom_hls_key", None)
     iv_value = getattr(args, "custom_hls_iv", None)
     decryptor = getattr(args, "hls_decryptor", None)
+    if getattr(decryptor, "defer_to_sample_postprocess", False):
+        decryptor = None
     if not method and not key_value and not iv_value and decryptor is None:
         return None
-    method = method or ("SIGMA" if decryptor is not None else "AES_128")
+    method = method or (getattr(decryptor, "hls_method", "SIGMA") if decryptor is not None else "AES_128")
     key = _decode_custom_bytes(key_value, "custom HLS key") if key_value else None
     iv = _decode_custom_bytes(iv_value, "custom HLS IV") if iv_value else None
     return HlsCrypto(method=method, key=key, iv=iv, decryptor=decryptor)

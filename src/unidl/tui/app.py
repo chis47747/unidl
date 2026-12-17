@@ -32,8 +32,10 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from textual.app import App
@@ -352,6 +354,12 @@ class UnidlApp(App):
         )
         self.vault = KeyVault(self.config.paths.keys_db)
         self.vaults = vaults.build(self.config, local=self.vault)
+        from ..core.devreload import snapshot_remote_client_runtime
+        from ..core.remote_service import RemoteServiceManager
+
+        self.remote_service_manager = RemoteServiceManager(self.config)
+        snapshot_remote_client_runtime()
+        self._remote_services_refreshing = False
         self.local_vault_scan_lock = threading.Lock()
         self.schedule_store = scheduler.ScheduleStore(
             scheduler.schedule_store_path(self.config.paths.home)
@@ -572,6 +580,9 @@ class UnidlApp(App):
         self._recover_stale_schedules()
         if not getattr(self, "is_headless", False):
             self.set_interval(20.0, self._scheduler_tick)
+            self.set_interval(60.0, self._remote_services_tick)
+            if self.remote_service_manager.needs_periodic_refresh():
+                self.trigger_remote_services_refresh(manual=False)
         self.set_interval(0.35, self._sync_mini_dock_and_terminal_progress)
 
     def on_app_focus(self) -> None:
@@ -677,6 +688,207 @@ class UnidlApp(App):
 
         return [service for service in self.services if service.ID in self._home_service_ids]
 
+    @property
+    def remote_services(self) -> list[type[Service]]:
+        """Cached remote URSP v1 service proxy classes (official + custom)."""
+        return list(self.remote_service_manager.classes)
+
+    @property
+    def all_services(self) -> list[type[Service]]:
+        """Combined local + remote services ordered by Remote UniDL conflict priority."""
+        priority = self.config.remote_unidl_config().services_priority
+        if priority == "remote_first":
+            return [*self.remote_services, *self.services]
+        return [*self.services, *self.remote_services]
+
+    def _remote_services_tick(self) -> None:
+        if not self._remote_services_refreshing and self.remote_service_manager.needs_periodic_refresh():
+            self.trigger_remote_services_refresh(manual=False)
+
+    def trigger_remote_services_refresh(
+        self,
+        *,
+        manual: bool = False,
+        on_done: Callable[[Any], None] | None = None,
+        source_key: str | None = None,
+    ) -> bool:
+        """Refresh the selected catalog, or all enabled sources for a global refresh."""
+        if self._remote_services_refreshing:
+            if manual:
+                self.notify(
+                    tr("home.remote.refreshing", default="Already refreshing remote services…"),
+                    timeout=2,
+                )
+            return False
+        self._remote_services_refreshing = True
+        self._notify_home_remote_state()
+
+        reloaded_modules: tuple[str, ...] = ()
+        if manual and not any(
+            getattr(getattr(screen, "service", None), "IS_REMOTE", False)
+            for screen in getattr(self, "screen_stack", ())
+        ):
+            try:
+                from ..core.devreload import reload_remote_client_runtime
+
+                reloaded_modules = reload_remote_client_runtime()
+                if reloaded_modules:
+                    from ..core.remote_service import RemoteServiceManager
+
+                    self.remote_service_manager = RemoteServiceManager(self.config)
+            except Exception as exc:
+                self.notify(
+                    f"Remote client reload skipped: {exc}",
+                    title=tr("home.remote.sync_title", default="Remote Services"),
+                    severity="warning",
+                    timeout=5,
+                )
+
+        def _worker() -> None:
+            try:
+                summary = self.remote_service_manager.refresh_all(periodic=not manual, source_key=source_key)
+            except Exception as exc:
+                from ..core.remote_service import RefreshSummary
+
+                summary = RefreshSummary(
+                    total_services=len(self.remote_service_manager.classes),
+                    errors=[str(exc)],
+                )
+
+            def _finish() -> None:
+                self._remote_services_refreshing = False
+                snap = getattr(summary, "official_snapshot", None)
+                if isinstance(snap, tuple) and len(snap) == 3:
+                    snap_key, _, snap_ts = snap
+                    try:
+                        self.remote_service_manager.persist_official_catalog(
+                            snap_key, revision=(snap_ts, summary.official_base_time),
+                        )
+                    except (OSError, ValueError) as exc:
+                        summary.errors.append(str(exc))
+                self._notify_home_remote_state(rebuild=True)
+                if callable(on_done):
+                    try:
+                        on_done(summary)
+                    except Exception:
+                        pass
+                if manual:
+                    severity = "warning" if summary.errors else "information"
+                    msg = summary.message()
+                    if reloaded_modules:
+                        msg = f"{msg} · reloaded {len(reloaded_modules)} client module(s)"
+                    self.notify(
+                        msg,
+                        title=tr("home.remote.sync_title", default="Remote Services"),
+                        severity=severity,
+                        timeout=4,
+                    )
+                elif summary.added or summary.updated or summary.removed or summary.permission_changed:
+                    self.notify(
+                        summary.message(),
+                        title=tr("home.remote.sync_title", default="Remote Services"),
+                        timeout=4,
+                    )
+
+            try:
+                self.call_from_thread(_finish)
+            except Exception:
+                self._remote_services_refreshing = False
+
+        threading.Thread(target=_worker, name="unidl-remote-svc-sync", daemon=True).start()
+        return True
+
+    def _notify_home_remote_state(self, *, rebuild: bool = False) -> None:
+        for screen in getattr(self, "screen_stack", ()):
+            refresh_remote = getattr(screen, "refresh_remote_services_ui", None)
+            if callable(refresh_remote):
+                try:
+                    refresh_remote(rebuild=rebuild)
+                except Exception:
+                    pass
+
+    def evict_revoked_remote_service(
+        self,
+        service_cls: type[Service],
+        *,
+        reason: str = "",
+        controller: Any | None = None,
+        close_screen: bool = False,
+        evict_from_catalog: bool = True,
+        probe_revision: tuple[int, int] | None = None,
+    ) -> None:
+        """Immediately remove an unauthorized/disabled remote service from cache and UI."""
+        if evict_from_catalog and getattr(service_cls, "IS_REMOTE", False):
+            server = getattr(service_cls, "REMOTE_SERVER_SPEC", None)
+            raw_id = str(getattr(service_cls, "REMOTE_SERVICE_ID", "") or "").strip().lower()
+            if server is not None and raw_id:
+                stale_probe = probe_revision is not None and (
+                    self.remote_service_manager.catalog_revision(server.effective_cache_key) != probe_revision
+                    or not any(cls.REMOTE_SERVER_SPEC == server for cls in self.remote_services)
+                )
+                if stale_probe:
+                    still_in_catalog = any(
+                        cls.REMOTE_SERVER_SPEC == server
+                        and str(getattr(cls, "REMOTE_SERVICE_ID", "") or "").strip().lower() == raw_id
+                        for cls in self.remote_services
+                    )
+                    if still_in_catalog:
+                        return
+                    controller_active = False
+                    if close_screen and controller is not None:
+                        root_screen = getattr(controller, "root", None)
+                        ours = [
+                            s
+                            for s in (
+                                getattr(controller, "delivery", None),
+                                getattr(controller, "flow_screen", None),
+                                root_screen,
+                            )
+                            if s is not None
+                        ]
+                        stack = getattr(self, "screen_stack", ())
+                        controller_active = bool(
+                            (root_screen is not None and getattr(root_screen, "waiting", False))
+                            or any(s in stack for s in ours)
+                        )
+                    if not controller_active:
+                        return
+                else:
+                    try:
+                        manager = self.remote_service_manager
+                        if manager.evict_service(server.effective_cache_key, raw_id) and server.is_official:
+                            manager.persist_official_catalog(server.effective_cache_key)
+                    except (OSError, ValueError):
+                        self.notify("Could not save the remote service catalog", severity="warning")
+                    self._notify_home_remote_state(rebuild=True)
+            else:
+                self._notify_home_remote_state(rebuild=True)
+
+        if close_screen and controller is not None:
+            try:
+                mark_back = getattr(controller, "mark_root_back", None)
+                if callable(mark_back):
+                    mark_back()
+                root_screen = getattr(controller, "root", None)
+                if root_screen is not None and getattr(root_screen, "waiting", False):
+                    go_back = getattr(root_screen, "go_back", None)
+                    if callable(go_back):
+                        go_back()
+                elif callable(getattr(controller, "leave_service", None)):
+                    controller.leave_service()
+            except Exception:
+                pass
+
+        if reason:
+            label_fn = getattr(service_cls, "display_remote_label", None)
+            badge = label_fn() if callable(label_fn) else tr("home.remote.badge", default="Remote")
+            self.notify(
+                reason,
+                title=f"{service_cls.NAME} ({badge})",
+                severity="warning",
+                timeout=10,
+            )
+
     def set_home_services(self, service_ids) -> None:
         """Apply a homepage selection immediately for the current process."""
 
@@ -691,11 +903,12 @@ class UnidlApp(App):
         )
         if not isinstance(raw, list):
             return ()
+        valid_ids = self._registered_service_ids | {svc.ID for svc in self.remote_services}
         seen: set[str] = set()
         result: list[str] = []
         for item in raw:
             sid = str(item or "").strip().lower()
-            if not sid or sid in seen or sid not in self._registered_service_ids:
+            if not sid or sid in seen or sid not in valid_ids:
                 continue
             seen.add(sid)
             result.append(sid)
@@ -704,8 +917,10 @@ class UnidlApp(App):
         return tuple(result)
 
     def recent_services(self) -> list[type[Service]]:
-        """Registered services opened most recently, in MRU order."""
+        """Registered local or remote services opened most recently, in MRU order."""
         by_id = {service.ID: service for service in self.services}
+        for service in self.remote_services:
+            by_id.setdefault(service.ID, service)
         return [by_id[sid] for sid in self.recent_service_ids() if sid in by_id]
 
     def record_recent_service(self, service_cls: type[Service]) -> None:
@@ -714,7 +929,8 @@ class UnidlApp(App):
             return
         self._sync_registry_state()
         sid = str(getattr(service_cls, "ID", "") or "").strip().lower()
-        if not sid or sid not in self._registered_service_ids:
+        is_remote = bool(getattr(service_cls, "IS_REMOTE", False))
+        if not sid or (not is_remote and sid not in self._registered_service_ids):
             return
         existing = list(self.recent_service_ids())
         updated = [sid, *(item for item in existing if item != sid)][:MAX_RECENT_SERVICES]
@@ -862,6 +1078,27 @@ class UnidlApp(App):
             )
             return False
 
+        if getattr(service_cls, "IS_REMOTE", False):
+            # A menu or a search result can outlive the account that created it.
+            current = next((s for s in self.remote_services if s.ID == service_cls.ID), None)
+            if current is None or current.REMOTE_SERVER_SPEC != service_cls.REMOTE_SERVER_SPEC:
+                self._notify_home_remote_state(rebuild=True)
+                self.notify(tr("home.remote.refreshing", default="Refresh remote services"), severity="warning")
+                return False
+            service_cls = current
+            version_checker = getattr(service_cls, "min_client_version_error", None)
+            if callable(version_checker):
+                version_err = version_checker()
+                if version_err:
+                    label_fn = getattr(service_cls, "display_remote_label", None)
+                    badge = label_fn() if callable(label_fn) else tr("home.remote.badge", default="Remote")
+                    self.notify(
+                        version_err,
+                        title=f"{service_cls.NAME} ({badge})",
+                        severity="warning",
+                        timeout=10,
+                    )
+                    return False
         service = self.registry.build(
             service_cls, self.config, self.settings_store, globals_scope=self.globals
         )
@@ -885,6 +1122,58 @@ class UnidlApp(App):
         )
         self.register_session(controller)
         self.record_recent_service(service_cls)
+        if getattr(service_cls, "IS_REMOTE", False):
+            def _on_revoked(_code: str, message: str) -> None:
+                try:
+                    self.call_from_thread(
+                        self.evict_revoked_remote_service,
+                        service_cls,
+                        reason=message,
+                        controller=controller,
+                        close_screen=False,
+                        evict_from_catalog=True,
+                    )
+                except Exception:
+                    pass
+
+            service.ctx.extras["on_remote_access_revoked"] = _on_revoked
+            probe_fn = getattr(self, "_remote_access_probe", None)
+            should_probe = callable(probe_fn) or not bool(getattr(self, "is_headless", False))
+            if should_probe:
+                server_spec = getattr(service_cls, "REMOTE_SERVER_SPEC", None)
+                desc_spec = getattr(service_cls, "REMOTE_DESCRIPTOR", None)
+                if server_spec is not None and desc_spec is not None:
+                    revision = self.remote_service_manager.catalog_revision(server_spec.effective_cache_key)
+
+                    def _probe_worker() -> None:
+                        from ..core.remote_service import verify_remote_service_access
+
+                        runner = probe_fn if callable(probe_fn) else verify_remote_service_access
+                        try:
+                            err = runner(server_spec, desc_spec)
+                        except Exception:
+                            return
+                        if err is None:
+                            return
+                        is_version = getattr(err, "code", "") == "client_version_too_old"
+                        try:
+                            self.call_from_thread(
+                                self.evict_revoked_remote_service,
+                                service_cls,
+                                reason=str(err),
+                                controller=controller,
+                                close_screen=True,
+                                evict_from_catalog=not is_version,
+                                probe_revision=revision,
+                            )
+                        except Exception:
+                            pass
+
+                    threading.Thread(
+                        target=_probe_worker,
+                        name=f"unidl-remote-acl-{service_cls.ID}",
+                        daemon=True,
+                    ).start()
         if replace_screen is not None and self.screen is replace_screen:
             self.pop_screen()
         self.push_screen(controller.start_screen())
@@ -2370,6 +2659,9 @@ class UnidlApp(App):
             self.vaults = vaults.build(self.config, local=self.vault)
         refreshed = global_settings(self.settings_store, config=self.config)
         self.globals.replace_specs(refreshed.specs)
+        self.remote_service_manager.sync_official_cache_from_config()
+        self.remote_service_manager.load_from_cache()
+        self._notify_home_remote_state(rebuild=True)
         self.apply_device_choice()
         self.invalidate_hints()
 
