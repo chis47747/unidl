@@ -34,6 +34,13 @@ def _semantic_shape(stream) -> tuple:
     )
 
 
+def _source_track(original):
+    if original.source_labels is not None:
+        language, role, name = original.source_labels
+        return replace(original, language=language, role=role, name=name, source_labels=None)
+    return original
+
+
 def _same_edition_track(original, fresh) -> int:
     if fresh.is_live or _semantic_shape(original) != _semantic_shape(fresh):
         return -1
@@ -77,8 +84,10 @@ def _candidate_requests(original, renewed: PlaybackSourceRenewal, options):
         reference = source.reference if source.kind is SourceKind.REFERENCE else renewed.base_url
         if not reference or urlsplit(reference).scheme not in {"http", "https"}:
             continue
+        origin = options.base_url or options.input
         headers = dict(renewed.headers) if renewed.headers is not None else redirect_headers(
-            options.base_url or options.input, reference, dict(options.headers),
+            origin, reference, dict(options.headers),
+            crossed_origin=urlsplit(origin).scheme not in {"http", "https"},
         )
         yield replace(
             original,
@@ -113,6 +122,7 @@ def _available_kids(keys: list[str], key_file: str | None, system: str) -> set[s
 
 def _refresh_inventory(backend, plan, originals, last_selected, options, renewed, system, check):
     keys = _replace_keys(list(options.keys), renewed.keys)
+    source_tracks = [_source_track(stream) for stream in originals]
     known = set(api.key_ids(last_selected))
     missing_keys = False
     for request in _candidate_requests(plan.manifest.request, renewed, options):
@@ -121,7 +131,7 @@ def _refresh_inventory(backend, plan, originals, last_selected, options, renewed
         with proxy_scope(request.policy.proxy, request.policy.use_system_proxy):
             try:
                 candidates = backend.streams(backend.parse(request))
-                selected = _match_selected(originals, candidates)
+                selected = _match_selected(source_tracks, candidates)
                 if selected is None:
                     continue
                 selected = [
@@ -138,12 +148,17 @@ def _refresh_inventory(backend, plan, originals, last_selected, options, renewed
             except (OSError, ValueError, RuntimeError, SystemExit):
                 check()
                 continue
-        if any(_same_edition_track(original, fresh) < 0 for original, fresh in zip(originals, selected, strict=True)):
+        if any(_same_edition_track(original, fresh) < 0 for original, fresh in zip(source_tracks, selected, strict=True)):
             continue
         introduced = set(api.key_ids(selected)) - known - {"0" * 32}
         if introduced and not options.no_decrypt and not introduced <= _available_kids(keys, options.key_text_file, system):
             missing_keys = True
             continue
+        for original, fresh in zip(originals, selected, strict=True):
+            fresh.remote_track_id = original.remote_track_id
+            fresh.remote_source_index = original.remote_source_index
+            if labels := original.annotated_labels():
+                fresh.apply_labels(labels)
         chosen = {id(stream) for stream in selected}
         return replace(
             options, input=backend._materialize(request), base_url=request.policy.base_url, headers=headers, keys=keys,

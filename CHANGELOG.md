@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.9.5] - 2026-12-18
+
+### Remote services
+
+- Added permission-gated, client-local secure WebSocket snapshots and sessions, rejecting handshake redirects.
+- Hardened provider HTTP redirects, response-size limits, and byte-range validation, and scoped local probe caches to the playback and profile.
+- Improved remote session cleanup, playback variant validation, and compatibility with servers that reject compressed requests.
+- Displayed server reference numbers in remote service and remote DRM errors to help troubleshoot failures.
+
+### Tracks and downloads
+
+- Preserved distinct tracks until remote annotations are applied, then deduplicated the annotated inventory.
+- Kept corrected track names, languages, and roles across JSON export/import and playback source renewal.
+- Improved local lyric timing and ordering.
+
+### Rust crypto kernel
+
+- Included the unchanged Rust 0.1.1 binaries for macOS, Linux, and Windows on x86-64 and ARM64, with a SHA-256 checksum manifest, in the GitHub Release.
+
 ## [2.9.4] - 2026-12-18
 
 ### Remote services

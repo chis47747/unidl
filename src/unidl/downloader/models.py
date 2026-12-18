@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -96,6 +97,40 @@ class StreamInfo:
     # Internal VOD authorization identity; never read from manifest JSON.
     vod_resume_id: str = ""
     vod_resume_generation: str = ""
+    # Runtime only: remote identity is assigned before filtering, not loaded
+    # from a provider document. Keep the pre-annotation labels for renewal.
+    remote_track_id: str = ""
+    remote_source_index: int | None = None
+    source_labels: tuple[str | None, str | None, str | None] | None = None
+
+    def label_identity(self, *, exact: bool = False) -> str:
+        # Scoped to one source record. Do not export session IDs, auth headers
+        # or signed URLs as part of a label correction.
+        url = self.url or ""
+        parts = (self.media_type, self.id or "", self.group_id or "", url if exact else url.partition("?")[0])
+        return hashlib.sha256(repr(parts).encode()).hexdigest()
+
+    def apply_labels(self, labels: dict[str, Any]) -> None:
+        if self.source_labels is None:
+            self.source_labels = self.language, self.role, self.name
+        for key in ("language", "role", "name"):
+            value = labels.get(key)
+            if isinstance(value, str) and value.strip():
+                setattr(self, key, value.strip())
+        if labels.get("original_language") is True:
+            self.extra["original_language"] = True
+
+    def annotated_labels(self) -> dict[str, Any]:
+        if self.source_labels is None:
+            return {}
+        labels = {
+            key: getattr(self, key)
+            for key, old in zip(("language", "role", "name"), self.source_labels, strict=True)
+            if getattr(self, key) != old
+        }
+        if self.extra.get("original_language") is True:
+            labels["original_language"] = True
+        return labels
 
     @property
     def segments_count(self) -> int:

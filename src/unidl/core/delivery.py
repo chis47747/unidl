@@ -129,6 +129,8 @@ class TrackDescriptor:
     key_ids: tuple[str, ...] = ()
     is_3d: bool = False
     embedded_caption: str = ""
+    # Protocol identity is independent of the local, URL-dependent picker ID.
+    remote_track_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

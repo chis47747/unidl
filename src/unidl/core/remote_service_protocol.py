@@ -31,6 +31,7 @@ from .secureio import atomic_write_text, private_directory
 URSP_PROTOCOL = "ursp/1"
 URSP_VERSION_HEADER = "X-URSP-Version"
 CLIENT_VERSION_HEADER = "X-UniDL-Version"
+REF_HEADER = "X-UniDL-Ref"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB
 MAX_CA_BUNDLE_BYTES = 32 * 1024  # 32 KiB extra TLS CA PEM bundle per fetch
 
@@ -38,7 +39,7 @@ SAFE_SIDECAR_EXTENSIONS = frozenset(
     {".srt", ".vtt", ".ttml", ".dfxp", ".ass", ".ssa", ".jpg", ".jpeg", ".png", ".webp"}
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_SENSITIVE_PERMISSIONS = frozenset({"read_cookies", "cdm", "drm", "tls_ca"})
+_SENSITIVE_PERMISSIONS = frozenset({"read_cookies", "cdm", "drm", "tls_ca", "ws"})
 _VERSION_RE = re.compile(
     r"^[vV]?(\d+(?:\.\d+)*)"
     r"(?:[-._]?(dev|a|alpha|b|beta|rc|post)\.?(\d+)?)?"
@@ -125,6 +126,15 @@ def format_min_client_version_error(
     )
 
 
+def format_message_with_ref(message: str, ref: str = "") -> str:
+    """Append a compact server Reference No. suffix when present and not already shown."""
+    clean_msg = str(message or "").strip()
+    clean_ref = str(ref or "").strip()
+    if not clean_ref or clean_ref in clean_msg:
+        return clean_msg
+    return f"{clean_msg} (ref: {clean_ref})" if clean_msg else f"ref: {clean_ref}"
+
+
 class UrspProtocolError(RuntimeError):
     """Raised when a remote service server returns invalid URSP v1 data or an HTTP error."""
 
@@ -135,11 +145,14 @@ class UrspProtocolError(RuntimeError):
         code: str = "protocol_error",
         status_code: int = 0,
         min_client_version: str = "",
+        ref: str = "",
     ):
-        super().__init__(message)
+        clean_ref = str(ref or "").strip()
+        super().__init__(format_message_with_ref(message, clean_ref))
         self.code = code
         self.status_code = status_code
         self.min_client_version = normalize_version_string(min_client_version)
+        self.ref = clean_ref
 
 
 class UrspSandboxError(UrspProtocolError):
@@ -350,11 +363,19 @@ def make_safe_remote_service_id(server: RemoteServiceServerSpec, remote_service_
 # ------------------------------------------------------------------ sandbox
 
 
-def host_matches_pattern(hostname: str, pattern: str) -> bool:
+def host_matches_pattern(
+    hostname: str, pattern: str, *, allow_public_ip_pattern: bool = False
+) -> bool:
     host = str(hostname or "").strip().lower().rstrip(".")
     pat = str(pattern or "").strip().lower().rstrip(".")
     if not host or not pat:
         return False
+    if allow_public_ip_pattern and pat == "public_ip":
+        try:
+            addr = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        return not is_forbidden_ip(str(addr), allow_fake_ip_tun=False)
     if pat.startswith("*."):
         suffix = pat[2:]
         return bool(suffix) and (host == suffix or host.endswith("." + suffix))
@@ -428,6 +449,40 @@ def validate_fetch_url(
             f"Host '{hostname}' is not in declared allowed_hosts", code="host_not_allowed"
         )
     return target, hostname, port or (443 if scheme == "https" else 80)
+
+
+def validate_ws_url(
+    url: str,
+    allowed_hosts: tuple[str, ...] | list[str],
+) -> tuple[str, str, int]:
+    """Validate a ``wss://`` URL, absence of credentials/control chars, and ``allowed_hosts``."""
+    target = str(url or "").strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+        raise UrspSandboxError("WebSocket URL contains control characters", code="invalid_url")
+    try:
+        parsed = urlparse(target)
+        port = parsed.port
+    except ValueError as exc:
+        raise UrspSandboxError(f"Invalid ws_op URL: {exc}", code="invalid_url") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme != "wss" or not parsed.hostname:
+        raise UrspSandboxError(
+            "Remote service ws_op must use wss://", code="scheme_not_allowed"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise UrspSandboxError(
+            "Embedded credentials in ws_op URL are forbidden", code="invalid_url"
+        )
+    hostname = parsed.hostname.lower().rstrip(".")
+    if not allowed_hosts or not any(
+        host_matches_pattern(hostname, p, allow_public_ip_pattern=True) for p in allowed_hosts
+    ):
+        raise UrspSandboxError(
+            f"WebSocket host '{hostname}' is not in declared allowed_hosts",
+            code="host_not_allowed",
+        )
+    return target, hostname, port or 443
 
 
 def validate_ca_bundle_pem(raw: Any) -> str:

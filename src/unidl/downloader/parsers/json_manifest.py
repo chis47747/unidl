@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -253,6 +254,21 @@ def _parse_source_record(uri, record, headers, probe_direct, fetch_child_playlis
         param_source = base
     if record.get("append_url_params") or cli.should_append_child_url_params(param_source):
         cli._append_input_params(streams, param_source)
+    annotations = record.get("annotations", [])
+    if annotations:
+        # Refreshable signatures may change, but a query can also select a
+        # different rendition. Never fall back to a non-unique path.
+        exact = {row["exact"]: row["labels"] for row in annotations if "exact" in row}
+        fallback = {row["identity"]: row["labels"] for row in annotations}
+        counts = Counter(s.label_identity() for s in streams)
+        repeated = Counter(row["identity"] for row in annotations)
+        for stream in streams:
+            identity = stream.label_identity()
+            labels = exact.get(stream.label_identity(exact=True))
+            if labels is None and counts[identity] == repeated[identity] == 1:
+                labels = fallback[identity]
+            if labels:
+                stream.apply_labels(labels)
     for stream in streams:
         metadata = source_metadata({
             "url": record.get("url") or record.get("base_url") or "",
@@ -298,7 +314,7 @@ def _apply_track_metadata(stream, record):
         stream.is_3d = _bool(record["is_3d"])
     for field in (
         "source_metadata", "subtitle_kind", "subtitle_original",
-        "audio_atmos", "muxed_audio", "is_original", "is_default",
+        "audio_atmos", "muxed_audio", "is_original", "original_language", "is_default",
         "muxed_audio_codec", "muxed_audio_channels", "muxed_audio_bitrate", "audio_language",
         "audio_id", "video_id", "subtitle_id", "group_ids", "audio_ids",
         "default", "autoselect", "channels_raw", "forced", "sdh", "cc",
@@ -586,6 +602,7 @@ def _audio_stream(uri: str, title: dict[str, Any], item: dict[str, Any], title_m
         id=_track_id(item),
         group_id=_str_or_none(item.get("group_id") or item.get("groupId")),
         language=_language(item),
+        name=_str_or_none(item.get("name")),
         role=_audio_role(item),
         bandwidth=_bitrate(item),
         codecs=codec,

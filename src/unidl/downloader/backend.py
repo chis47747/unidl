@@ -43,6 +43,7 @@ from ..core.manifest_sources import (
     source_bundle,
     source_manifest,
     source_metadata,
+    track_annotations,
     validate_bundle,
     with_subtitle_sources,
 )
@@ -252,7 +253,61 @@ class NativeDownloaderBackend:
         request = replace(manifest.request, source=DeliverySource.from_json(document))
         return self.adopt(request, cli._sort_streams(streams))
 
-    def merge(self, manifests: Sequence[ParsedManifest]) -> ParsedManifest:
+    @staticmethod
+    def _distinct_streams(streams, visible_ids: set[int] | None = None) -> list[StreamInfo]:
+        by_fingerprint: dict[tuple[object, ...], StreamInfo] = {}
+        for stream in streams:
+            # A provider commonly signs the same representation with a new
+            # URL for every profile request.  URL (and provider representation
+            # id) therefore cannot identify a track across authorized
+            # profile manifests.  Use the media properties that the picker
+            # actually exposes; retain URL only for records with no useful
+            # properties at all (typically an unusual direct sidecar).
+            media = str(stream.media_type or "").lower()
+            semantic_identity = (
+                media,
+                str(stream.language or ""),
+                str(stream.role or ""),
+                str(stream.resolution or ""),
+                str(stream.codecs or ""),
+                float(stream.frame_rate or 0),
+                str(stream.video_range or ""),
+                stream.is_3d,
+                str(stream.channels or ""),
+                int(stream.bandwidth or 0),
+                str(stream.extension or ""),
+                str(stream.encryption_scheme or ""),
+                bool(stream.encrypted),
+                bool(stream.extra.get("muxed_audio")),
+                tuple(api.stream_key_ids(stream)),
+            )
+            has_semantic_identity = any(
+                value not in {"", 0, ()}
+                for value in semantic_identity[1:]
+            )
+            source_identity = semantic_identity if has_semantic_identity else (
+                "url",
+                str(stream.url or ""),
+                str(stream.id or ""),
+                str(stream.group_id or ""),
+            )
+            fingerprint = (
+                source_identity, (stream.name or "") if media == "audio" or stream.source_labels else "",
+                bool(stream.extra.get("original_language")),
+            )
+            existing = by_fingerprint.get(fingerprint)
+            if existing is None:
+                by_fingerprint[fingerprint] = stream
+                continue
+            if visible_ids is not None and id(stream) in visible_ids and id(existing) not in visible_ids:
+                stream, existing = existing, stream
+                by_fingerprint[fingerprint] = existing
+            existing.extra["source_metadata"] = merge_source_metadata(
+                existing.extra.get("source_metadata"), stream.extra.get("source_metadata"),
+            )
+        return list(by_fingerprint.values())
+
+    def merge(self, manifests: Sequence[ParsedManifest], *, defer_dedup: bool = False) -> ParsedManifest:
         """Merge authorized ladders into one runnable JSON-backed manifest.
 
         Keep the original manifest sources for command replay, while native
@@ -269,60 +324,13 @@ class NativeDownloaderBackend:
                     "parser policy before their tracks can be merged"
                 )
         all_streams: list[StreamInfo] = []
-        by_fingerprint: dict[tuple[object, ...], StreamInfo] = {}
-        seen: set[tuple[object, ...]] = set()
-        for manifest in manifests:
+        for index, manifest in enumerate(manifests):
             for stream in self.streams(manifest):
-                # A provider commonly signs the same representation with a new
-                # URL for every profile request.  URL (and provider representation
-                # id) therefore cannot identify a track across authorized
-                # profile manifests.  Use the media properties that the picker
-                # actually exposes; retain URL only for records with no useful
-                # properties at all (typically an unusual direct sidecar).
-                media = str(stream.media_type or "").lower()
-                semantic_identity = (
-                    media,
-                    str(stream.language or ""),
-                    str(stream.role or ""),
-                    str(stream.resolution or ""),
-                    str(stream.codecs or ""),
-                    float(stream.frame_rate or 0),
-                    str(stream.video_range or ""),
-                    stream.is_3d,
-                    str(stream.channels or ""),
-                    int(stream.bandwidth or 0),
-                    str(stream.extension or ""),
-                    str(stream.encryption_scheme or ""),
-                    bool(stream.encrypted),
-                    bool(stream.extra.get("muxed_audio")),
-                    tuple(api.stream_key_ids(stream)),
-                )
-                has_semantic_identity = any(
-                    value not in {"", 0, ()}
-                    for value in semantic_identity[1:]
-                )
-                source_identity = semantic_identity if has_semantic_identity else (
-                    "url",
-                    str(stream.url or ""),
-                    str(stream.id or ""),
-                    str(stream.group_id or ""),
-                )
-                fingerprint = (
-                    source_identity,
-                )
-                if fingerprint in seen:
-                    existing = by_fingerprint[fingerprint]
-                    existing.extra["source_metadata"] = merge_source_metadata(
-                        existing.extra.get("source_metadata"), stream.extra.get("source_metadata"),
-                    )
-                    continue
-                seen.add(fingerprint)
-                by_fingerprint[fingerprint] = stream
+                if defer_dedup:
+                    stream.remote_source_index = index
                 all_streams.append(stream)
-        if not all_streams:
-            # Keep the source shape valid even when a candidate was an empty
-            # manifest; the caller can report an empty ladder consistently.
-            all_streams = []
+        if not defer_dedup:
+            all_streams = self._distinct_streams(all_streams)
         # Individual profile parsers already return the native order, but
         # concatenating profile ladders would otherwise put profile-B video
         # after profile-A audio/subtitles.  The picker indexes the merged list,
@@ -342,7 +350,7 @@ class NativeDownloaderBackend:
 
         document = source_bundle(
             [self._source_record(manifest.request) for manifest in manifests],
-            tracks=[self._json_track(stream) for stream in all_streams],
+            tracks=[] if defer_dedup else [self._json_track(stream) for stream in all_streams],
         )
 
         request = ParseRequest(
@@ -418,6 +426,25 @@ class NativeDownloaderBackend:
         record["no_probe"] = policy.no_probe
         record["append_url_params"] = policy.append_url_params
         return record
+
+    def finalize_remote_tracks(self, manifest: ParsedManifest, visible_ids: set[int] | None) -> ParsedManifest:
+        """Commit labels after the hook, before deduplication and descriptor creation."""
+        streams = self.streams(manifest)
+        request = manifest.request
+        merged = any(stream.remote_source_index is not None for stream in streams)
+        if not merged:
+            # Keep a standalone manifest refreshable, including live playlists.
+            return self.adopt(request, streams)
+        annotations = track_annotations(streams)
+        streams = self._distinct_streams(streams, visible_ids)
+        if annotations:
+            document = dict(request.source.json_document)
+            document["sources"] = [
+                {**source, "annotations": annotations[index]} if index in annotations else source
+                for index, source in enumerate(document["sources"])
+            ]
+            request = replace(request, source=DeliverySource.from_json(document))
+        return self.adopt(request, streams)
 
     def export_media_manifest(self, manifest: ParsedManifest) -> dict[str, object]:
         """Keep original media playlist/MPD/ISM documents, not parsed segments."""
@@ -666,6 +693,7 @@ class NativeDownloaderBackend:
             "muxed_audio_bitrate",
             "audio_language",
             "is_original",
+            "original_language",
             "is_default",
             "audio_id",
             "video_id",
@@ -1097,6 +1125,7 @@ class NativeDownloaderBackend:
         track_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
         return TrackDescriptor(
             track_id=track_id,
+            remote_track_id=stream.remote_track_id,
             manifest_type=str(stream.manifest_type or ""),
             media_type=str(stream.media_type or "unknown"),
             source_id=str(stream.id or ""),

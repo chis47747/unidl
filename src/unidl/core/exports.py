@@ -55,6 +55,7 @@ from .manifest_sources import (
     source_manifest,
     source_metadata,
     subtitle_source_identity,
+    track_annotations,
     validate_bundle,
     with_subtitle_sources,
 )
@@ -672,7 +673,7 @@ def _master_references(playback: Playback, tracks: Any) -> tuple[str, ...]:
         # Runtime dedup may remove every representation from a variant. Its
         # provenance must survive even when no remaining object points to it.
         origin_count = len({id(origin) for origin in getattr(tracks, "origins", {}).values()})
-        if any(record.get("metadata") for record in records) or len(records) > origin_count:
+        if any(record.get("metadata") or record.get("annotations") for record in records) or len(records) > origin_count:
             return ()
     if playback.split_muxed_audio or any(stream.extra.get("_unidl_demux_media") for stream in tracks.streams):
         return ()  # The source bundle retains the service-opted-in separation policy.
@@ -774,6 +775,18 @@ def entry_for(
                 "base_url": request.policy.base_url or "",
             }])
             manifest_url = ""
+    if (media_manifest is None and tracks is not None and not playback.from_export
+            and not getattr(tracks, "merged_profiles", False)
+            and (labels := track_annotations(tracks.streams).get(0))):
+        record = (
+            {"type": "json", "document": json_manifest}
+            if json_manifest is not None else {"type": "reference", "url": manifest_url}
+        )
+        record["annotations"] = labels
+        if playback.manifest_base_url:
+            record["base_url"] = playback.manifest_base_url
+        json_manifest = source_bundle([record], mode="collection")
+        manifest_url, alternate_manifest_urls, merge_manifests = "", (), False
     if media_manifest is not None:
         # Media mode deliberately replaces the short-lived entry manifest with
         # original media playlist/MPD/ISM text. Keep request headers and

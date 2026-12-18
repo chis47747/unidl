@@ -3128,7 +3128,10 @@ class Engine:
                 service,
             )
 
-        merged = self.downloader.merge(manifests)
+        if getattr(service, "IS_REMOTE", False) and not playback.from_export:
+            merged = self.downloader.merge(manifests, defer_dedup=True)
+        else:
+            merged = self.downloader.merge(manifests)
         streams = self.downloader.streams(merged)
         all_origins: dict[int, Playback] = {}
         for variant, manifest in zip(successful_variants, manifests, strict=True):
@@ -3139,11 +3142,7 @@ class Engine:
             for stream in streams
             if id(stream) in all_origins
         }
-        self.log(
-            f"merged {len(manifests)} authorized manifests into "
-            f"{len(streams)} distinct tracks"
-        )
-        return self._apply_track_filter(
+        tracks = self._apply_track_filter(
             playback,
             TrackSet(
                 streams=streams,
@@ -3153,6 +3152,11 @@ class Engine:
             ),
             service,
         )
+        self.log(
+            f"merged {len(manifests)} authorized manifests into "
+            f"{len(tracks.streams)} distinct tracks"
+        )
+        return tracks
 
     def _parse_imported_manifests(self, playback: Playback, settings: Settings, *, service=None) -> TrackSet:
         """Reopen only the authorized masters recorded by a portable export."""
@@ -3286,7 +3290,7 @@ class Engine:
 
     def _apply_track_filter(self, playback: Playback, tracks: TrackSet, service) -> TrackSet:
         """Add service-owned tracks, then apply an output-only track filter."""
-        if service is None:
+        if service is None or (playback.from_export and getattr(service, "IS_REMOTE", False)):
             return self._split_muxed_audio(playback, tracks)
         augment = getattr(service, "augment_tracks", None)
         if callable(augment):
@@ -3330,6 +3334,19 @@ class Engine:
         if not callable(filter_tracks):
             return self._split_muxed_audio(playback, tracks)
         visible = filter_tracks(playback, tracks, self.log)
+        if getattr(service, "IS_REMOTE", False) and tracks.manifest is not None:
+            previous = {id(stream) for stream in tracks.streams}
+            if visible is not None:
+                visible = list(visible)
+            tracks.manifest = self.downloader.finalize_remote_tracks(
+                tracks.manifest, None if visible is None else {id(stream) for stream in visible},
+            )
+            tracks.streams = self.downloader.streams(tracks.manifest)
+            native_ids = {id(stream) for stream in tracks.streams}
+            tracks.origins = {key: origin for key, origin in tracks.origins.items() if key in native_ids}
+            if visible is not None:
+                removed = previous - native_ids
+                visible = [stream for stream in visible if id(stream) not in removed]
         if visible is None:
             return self._split_muxed_audio(playback, tracks)
         visible = list(visible)

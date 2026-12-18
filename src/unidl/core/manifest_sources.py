@@ -37,6 +37,17 @@ def merge_source_metadata(*inventories) -> list[dict[str, str]]:
     return result
 
 
+def track_annotations(streams) -> dict[int, list[dict[str, Any]]]:
+    """Portable label changes grouped by source, never by playback handle."""
+    annotations: dict[int, list[dict[str, Any]]] = {}
+    for stream in streams:
+        if getattr(stream, "source_labels", None) and (labels := stream.annotated_labels()):
+            annotations.setdefault(stream.remote_source_index or 0, []).append({
+                "identity": stream.label_identity(), "exact": stream.label_identity(exact=True), "labels": labels,
+            })
+    return annotations
+
+
 def subtitle_source_identity(value: Mapping[str, Any]) -> str:
     """Selection/name/provenance do not change the underlying subtitle source."""
     return json.dumps({
@@ -260,6 +271,13 @@ def validate_bundle(document: Mapping[str, Any]) -> None:
                 raise ManifestSourceError("Invalid manifest source parser policy.")
         if "track" in record and not isinstance(record["track"], dict):
             raise ManifestSourceError("Invalid media playlist track metadata.")
+        annotations = record.get("annotations", [])
+        if not isinstance(annotations, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("identity"), str)
+            or ("exact" in row and not isinstance(row["exact"], str))
+            or not isinstance(row.get("labels"), dict) for row in annotations
+        ):
+            raise ManifestSourceError("Invalid manifest track annotations.")
         if "metadata" in record and (
             not isinstance(record["metadata"], dict) or record["metadata"] != source_metadata(record["metadata"])
         ):

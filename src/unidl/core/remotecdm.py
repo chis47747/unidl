@@ -814,13 +814,16 @@ class RemoteCdm:
                 )
             current_url = target
         assert response is not None
+        resp_headers = getattr(response, "headers", None) or {}
+        hdr_ref = str(resp_headers.get("X-UniDL-Ref") or resp_headers.get("x-unidl-ref") or "").strip()
         try:
             payload = response.json()
         except ValueError as exc:
             preview = clean(response.text or "")[:120]
+            ref_suffix = f" (ref: {hdr_ref})" if hdr_ref else ""
             raise CdmError(
                 f"remote CDM {self.config.name}: {path} answered "
-                f"{response.status_code} with something that is not JSON ({preview})"
+                f"{response.status_code} with something that is not JSON ({preview}){ref_suffix}"
             ) from exc
         if not isinstance(payload, dict):
             raise CdmError(f"remote CDM {self.config.name}: {path} answered with a {type(payload).__name__}")
@@ -832,9 +835,11 @@ class RemoteCdm:
                 or payload.get("message")
                 or ""
             ).strip()
+            ref = str(payload.get("ref") or hdr_ref).strip()
+            ref_suffix = f" (ref: {ref})" if ref and ref not in message else ""
             raise CdmError(
                 f"remote CDM {self.config.name}: {path} refused "
-                f"({response.status_code}{f' - {clean(message)}' if message else ''})"
+                f"({response.status_code}{f' - {clean(message)}' if message else ''}){ref_suffix}"
             )
         return payload
 

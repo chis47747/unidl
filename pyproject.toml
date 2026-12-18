@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "unidl"
-version = "2.9.4"
+version = "2.9.5"
 description = "Integrated TUI for browsing streaming services and downloading selected media."
 readme = "README.md"
 license = "MIT"
@@ -50,6 +50,8 @@ dependencies = [
     "arabic-reshaper>=3.0",
     # Apple TV catalogue and sign-in pages are parsed during service loading.
     "beautifulsoup4>=4.12",
+    # Remote services may use bounded client-local wss:// snapshots and sockets.
+    "websockets>=15",
 ]
 
 [project.urls]

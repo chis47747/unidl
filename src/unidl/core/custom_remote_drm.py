@@ -31,10 +31,24 @@ _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 class CustomRemoteDrmError(CdmError):
     """Raised when a URDP v1 Custom Remote DRM server request fails."""
 
-    def __init__(self, message: str, *, code: str = "drm_error", status_code: int = 0):
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "drm_error",
+        status_code: int = 0,
+        ref: str = "",
+    ):
+        clean_ref = str(ref or "").strip()
+        full_msg = (
+            f"{message} (ref: {clean_ref})"
+            if clean_ref and clean_ref not in str(message or "")
+            else message
+        )
+        super().__init__(full_msg)
         self.code = code
         self.status_code = int(status_code)
+        self.ref = clean_ref
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +302,8 @@ class CustomRemoteDrmClient:
                 code="redirect_refused",
                 status_code=resp.status_code,
             )
+        resp_headers = getattr(resp, "headers", None) or {}
+        hdr_ref = str(resp_headers.get("X-UniDL-Ref") or resp_headers.get("x-unidl-ref") or "").strip()
         try:
             data = resp.json()
         except ValueError as exc:
@@ -295,18 +311,21 @@ class CustomRemoteDrmClient:
                 f"Custom Remote DRM server '{self.spec.name}' returned non-JSON ({resp.status_code})",
                 code="invalid_response",
                 status_code=resp.status_code,
+                ref=hdr_ref,
             ) from exc
         if resp.status_code >= 400:
             err = data.get("error") if isinstance(data, dict) else None
             if isinstance(err, dict):
                 code = str(err.get("code") or "drm_error")
                 msg = str(err.get("message") or f"HTTP {resp.status_code}")
+                ref = str(err.get("ref") or data.get("ref") or hdr_ref).strip()
             else:
                 code = "drm_error"
                 msg = str(
                     (data.get("detail") or data.get("message")) if isinstance(data, dict) else data
                 ) or f"HTTP {resp.status_code}"
-            raise CustomRemoteDrmError(msg, code=code, status_code=resp.status_code)
+                ref = str((data.get("ref") if isinstance(data, dict) else "") or hdr_ref).strip()
+            raise CustomRemoteDrmError(msg, code=code, status_code=resp.status_code, ref=ref)
         return data if isinstance(data, dict) else {}
 
     def list_systems(self) -> list[CustomDrmSystemInfo]:
