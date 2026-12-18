@@ -504,6 +504,7 @@ def _stream_from_variant(
         "key_ids": _key_ids_from_summary_or_session(summary, session_key),
         "audio_atmos": 1 if media_type == "audio" and _hls_audio_is_atmos(attrs, child_url, None) else None,
         "channels_raw": attrs.get("CHANNELS"),
+        "allowed_cpc": attrs.get("ALLOWED-CPC"),
     }
     if parent_vars:
         extra["_hls_parent_variables"] = dict(parent_vars)

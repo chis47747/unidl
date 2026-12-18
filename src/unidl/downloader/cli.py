@@ -68,6 +68,7 @@ from .downloader import (
     DownloadResult,
     HlsCrypto,
     ProgressUpdate,
+    _default_extension,
     _default_tmp_root,
     _output_path,
     _resume_url_key,
@@ -163,7 +164,7 @@ from .sample_cbc import decrypt_sample_cbc_fmp4_parts
 from .selection import SelectionOptions, select_streams
 from .subtitles import SubtitleConversionError, convert_subtitle_file
 from .track_resume import TrackCheckpoint, task_cache_lock
-from .transport_cipher import decrypt_transport_cipher_file, transport_cipher_context
+from .transport_cipher import transport_cipher_context
 from .utils import (
     WINDOWS_INTERMEDIATE_PATH_LIMIT,
     bounded_child_path,
@@ -2289,6 +2290,9 @@ def _completed_track_cache_identity(stream, filename: str | None, args: argparse
         **({"preserve_captions": True} if stream.extra.get(_PRESERVE_CAPTIONS) else {}),
         **({"muxed_source": stream.extra["_unidl_muxed_source"],
             "demux_media": stream.extra["_unidl_demux_media"]} if is_demux_stream(stream) else {}),
+        # download_stream finishes whole-file transport processing before
+        # "downloaded". Its resume key includes the transport fingerprint;
+        # no later phase may reapply the transform to a restored file.
         "stream_key": _stream_resume_key(stream),
         **({"vod_key_signature": vod_key_signature} if vod_key_signature is not None else {}),
         "track_shape": {
@@ -2548,18 +2552,6 @@ def _download_selected_stream(
     if cached is not None:
         cached_path = cached.path
         cleanup_paths = list(cached.cleanup_paths)
-        tcipher = transport_cipher_context(stream)
-        if tcipher and not checkpoint.reached("ready") and not args.no_decrypt and not tcipher.get("decrypted"):
-            with status.spinning("Cached ✓", "Decrypting transport stream {spinner}"):
-                cached_path = decrypt_transport_cipher_file(
-                    cached_path,
-                    str(tcipher["key"]),
-                    str(tcipher["iv"]),
-                    cipher=str(tcipher["cipher"]),
-                    codec=str(tcipher.get("codec") or ""),
-                )
-            tcipher["decrypted"] = True
-            status.update("Cached ✓", "Decrypted ✓")
         audio_result = postprocess_audio_vivid(
             cached_path,
             stream,
@@ -2740,20 +2732,6 @@ def _download_selected_stream(
         audio_periods = None if args.no_decrypt else _dash_audio_section_durations(stream)
         if audio_periods and len(result.sections or []) != len(audio_periods):
             raise RuntimeError("DASH audio period windows do not match the downloaded sections.")
-        tcipher = transport_cipher_context(stream)
-        if tcipher and not args.no_decrypt and not tcipher.get("decrypted"):
-            with status.spinning("Downloaded ✓", "Decrypting transport stream {spinner}"):
-                current_path = decrypt_transport_cipher_file(
-                    current_path,
-                    str(tcipher["key"]),
-                    str(tcipher["iv"]),
-                    cipher=str(tcipher["cipher"]),
-                    codec=str(tcipher.get("codec") or ""),
-                )
-            tcipher["decrypted"] = True
-            status.set_path(current_path)
-            status.update("Downloaded ✓", "Transport clear ✓")
-            _log_line(args, f"Stream transport decrypted ({tcipher['cipher']})")
         if _is_sabr_stream(stream):
             _apply_sniffed_sabr_container_from_path(stream, current_path)
         status.set_path(current_path)
@@ -9926,19 +9904,7 @@ def _render_save_pattern(pattern: str, save_name: str | None, stream, offset: in
 
 
 def _default_extension_for_pattern(stream) -> str:
-    extension = (stream.extension or "").lower()
-    if extension == "bbts":
-        return "ts"
-    if extension in {"ts", "mp3", "flac", "m4a", "mp4", "vtt", "srt", "ass", "ssa", "ttml", "aac", "ac3", "eac3", "webm"}:
-        return extension
-    if stream.media_type in {"subtitle", "subtitles", "text"}:
-        codec = (stream.codecs or "").lower()
-        if codec in {"ass", "ssa"}:
-            return codec
-        if extension in {"m4s", "m4v", "mov"} and any(token in codec for token in ("wvtt", "stpp", "ttml")):
-            return "mp4"
-        return "vtt" if extension == "webvtt" else "ttml"
-    return "mp4"
+    return _default_extension(stream)
 
 
 def _safe_output_name(value: str) -> str:

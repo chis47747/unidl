@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.9.4] - 2026-12-18
+
+### Remote services
+
+- Added playback variants, track annotations, and JSON source renewal that checks the asset identity.
+- Added local fetching for lyrics, DRM service certificates, and encrypted-track initialization data, including SABR and direct-media FairPlay.
+- Kept credentials on the original host when local media probes followed redirects.
+- Applied service-declared license scopes without changing the selected download tracks.
+- Compressed large protocol requests, with a fallback for servers that don't accept gzip, and improved session cleanup.
+- Isolated locally stored settings and cookies by custom server and account. Preserved the last usable cloud catalogue when a refresh returned invalid entries.
+
+### Downloads
+
+- Fixed encrypted download resume so that restored files aren't transformed twice and changes to encryption parameters invalidate cached data.
+- Preserved the original file when transport decryption didn't produce recognizable media, and made EC-3 extension handling consistent.
+
+### Rust crypto kernel
+
+- Included the unchanged Rust 0.1.1 binaries for macOS, Linux, and Windows on x86-64 and ARM64, with a SHA-256 checksum manifest, in the GitHub Release.
+
 ## [2.9.3] - 2026-12-18
 
 ### Remote services

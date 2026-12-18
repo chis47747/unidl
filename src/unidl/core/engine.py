@@ -28,7 +28,7 @@ import requests
 
 from unidl.downloader import NativeDownloaderBackend, NativeManifestError, api
 from unidl.downloader.captions import CAPTION_PROGRESS, CAPTION_WAITING
-from unidl.downloader.models import StreamInfo
+from unidl.downloader.models import SegmentInfo, StreamInfo
 from unidl.downloader.mux_audio import normalize_default_audio, resolve_default_audio
 from unidl.downloader.mux_subtitle import (
     normalize_default_subtitle,
@@ -918,7 +918,34 @@ class Engine:
         for stream in tracks.streams:
             if not stream.encrypted:
                 continue
-            for segment in stream.segments:
+            if stream.manifest_type == "sabr":
+                from ..downloader.embedding import proxy_scope
+                from ..downloader.sabr_ump import probe_sabr_ump_key_bytes
+
+                with proxy_scope(playback.proxy):
+                    data = probe_sabr_ump_key_bytes(
+                        stream, headers=dict(playback.headers), max_bytes=maximum_size,
+                    )
+                if data:
+                    payloads.append(data)
+                    if not collect_all:
+                        return payloads
+                continue
+            segments = list(stream.segments)
+            if not any(segment.index == -1 for segment in segments):
+                raw = (stream.extra or {}).get("raw") or {}
+                declared = raw.get("init_range") or raw.get("initRange") or {}
+                if isinstance(declared, Mapping):
+                    try:
+                        start, end = int(declared["start"]), int(declared["end"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                    else:
+                        if 0 <= start <= end and stream.url:
+                            segments.insert(0, SegmentInfo(
+                                url=stream.url, index=-1, byte_range=(start, end),
+                            ))
+            for segment in segments:
                 if segment.index != -1:
                     continue
                 byte_range = tuple(segment.byte_range) if segment.byte_range else None
@@ -1444,7 +1471,10 @@ class Engine:
             return existing
         if system is None or system.extract is None:
             return existing
-        if not playback.inline_manifest and not playback.manifest_url:
+        if (
+            not playback.inline_manifest and not playback.manifest_url
+            and playback.json_manifest is None
+        ):
             return None
         if hls_source:
             # HLS does carry init data, in an EXT-X-KEY/EXT-X-SESSION-KEY attribute
@@ -1462,7 +1492,10 @@ class Engine:
             else "Fetching manifest for DRM init data"
         )
         try:
-            manifest = self.fetch_manifest(playback) or b""
+            manifest = (
+                b"" if playback.json_manifest is not None
+                else self.fetch_manifest(playback) or b""
+            )
         except requests.RequestException as exc:
             raise CdmError(f"Could not fetch manifest: {exc}") from exc
 
@@ -2524,6 +2557,16 @@ class Engine:
             if license_tracks is not None
             else self.license_inventory(tracks)
         )
+        license_media = set(
+            (playback.drm.context.get("license_media_types") or ())
+            if playback.drm is not None else ()
+        )
+        if inventory_tracks is not None and license_media:
+            inventory_tracks = replace(
+                inventory_tracks,
+                streams=[s for s in inventory_tracks.streams if s.media_type in license_media],
+                selected=[s for s in inventory_tracks.selected if s.media_type in license_media],
+            )
         if playback.keys:
             # Nothing to ask for. A playback that arrives with keys is a service
             # that fetched them itself or an import replaying a file. Check those

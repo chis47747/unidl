@@ -13,6 +13,7 @@ Implements the **Cloud Brain, Client Network** contract from
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import logging
@@ -33,6 +34,7 @@ from urllib.parse import quote, urlparse
 import requests
 from requests.adapters import HTTPAdapter
 
+from ..downloader.http_client import redirect_headers, same_origin
 from ..downloader.models import SegmentInfo, StreamInfo
 from . import remotecdm as remote_cdm_mod
 from .attachments import Attachment
@@ -47,7 +49,7 @@ from .custom_remote_drm import (
     normalize_custom_drm_materials,
     resolve_custom_drm_server,
 )
-from .delivery import LiveSourceExpired, PlaybackSourceRenewal, VodSourceExpired
+from .delivery import DeliverySource, LiveSourceExpired, PlaybackSourceRenewal, VodSourceExpired
 from .drm import register_custom_remote
 from .flow import (
     SCOPE_FLOW,
@@ -58,7 +60,7 @@ from .flow import (
     FlowContext,
 )
 from .i18n import get_translator, phrase, tr
-from .lyrics import Lyrics
+from .lyrics import LyricLine, Lyrics, parse_ttml
 from .network import NetworkSession, _build_base_ssl_context, _wrap_adapter_with_ssl_context
 from .playback import DrmInfo, ExternalTrack, Playback, SubtitleReference
 from .qr import QrPresentation
@@ -375,10 +377,280 @@ def _migrate_ursp_token_dir(legacy_dir: Path, target_dir: Path) -> None:
             pass
 
 
+def _setting_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().casefold()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+def _walk_json_path(obj: Any, path: Any) -> Any:
+    cur = obj
+    if not isinstance(path, (list, tuple)):
+        return None
+    for step in path:
+        if isinstance(step, int) and isinstance(cur, list):
+            if -len(cur) <= step < len(cur):
+                cur = cur[step]
+            else:
+                return None
+        elif isinstance(step, str) and isinstance(cur, Mapping):
+            if step in cur:
+                cur = cur[step]
+            else:
+                return None
+        else:
+            return None
+    return cur
+
+
+_LRC_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
+
+
+def _parse_lrc_text(text: str, *, language: str = "", lyrics_id: str = "") -> Lyrics | None:
+    lines: list[LyricLine] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        matches = list(_LRC_TS_RE.finditer(line))
+        if not matches:
+            if line.startswith("[") and line.endswith("]"):
+                continue
+            lines.append(LyricLine(text=line))
+            continue
+        lyric_text = _LRC_TS_RE.sub("", line).strip()
+        if not lyric_text:
+            continue
+        for match in matches:
+            mins = int(match.group(1))
+            secs = int(match.group(2))
+            frac = match.group(3) or ""
+            ms = int(frac.ljust(3, "0")[:3]) if frac else 0
+            lines.append(LyricLine(text=lyric_text, start_ms=(mins * 60 + secs) * 1000 + ms))
+    if not lines:
+        return None
+    lines.sort(key=lambda item: (item.start_ms is None, item.start_ms or 0))
+    return Lyrics(
+        id=str(lyrics_id or ""),
+        source_type="lyrics",
+        language=str(language or ""),
+        timing="line" if any(item.start_ms is not None for item in lines) else "static",
+        lines=tuple(lines),
+    )
+
+
+def _find_nested_items_container(obj: Any, container_key: str, items_key: str) -> Mapping[str, Any] | None:
+    stack: list[Any] = [obj]
+    seen = 0
+    while stack and seen < 4096:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, Mapping):
+            sub = cur.get(container_key)
+            if isinstance(sub, Mapping) and isinstance(sub.get(items_key), list):
+                return cur
+            for val in cur.values():
+                if isinstance(val, (Mapping, list)):
+                    stack.append(val)
+        elif isinstance(cur, list):
+            for val in cur:
+                if isinstance(val, (Mapping, list)):
+                    stack.append(val)
+    return None
+
+
+def _parse_json_lines_lyrics(payload: Any, spec: Mapping[str, Any]) -> Lyrics | None:
+    container: Mapping[str, Any] | None = None
+    raw_lines: Any = None
+    nested = spec.get("find_container_with_items")
+    if isinstance(nested, list) and len(nested) == 2:
+        container = _find_nested_items_container(payload, str(nested[0]), str(nested[1]))
+        if container is not None:
+            raw_lines = container.get(str(nested[0]), {}).get(str(nested[1]))
+    if raw_lines is None:
+        paths = spec.get("lines_paths")
+        if isinstance(paths, list):
+            for path in paths:
+                candidate = _walk_json_path(payload, path)
+                if isinstance(candidate, list) and candidate:
+                    raw_lines = candidate
+                    break
+    if raw_lines is None and isinstance(spec.get("lines_path"), list):
+        candidate = _walk_json_path(payload, spec["lines_path"])
+        if isinstance(candidate, list):
+            raw_lines = candidate
+    if not isinstance(raw_lines, list) or not raw_lines:
+        return None
+
+    text_key = str(spec.get("text_key") or "words")
+    start_key = str(spec.get("start_ms_key") or "startTimeMs")
+    end_key = str(spec.get("end_ms_key") or "endTimeMs")
+    start_path = spec.get("start_ms_path") if isinstance(spec.get("start_ms_path"), list) else None
+    end_path = spec.get("end_ms_path") if isinstance(spec.get("end_ms_path"), list) else None
+    infer_end_ms = bool(spec.get("infer_end_ms", False))
+
+    sync_val = ""
+    if container is not None and spec.get("sync_type_key"):
+        sync_val = str(container.get(str(spec["sync_type_key"])) or "").strip().upper()
+    elif isinstance(spec.get("sync_type_path"), list):
+        sync_val = str(_walk_json_path(payload, spec["sync_type_path"]) or "").strip().upper()
+    lang_val = str(spec.get("language") or "")
+    if not lang_val and isinstance(spec.get("language_path"), list):
+        lang_val = str(_walk_json_path(payload, spec["language_path"]) or "").strip()
+
+    parsed_lines: list[dict[str, Any]] = []
+    for row in raw_lines:
+        if not isinstance(row, Mapping):
+            continue
+        text = str(row.get(text_key) or "").strip()
+        if not text:
+            continue
+        start_ms: int | None = None
+        end_ms: int | None = None
+        if sync_val != "UNSYNCED":
+            raw_start = _walk_json_path(row, start_path) if start_path else row.get(start_key)
+            if raw_start not in (None, ""):
+                try:
+                    start_ms = max(0, int(float(raw_start)))
+                except (TypeError, ValueError):
+                    start_ms = None
+            raw_end = _walk_json_path(row, end_path) if end_path else row.get(end_key)
+            if raw_end not in (None, ""):
+                try:
+                    val = int(float(raw_end))
+                    if val > 0:
+                        end_ms = val
+                except (TypeError, ValueError):
+                    end_ms = None
+        parsed_lines.append({"text": text, "start_ms": start_ms, "end_ms": end_ms})
+    if not parsed_lines:
+        return None
+    if infer_end_ms:
+        for idx in range(len(parsed_lines) - 1):
+            if parsed_lines[idx]["end_ms"] is None and parsed_lines[idx + 1]["start_ms"] is not None:
+                parsed_lines[idx]["end_ms"] = parsed_lines[idx + 1]["start_ms"]
+    has_timing = any(item["start_ms"] is not None for item in parsed_lines)
+    return Lyrics.from_document(
+        {
+            "id": str(spec.get("id") or ""),
+            "source_type": str(spec.get("source_type") or "lyrics"),
+            "language": lang_val,
+            "timing": "line" if has_timing else "static",
+            "lines": parsed_lines,
+        }
+    )
+
+
+def _parse_hls_attr_list(raw: str) -> dict[str, str]:
+    """Minimal RFC 8216 attribute-list parser for local HLS probe metadata."""
+    out: dict[str, str] = {}
+    i = 0
+    n = len(raw)
+    while i < n:
+        while i < n and raw[i] in " ,\t":
+            i += 1
+        eq = raw.find("=", i)
+        if eq < 0:
+            break
+        key = raw[i:eq].strip().upper()
+        i = eq + 1
+        if i < n and raw[i] == '"':
+            i += 1
+            start = i
+            while i < n and raw[i] != '"':
+                i += 1
+            val = raw[start:i]
+            i += 1
+        else:
+            start = i
+            while i < n and raw[i] != ",":
+                i += 1
+            val = raw[start:i].strip()
+        if key:
+            out[key] = val
+    return out
+
+
+def _parse_hls_media_probe(text: str, base_url: str) -> dict[str, Any]:
+    """Extract standard RFC 8216 #EXT-X-KEY / #EXT-X-MAP metadata locally."""
+    from urllib.parse import urljoin
+
+    key_uris: list[str] = []
+    hls_keys: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
+    methods: list[str] = []
+    init_url = ""
+    init_byte_range: list[int] | None = None
+    is_legacy_sample_aes = False
+
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith(("#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")):
+            attrs = _parse_hls_attr_list(line.split(":", 1)[1])
+            method = str(attrs.get("METHOD") or "").strip().upper()
+            uri = str(attrs.get("URI") or "").strip()
+            keyformat = str(attrs.get("KEYFORMAT") or "").strip()
+            key_id = str(attrs.get("KEYID") or "").strip()
+            if method and method != "NONE":
+                if method not in methods:
+                    methods.append(method)
+                if method in {"SAMPLE-AES", "SAMPLE_AES"}:
+                    is_legacy_sample_aes = True
+            if uri:
+                if uri not in key_uris and len(key_uris) < 16:
+                    key_uris.append(uri)
+                sig = (uri, method, keyformat.lower(), key_id.lower())
+                if sig not in seen_keys and len(hls_keys) < 16:
+                    seen_keys.add(sig)
+                    hls_keys.append(
+                        {
+                            "uri": uri,
+                            "method": method,
+                            "keyformat": keyformat,
+                            "key_id": key_id,
+                        }
+                    )
+        elif line.startswith("#EXT-X-MAP:") and not init_url:
+            attrs = _parse_hls_attr_list(line.split(":", 1)[1])
+            map_uri = str(attrs.get("URI") or "").strip()
+            if map_uri:
+                init_url = urljoin(base_url, map_uri)
+                br = str(attrs.get("BYTERANGE") or "").strip()
+                if br:
+                    if "@" in br:
+                        length_s, offset_s = br.split("@", 1)
+                    else:
+                        length_s, offset_s = br, "0"
+                    try:
+                        length_i = int(length_s)
+                        offset_i = int(offset_s)
+                        if length_i > 0 and offset_i >= 0:
+                            init_byte_range = [offset_i, offset_i + length_i - 1]
+                    except ValueError:
+                        pass
+
+    return {
+        "key_uris": key_uris,
+        "hls_keys": hls_keys,
+        "encryption": methods[0] if methods else "",
+        "init_url": init_url,
+        "init_byte_range": init_byte_range,
+        "is_legacy_sample_aes": is_legacy_sample_aes,
+    }
+
+
 def _ursp_headers(token: str) -> dict[str, str]:
     client_ver = current_client_version()
     headers = {
         "Accept": "application/json",
+        "Accept-Encoding": "gzip, deflate",
         "Content-Type": "application/json",
         "User-Agent": f"unidl/{client_ver}" if client_ver else "unidl",
         URSP_VERSION_HEADER: "1",
@@ -501,20 +773,52 @@ class RemoteServiceSessionClient:
         self._cdm_handles: dict[str, _LocalCdmHandle] = {}
         self._drm_clients: dict[str, CustomRemoteDrmClient] = {}
         self._sidecars: dict[str, ExternalTrack] = {}
+        self._pending_cleanups: dict[str, dict[str, Any]] = {}
+        self._gzip_requests: bool = True
+        self._service_cert_cache: dict[str, bytes] = {}
+        self._init_probe_cache: dict[tuple[str, tuple[int, int] | None], dict[str, Any]] = {}
+        self._playlist_probe_cache: dict[str, dict[str, Any]] = {}
         self.playback_handles: dict[int, str] = {}
 
     def _call_control(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        headers = _ursp_headers(self.server.token)
+        req_kwargs: dict[str, Any] = {
+            "timeout": max(5.0, float(self.server.timeout)),
+            "allow_redirects": False,
+        }
+        sent_gzip = False
+        if body is not None:
+            raw_json = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            if self._gzip_requests and len(raw_json) >= 1024:
+                compressed = gzip.compress(raw_json, compresslevel=6)
+                if len(compressed) + 32 < len(raw_json):
+                    headers["Content-Encoding"] = "gzip"
+                    req_kwargs["data"] = compressed
+                    sent_gzip = True
+            if not sent_gzip:
+                req_kwargs["json"] = body
+
         try:
             resp = self._control.request(
                 method,
                 f"{self.base_url}{path}",
-                headers=_ursp_headers(self.server.token),
-                json=body,
-                timeout=max(5.0, float(self.server.timeout)),
-                allow_redirects=False,
+                headers=headers,
+                **req_kwargs,
             )
+            if sent_gzip and resp.status_code in {400, 415}:
+                # Graceful fallback for third-party URSP servers without gzip request decoding
+                self._gzip_requests = False
+                retry_headers = _ursp_headers(self.server.token)
+                resp = self._control.request(
+                    method,
+                    f"{self.base_url}{path}",
+                    headers=retry_headers,
+                    json=body,
+                    timeout=max(5.0, float(self.server.timeout)),
+                    allow_redirects=False,
+                )
         except requests.RequestException as exc:
             raise UrspProtocolError(
                 f"Remote service server unreachable: {exc}", code="offline"
@@ -594,8 +898,26 @@ class RemoteServiceSessionClient:
                         custom_drm_overrides.append(low)
         client_caps: dict[str, Any] = {
             "http_batch": True,
+            "http_body_mode": True,
+            "request_gzip": True,
             "cdm_op": True,
             "drm_op": True,
+            "cleanup_op": True,
+            "manifest_variants": True,
+            "track_annotations": True,
+            "prepare_drm_probe": True,
+            "json_source_renewal": True,
+            "local_lyrics_source": True,
+            "local_service_cert": True,
+            "output_preferences": {
+                "embed_lyrics": _setting_bool(self.service.settings.get("embed_lyrics"), True),
+                "download_attachments": _setting_bool(
+                    self.service.settings.get("download_attachments"), True
+                ),
+                "embed_chapters": _setting_bool(
+                    self.service.settings.get("embed_chapters"), True
+                ),
+            },
             "custom_drm_override": custom_drm_overrides,
             "transport_ciphers": _supported_transport_ciphers(),
             "gzip_body": True,
@@ -642,6 +964,7 @@ class RemoteServiceSessionClient:
         )
 
     def close(self) -> None:
+        self._run_pending_cleanups()
         self._close_all_cdms()
         self._close_all_drm_clients()
         sid = self.session_id
@@ -713,23 +1036,76 @@ class RemoteServiceSessionClient:
             return self._exec_drm_op(effect, log=log)
         if eff_type == "storage_op":
             return "storage_result", self._exec_storage_op(effect)
+        if eff_type == "cleanup_op":
+            return "cleanup_result", self._exec_cleanup_op(effect)
         raise UrspSandboxError(f"Unsupported effect type '{eff_type}'", code="unknown_effect")
 
+    def _exec_cleanup_op(self, effect: Mapping[str, Any]) -> dict[str, Any]:
+        op = str(effect.get("op") or "").strip().lower()
+        cid = str(effect.get("id") or "").strip()[:64]
+        if not cid:
+            raise UrspProtocolError("cleanup_op missing id")
+        if op == "clear":
+            self._pending_cleanups.pop(cid, None)
+            return {"ok": True}
+        if op == "register":
+            if "http" not in self.descriptor.permissions:
+                raise UrspSandboxError("Service did not declare 'http' permission")
+            if self.server.needs_permission_review(self.descriptor):
+                raise UrspSandboxError("Custom remote service requires permission approval")
+            req = effect.get("request")
+            if not isinstance(req, Mapping):
+                raise UrspProtocolError("cleanup_op register missing request")
+            url, host, port = validate_fetch_url(
+                str(req.get("url") or ""), self.descriptor.allowed_hosts
+            )
+            if not self._skip_dns_check:
+                check_host_public_ips(host, port, via_proxy=bool(self.service.ctx.proxy))
+            if len(self._pending_cleanups) >= 8 and cid not in self._pending_cleanups:
+                oldest = next(iter(self._pending_cleanups))
+                self._pending_cleanups.pop(oldest, None)
+            self._pending_cleanups[cid] = {
+                "method": str(req.get("method") or "POST").upper(),
+                "url": url,
+                "params": dict(req.get("params") or {}) if isinstance(req.get("params"), Mapping) else {},
+                "headers": dict(req.get("headers") or {}) if isinstance(req.get("headers"), Mapping) else {},
+                "body_b64": str(req.get("body_b64") or ""),
+                "use_cookies": bool(req.get("use_cookies", False)),
+                "cookie_profile": str(req.get("cookie_profile") or ""),
+                "timeout": max(1.0, min(10.0, float(req.get("timeout") or 5.0))),
+            }
+            return {"ok": True}
+        raise UrspSandboxError(f"Unsupported cleanup_op '{op}'")
+
+    def _run_pending_cleanups(self) -> None:
+        if not self._pending_cleanups:
+            return
+        items = list(self._pending_cleanups.values())
+        self._pending_cleanups.clear()
+        for spec in items:
+            try:
+                self._exec_http_fetch(
+                    {
+                        "type": "http_fetch",
+                        "method": spec["method"],
+                        "url": spec["url"],
+                        "params": spec["params"],
+                        "headers": spec["headers"],
+                        "body_b64": spec["body_b64"],
+                        "use_cookies": spec["use_cookies"],
+                        "cookie_profile": spec["cookie_profile"],
+                        "follow_redirects": False,
+                        "timeout": min(5.0, float(spec.get("timeout") or 5.0)),
+                    }
+                )
+            except Exception:
+                LOG.debug("Deferred remote cleanup request failed", exc_info=True)
+
     def _can_use_cookies(self) -> bool:
-        if "cookies" not in self.descriptor.permissions:
-            return False
-        if self.server.is_official:
-            return True
-        return "cookies" in self.server.approved_permissions
+        return self.server.permits_cookie_use(self.descriptor)
 
     def _can_read_cookies(self) -> bool:
-        if "read_cookies" not in self.descriptor.permissions:
-            return False
-        if not self.server.is_cookie_read_allowed(self.descriptor.id):
-            return False
-        if not self.server.is_official and "read_cookies" not in self.server.approved_permissions:
-            return False
-        return True
+        return self.server.permits_cookie_read(self.descriptor)
 
     def _build_provider_session(self, *, use_cookies: bool, cookie_profile: str) -> requests.Session:
         if self._provider_factory is not None:
@@ -848,7 +1224,11 @@ class RemoteServiceSessionClient:
                     pass
 
         assert resp is not None
-        body_b64, body_enc = encode_http_body(resp.content, use_gzip=True)
+        body_mode = str(effect.get("body_mode") or "auto").strip().lower()
+        if body_mode == "none":
+            body_b64, body_enc = "", "none"
+        else:
+            body_b64, body_enc = encode_http_body(resp.content, use_gzip=True)
         expose_resp_cookies = self._can_read_cookies() or not use_cookies
         safe_headers = strip_sensitive_response_headers(
             resp.headers, allow_cookies=expose_resp_cookies
@@ -897,6 +1277,309 @@ class RemoteServiceSessionClient:
                     res = {"status_code": 0, "url": "", "headers": {}, "body_b64": "", "error": str(exc)}
                 results.append({"id": rid, **res})
         return {"results": results}
+
+    def fetch_local_bytes(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        headers: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        json_body: Any = None,
+        byte_range: tuple[int, int] | None = None,
+        use_cookies: bool = False,
+        cookie_profile: str = "",
+        timeout: float = 15.0,
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> tuple[int, str, bytes]:
+        """Fetch an allowed-host resource directly on user's local network (0 cloud bytes)."""
+        if "http" not in self.descriptor.permissions:
+            raise UrspSandboxError("Service did not declare 'http' permission")
+        if self.server.needs_permission_review(self.descriptor):
+            raise UrspSandboxError("Custom remote service requires permission approval")
+        safe_url, hostname, port = validate_fetch_url(
+            str(url or "").strip(), self.descriptor.allowed_hosts, allow_http=False
+        )
+        if not self._skip_dns_check:
+            check_host_public_ips(hostname, port, via_proxy=bool(self.service.ctx.proxy))
+        req_headers = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip()}
+        if byte_range is not None:
+            req_headers["Range"] = f"bytes={int(byte_range[0])}-{int(byte_range[1])}"
+        req_method = str(method or "GET").strip().upper()
+        if req_method not in {"GET", "POST"}:
+            raise UrspSandboxError(f"Unsupported local fetch method '{req_method}'")
+        sess = self._build_provider_session(use_cookies=use_cookies, cookie_profile=cookie_profile)
+        current_url = safe_url
+        current_method = req_method
+        current_params = dict(params) if isinstance(params, Mapping) and params else None
+        current_json = json_body
+        cap = max(1024, int(max_bytes))
+        try:
+            resp: requests.Response | None = None
+            for hop in range(4):
+                resp = sess.request(
+                    current_method,
+                    current_url,
+                    headers=req_headers,
+                    params=current_params,
+                    json=current_json,
+                    timeout=max(1.0, min(30.0, float(timeout))),
+                    allow_redirects=False,
+                    stream=True,
+                )
+                current_params = None
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    loc = resp.headers.get("Location") or ""
+                    resp.close()
+                    if not loc or hop == 3:
+                        raise UrspSandboxError("Unable to follow local fetch redirect")
+                    from urllib.parse import urljoin
+
+                    next_url = urljoin(current_url, loc)
+                    next_safe, next_host, next_port = validate_fetch_url(
+                        next_url, self.descriptor.allowed_hosts, allow_http=False
+                    )
+                    if not self._skip_dns_check:
+                        check_host_public_ips(
+                            next_host, next_port, via_proxy=bool(self.service.ctx.proxy)
+                        )
+                    if resp.status_code == 303 or (
+                        resp.status_code in {301, 302} and current_method == "POST"
+                    ):
+                        current_method = "GET"
+                        current_json = None
+                    if not same_origin(current_url, next_safe):
+                        if current_method == "POST":
+                            raise UrspSandboxError("Local fetch cannot redirect POST to another origin")
+                        req_headers = redirect_headers(current_url, next_safe, req_headers)
+                        if self._provider_factory is None:
+                            sess.close()
+                            sess = self._build_provider_session(use_cookies=False, cookie_profile="")
+                    current_url = next_safe
+                    continue
+                break
+            assert resp is not None
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    remaining = cap - total
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(chunk[:remaining])
+                        total += remaining
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+            finally:
+                resp.close()
+            return int(resp.status_code), str(resp.url or current_url), b"".join(chunks)
+        finally:
+            if self._provider_factory is None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+    def resolve_local_lyrics(
+        self,
+        source_doc: Mapping[str, Any],
+        playback_headers: Mapping[str, str],
+        *,
+        log: Callable[[str], None] | None = None,
+    ) -> Lyrics | None:
+        url = str(source_doc.get("url") or "").strip()
+        if not url:
+            return None
+        fmt = str(source_doc.get("format") or "ttml").strip().lower()
+        merged_headers = dict(playback_headers or {})
+        if isinstance(source_doc.get("headers"), Mapping):
+            merged_headers.update(
+                {str(k): str(v) for k, v in source_doc["headers"].items() if str(k).strip()}
+            )
+        try:
+            status, _final_url, raw = self.fetch_local_bytes(
+                url,
+                method=str(source_doc.get("method") or "GET"),
+                headers=merged_headers,
+                params=source_doc.get("params") if isinstance(source_doc.get("params"), Mapping) else None,
+                json_body=source_doc.get("json"),
+                use_cookies=bool(source_doc.get("use_cookies", False)),
+                cookie_profile=str(source_doc.get("cookie_profile") or ""),
+                timeout=float(source_doc.get("timeout") or 15.0),
+                max_bytes=2 * 1024 * 1024,
+            )
+            if status >= 400 or not raw:
+                return None
+            text = raw.decode("utf-8", errors="replace").strip()
+            if not text:
+                return None
+            if fmt == "ttml":
+                return parse_ttml(
+                    text,
+                    lyrics_id=str(source_doc.get("id") or ""),
+                    source_type=str(source_doc.get("source_type") or "lyrics"),
+                )
+            if fmt == "lrc":
+                return _parse_lrc_text(
+                    text,
+                    language=str(source_doc.get("language") or ""),
+                    lyrics_id=str(source_doc.get("id") or ""),
+                )
+            if fmt == "json_ttml":
+                payload = json.loads(text)
+                ttml_text = ""
+                paths = source_doc.get("ttml_paths")
+                if isinstance(paths, list):
+                    for path in paths:
+                        cand = _walk_json_path(payload, path)
+                        if isinstance(cand, str) and cand.strip():
+                            ttml_text = cand.strip()
+                            break
+                if not ttml_text:
+                    return None
+                return parse_ttml(
+                    ttml_text,
+                    lyrics_id=str(source_doc.get("id") or ""),
+                    source_type=str(source_doc.get("source_type") or "lyrics"),
+                )
+            if fmt == "json_lines":
+                payload = json.loads(text)
+                return _parse_json_lines_lyrics(payload, source_doc)
+        except Exception as exc:
+            LOG.debug("Local lyrics fetch skipped: %s", exc)
+            if log:
+                log(f"Optional local lyrics fetch skipped ({type(exc).__name__})")
+        return None
+
+    def resolve_local_service_certificate(
+        self,
+        drm_doc: Mapping[str, Any],
+        playback_headers: Mapping[str, str],
+        *,
+        log: Callable[[str], None] | None = None,
+    ) -> bytes | None:
+        url = str(drm_doc.get("service_certificate_url") or "").strip()
+        if not url:
+            return None
+        cached = self._service_cert_cache.get(url)
+        if cached is not None:
+            return cached
+        merged_headers = dict(playback_headers or {})
+        if isinstance(drm_doc.get("service_certificate_headers"), Mapping):
+            merged_headers.update(
+                {
+                    str(k): str(v)
+                    for k, v in drm_doc["service_certificate_headers"].items()
+                    if str(k).strip()
+                }
+            )
+        try:
+            status, _final_url, raw = self.fetch_local_bytes(
+                url,
+                method=str(drm_doc.get("service_certificate_method") or "GET"),
+                headers=merged_headers,
+                use_cookies=bool(drm_doc.get("service_certificate_use_cookies", False)),
+                timeout=15.0,
+                max_bytes=64 * 1024,
+            )
+            if status >= 400 or not raw:
+                return None
+            b64_path = drm_doc.get("service_certificate_b64_path")
+            if isinstance(b64_path, list) and b64_path:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                b64_val = _walk_json_path(parsed, b64_path)
+                if not isinstance(b64_val, str) or not b64_val.strip():
+                    return None
+                raw = base64.b64decode(b64_val.strip(), validate=False)
+            if raw:
+                self._service_cert_cache[url] = raw
+                return raw
+        except Exception as exc:
+            LOG.debug("Local service certificate fetch skipped: %s", exc)
+            if log:
+                log(f"Local DRM certificate fetch skipped ({type(exc).__name__})")
+        return None
+
+    def probe_local_hls_playlist(
+        self, playlist_url: str, headers: Mapping[str, str]
+    ) -> dict[str, Any]:
+        url = str(playlist_url or "").strip()
+        if not url:
+            return {}
+        if url in self._playlist_probe_cache:
+            return dict(self._playlist_probe_cache[url])
+        try:
+            status, final_url, raw = self.fetch_local_bytes(
+                url, headers=headers, timeout=15.0, max_bytes=2 * 1024 * 1024
+            )
+            if status >= 400 or not raw:
+                return {}
+            probe = _parse_hls_media_probe(raw.decode("utf-8", errors="replace"), final_url or url)
+            self._playlist_probe_cache[url] = probe
+            return dict(probe)
+        except Exception:
+            LOG.debug("Local HLS playlist probe failed for %s", url, exc_info=True)
+            return {}
+
+    def probe_local_init_segment(
+        self,
+        init_url: str,
+        byte_range: tuple[int, int] | None,
+        headers: Mapping[str, str],
+    ) -> dict[str, Any]:
+        url = str(init_url or "").strip()
+        if not url:
+            return {}
+        cache_key = (url, byte_range)
+        if cache_key in self._init_probe_cache:
+            return dict(self._init_probe_cache[cache_key])
+        fetch_range = byte_range if byte_range is not None else (0, 32767)
+        try:
+            status, _final_url, raw = self.fetch_local_bytes(
+                url, headers=headers, byte_range=fetch_range, timeout=15.0, max_bytes=64 * 1024
+            )
+            if status >= 400 or not raw:
+                return {}
+            scheme = ""
+            kid = ""
+            try:
+                from ..downloader.cbcs_media.bmff import parse_init as bmff_parse_init
+
+                parsed = bmff_parse_init(raw)
+                for trk in parsed.tracks:
+                    for entry in trk.sample_entries:
+                        if entry.scheme and not scheme:
+                            scheme = str(entry.scheme).strip().lower()
+                        if entry.tenc is not None and entry.tenc.is_protected and entry.tenc.kid:
+                            kid = entry.tenc.kid.hex().lower()
+                            break
+                    if kid:
+                        break
+            except Exception:
+                pass
+            if not kid:
+                try:
+                    from . import pssh as pssh_tools
+
+                    kids = pssh_tools.key_ids_from_init_segment(raw)
+                    if kids:
+                        kid = str(kids[0]).replace("-", "").strip().lower()
+                except Exception:
+                    pass
+            result = {
+                "has_init_map": True,
+                "init_scheme": scheme,
+                "init_kid": kid,
+            }
+            self._init_probe_cache[cache_key] = result
+            return dict(result)
+        except Exception:
+            LOG.debug("Local init segment probe failed for %s", url, exc_info=True)
+            return {}
 
     def _exec_storage_op(self, effect: Mapping[str, Any]) -> dict[str, Any]:
         op = str(effect.get("op") or "").strip().lower()
@@ -1001,6 +1684,11 @@ class RemoteServiceSessionClient:
                     log(f"Remote service CDM op via remote CDM {remote.name}")
                 client = remote_cdm_mod.RemoteCdm(remote, log=log, service=self.service.tag())
                 sid = client.open()
+                remote_meta: dict[str, Any] = {}
+                if getattr(remote, "system_id", None) is not None:
+                    remote_meta["system_id"] = remote.system_id
+                if getattr(remote, "security_level", None) is not None:
+                    remote_meta["security_level"] = remote.security_level
                 if system_id == "playready":
                     wrm = str(effect.get("wrm_header") or effect.get("pssh") or "")
                     ch = client.challenge(wrm)
@@ -1008,7 +1696,12 @@ class RemoteServiceSessionClient:
                     self._cdm_handles[ref] = _LocalCdmHandle(
                         system=system_id, remote_cdm=client, session_id=sid
                     )
-                    return {"session_ref": ref, "challenge_soap": soap, "challenge_b64": ""}
+                    return {
+                        "session_ref": ref,
+                        "challenge_soap": soap,
+                        "challenge_b64": "",
+                        **remote_meta,
+                    }
                 cert_b64 = str(effect.get("service_certificate_b64") or "")
                 if cert_b64:
                     client.set_service_certificate(base64.b64decode(cert_b64))
@@ -1024,6 +1717,7 @@ class RemoteServiceSessionClient:
                     "session_ref": ref,
                     "challenge_b64": base64.b64encode(ch_bytes).decode("ascii"),
                     "challenge_soap": "",
+                    **remote_meta,
                 }
 
             # Local CDM device (strictly respects service's own CDM choice!)
@@ -1039,7 +1733,8 @@ class RemoteServiceSessionClient:
                 from pyplayready.cdm import Cdm as PrCdm
                 from pyplayready.device import Device as PrDevice
 
-                cdm = PrCdm.from_device(PrDevice.load(device_path))
+                pr_dev = PrDevice.load(device_path)
+                cdm = PrCdm.from_device(pr_dev)
                 sid = cdm.open()
                 soap = cdm.get_license_challenge(
                     sid, str(effect.get("wrm_header") or effect.get("pssh") or "")
@@ -1047,13 +1742,24 @@ class RemoteServiceSessionClient:
                 self._cdm_handles[ref] = _LocalCdmHandle(
                     system=system_id, local_cdm=cdm, session_id=sid
                 )
-                return {"session_ref": ref, "challenge_soap": str(soap), "challenge_b64": ""}
+                pr_meta = (
+                    {"security_level": pr_dev.security_level}
+                    if getattr(pr_dev, "security_level", None) is not None
+                    else {}
+                )
+                return {
+                    "session_ref": ref,
+                    "challenge_soap": str(soap),
+                    "challenge_b64": "",
+                    **pr_meta,
+                }
 
             from pywidevine.cdm import Cdm as WvCdm
             from pywidevine.device import Device as WvDevice
             from pywidevine.pssh import PSSH
 
-            cdm = WvCdm.from_device(WvDevice.load(device_path))
+            wv_dev = WvDevice.load(device_path)
+            cdm = WvCdm.from_device(wv_dev)
             sid = cdm.open()
             cert_b64 = str(effect.get("service_certificate_b64") or "")
             if cert_b64:
@@ -1066,10 +1772,16 @@ class RemoteServiceSessionClient:
             self._cdm_handles[ref] = _LocalCdmHandle(
                 system=system_id, local_cdm=cdm, session_id=sid
             )
+            wv_meta: dict[str, Any] = {}
+            if getattr(wv_dev, "system_id", None) is not None:
+                wv_meta["system_id"] = wv_dev.system_id
+            if getattr(wv_dev, "security_level", None) is not None:
+                wv_meta["security_level"] = wv_dev.security_level
             return {
                 "session_ref": ref,
                 "challenge_b64": base64.b64encode(ch_bytes).decode("ascii"),
                 "challenge_soap": "",
+                **wv_meta,
             }
 
         if op == "parse":
@@ -1171,6 +1883,12 @@ def _parse_iso_dt(value: Any) -> datetime | None:
 
 def _apply_remote_drm_context_fields(context: dict[str, Any], raw_drm: Mapping[str, Any]) -> None:
     """Copy standard multi-header/KID DRM hints supplied by a URSP service."""
+    media_types = raw_drm.get("license_media_types")
+    if isinstance(media_types, (list, tuple)):
+        cleaned_media = [str(value).lower() for value in media_types]
+        if not cleaned_media or set(cleaned_media) - {"audio", "video"}:
+            raise UrspProtocolError("Invalid license media types")
+        context["license_media_types"] = list(dict.fromkeys(cleaned_media))
     for list_key in ("pssh_values", "wrm_headers", "playready_psshs", "license_track_kids", "mpd_kids"):
         raw_list = raw_drm.get(list_key)
         if isinstance(raw_list, (list, tuple)):
@@ -1347,6 +2065,7 @@ def _deserialize_playback(doc: Mapping[str, Any], default_service_id: str) -> tu
         audio_only=bool(doc.get("audio_only", False)),
         audio_codec_hint=str(doc.get("audio_codec_hint") or ""),
         audio_tags=dict(doc.get("audio_tags") or {}) if isinstance(doc.get("audio_tags"), Mapping) else {},
+        merge_manifests=bool(doc.get("merge_manifests", False)),
         split_muxed_audio=bool(doc.get("split_muxed_audio", False)),
     )
     return pb, str(doc.get("playback_handle") or "")
@@ -1393,47 +2112,42 @@ def _setting_specs_from_descriptor(desc: RemoteServiceDescriptor) -> list[Settin
         kind = str(raw.get("kind") or "text").strip().lower()
         default = raw.get("default", "")
         help_text = str(raw.get("help") or "").strip()
-        resets_session = bool(raw.get("resets_session", False))
+        resets_session = _bool(raw.get("resets_session"), False)
         if kind == "bool":
             out.append(
                 Setting(
                     key,
                     label,
                     "bool",
-                    default=bool(default),
+                    default=_bool(default, False),
                     help=help_text,
                     resets_session=resets_session,
                 )
             )
-        elif kind == "choice":
+        elif kind in {"choice", "multi"}:
             raw_choices = raw.get("choices") or ()
             opts = [
-                Option(str(c["value"]), str(c.get("label") or c["value"]))
+                Option(
+                    str(c["value"]), str(c.get("label") or c["value"]),
+                    exclusive=_bool(c.get("exclusive"), False),
+                )
                 if isinstance(c, Mapping)
                 else Option(str(c), str(c))
                 for c in raw_choices
             ]
-            if opts:
+            if opts and kind == "choice":
                 out.append(
                     Setting(
                         key,
                         label,
                         "choice",
                         options=opts,
-                        default=str(default) if default != "" else opts[0].value,
+                        default=str(default) if str(default) in {o.value for o in opts} else opts[0].value,
                         help=help_text,
                         resets_session=resets_session,
                     )
                 )
-        elif kind == "multi":
-            raw_choices = raw.get("choices") or ()
-            opts = [
-                Option(str(c["value"]), str(c.get("label") or c["value"]))
-                if isinstance(c, Mapping)
-                else Option(str(c), str(c))
-                for c in raw_choices
-            ]
-            if opts:
+            elif opts:
                 allowed_vals = {o.value for o in opts}
                 if isinstance(default, (list, tuple, set, frozenset)):
                     raw_defaults = [str(v) for v in default]
@@ -1442,6 +2156,9 @@ def _setting_specs_from_descriptor(desc: RemoteServiceDescriptor) -> list[Settin
                 else:
                     raw_defaults = []
                 valid_defaults = tuple(dict.fromkeys(v for v in raw_defaults if v in allowed_vals))
+                exclusive = {o.value for o in opts if o.exclusive}
+                if len(valid_defaults) > 1 and exclusive.intersection(valid_defaults):
+                    valid_defaults = tuple(v for v in valid_defaults if v not in exclusive) or valid_defaults[:1]
                 out.append(
                     Setting(
                         key,
@@ -1502,6 +2219,9 @@ class RemoteServiceProxy(Service):
     def __init__(self, ctx: ServiceContext):
         super().__init__(ctx)
         self._active_client: RemoteServiceSessionClient | None = None
+        # Include the generic cookie picker and context helpers in the same
+        # scope as URSP effects, including manually constructed contexts.
+        self.ctx.cookie_service_id = self._cookie_service_id()
         self._flow_running = False
         self._live_auth_status: AuthStatus | None = None
         self._live_auth_profile: str | None = None
@@ -1509,6 +2229,7 @@ class RemoteServiceProxy(Service):
         self._token_scope: str | None = None
         # Attach user's service-level proxy onto every Playback emitted by this proxy.
         self._playback_handles: dict[int, str] = {}
+        self._playback_variants: dict[int, list[Playback]] = {}
 
     @classmethod
     def tag(cls) -> str:
@@ -1598,13 +2319,14 @@ class RemoteServiceProxy(Service):
         """Official services share local service cookies; custom servers stay isolated."""
         if self.REMOTE_IS_OFFICIAL and self.REMOTE_SERVICE_ID:
             return self.REMOTE_SERVICE_ID
-        return self.ID
+        return self.COOKIE_SERVICE_ID or self.SETTINGS_ID or self.ID
 
     def _token_store_for_ursp(self) -> TokenStore:
         """Never mix remote sessions with native credentials, even for official services."""
         server = self.REMOTE_SERVER_SPEC
         assert server is not None
-        identity = (server.effective_cache_key, self.REMOTE_SERVICE_ID, self.ctx.cookie_profile() or "")
+        source = server.effective_cache_key if server.is_official else server.state_id(self.REMOTE_SERVICE_ID)
+        identity = (source, self.REMOTE_SERVICE_ID, self.ctx.cookie_profile() or "")
         legacy_scope = hashlib.sha256("\0".join(identity).encode()).hexdigest()[:32]
         svc_slug = (
             re.sub(r"[^a-z0-9_-]+", "_", (self.REMOTE_SERVICE_ID or self.ID).lower()).strip("_")[:32]
@@ -1629,33 +2351,21 @@ class RemoteServiceProxy(Service):
             return live
         if mode in {"none", ""}:
             return AuthStatus(logged_in=False, label="Ready (no login)", anonymous_ok=True)
+        server, desc = self.REMOTE_SERVER_SPEC, self.REMOTE_DESCRIPTOR
+        can_use_cookie = bool(server and desc and (server.permits_cookie_use(desc) or server.permits_cookie_read(desc)))
         if mode == "optional":
-            info = self.ctx.cookie_store.info(self._cookie_service_id(), self.ctx.cookie_profile())
+            info = self.ctx.cookie_info() if can_use_cookie else None
             if info is not None and info.count > 0:
                 return AuthStatus(logged_in=True, label="Cookies ready", anonymous_ok=True)
             return AuthStatus(logged_in=False, label="Anonymous", anonymous_ok=True)
         if mode == "cookies":
-            info = self.ctx.cookie_store.info(self._cookie_service_id(), self.ctx.cookie_profile())
+            info = self.ctx.cookie_info() if can_use_cookie else None
             if info is not None and info.count > 0:
                 return AuthStatus(logged_in=True, label="Cookies ready")
             return AuthStatus(logged_in=False, label="Cookies needed")
-        if mode == "hybrid":
-            store = self._token_store_for_ursp()
-            if store.cache_dir.is_dir():
-                for path in store.cache_dir.iterdir():
-                    if not path.name.lower().endswith(".json") or path.is_symlink():
-                        continue
-                    if _usable_token(_read_token(store, path.name)):
-                        return live or AuthStatus(logged_in=True, label="Signed in (local token)", logout_available=True)
-            info = self.ctx.cookie_store.info(self._cookie_service_id(), self.ctx.cookie_profile())
-            if info is not None and info.count > 0:
-                return live or AuthStatus(logged_in=True, label="Cookies ready", logout_available=False)
-            if live is not None:
-                return live
-            return AuthStatus(logged_in=False, label="Not signed in")
         store = self._token_store_for_ursp()
         has_files = False
-        if store.cache_dir.is_dir():
+        if store.cache_dir.is_dir() and (mode != "hybrid" or (desc and "tokens" in desc.permissions)):
             for path in store.cache_dir.iterdir():
                 if not path.name.lower().endswith(".json") or path.is_symlink():
                     continue
@@ -1664,6 +2374,10 @@ class RemoteServiceProxy(Service):
                     return live or AuthStatus(logged_in=True, label="Signed in (local token)", logout_available=True)
         # Some workflows authenticate entirely on the server. Only defer to
         # that status when there is no expired or invalid local session.
+        if mode == "hybrid" and can_use_cookie:
+            info = self.ctx.cookie_info()
+            if info is not None and info.count > 0:
+                return AuthStatus(logged_in=True, label="Cookies ready", logout_available=False)
         if not has_files and live is not None:
             return live
         return AuthStatus(logged_in=False, label="Not signed in")
@@ -1711,6 +2425,7 @@ class RemoteServiceProxy(Service):
             return
         client = self._new_session_client()
         self._playback_handles.clear()
+        self._playback_variants.clear()
         self._flow_running = True
         finished = False
         ctx.log(
@@ -1762,7 +2477,53 @@ class RemoteServiceProxy(Service):
                     pb, pb_handle = _deserialize_playback(pb_doc, self.REMOTE_SERVICE_ID or self.ID)
                     if self.ctx.proxy and not pb.proxy:
                         pb.proxy = self.ctx.proxy
+                    if (
+                        pb.lyrics is None
+                        and isinstance(pb_doc.get("lyrics_source"), Mapping)
+                        and _setting_bool(self.settings.get("embed_lyrics"), True)
+                    ):
+                        pb.lyrics = client.resolve_local_lyrics(
+                            pb_doc["lyrics_source"], pb.headers, log=ctx.log
+                        )
+                    if (
+                        pb.drm is not None
+                        and not pb.drm.service_certificate
+                        and isinstance(pb_doc.get("drm"), Mapping)
+                        and pb_doc["drm"].get("service_certificate_url")
+                    ):
+                        cert_bytes = client.resolve_local_service_certificate(
+                            pb_doc["drm"], pb.headers, log=ctx.log
+                        )
+                        if cert_bytes:
+                            pb.drm.service_certificate = cert_bytes
                     self._playback_handles[id(pb)] = pb_handle
+                    raw_variants = pb_doc.get("variants")
+                    if isinstance(raw_variants, list) and raw_variants:
+                        deserialized_variants: list[Playback] = []
+                        for v_doc in raw_variants:
+                            if not isinstance(v_doc, Mapping):
+                                continue
+                            v_pb, v_handle = _deserialize_playback(
+                                v_doc, self.REMOTE_SERVICE_ID or self.ID
+                            )
+                            if self.ctx.proxy and not v_pb.proxy:
+                                v_pb.proxy = self.ctx.proxy
+                            if (
+                                v_pb.drm is not None
+                                and not v_pb.drm.service_certificate
+                                and isinstance(v_doc.get("drm"), Mapping)
+                                and v_doc["drm"].get("service_certificate_url")
+                            ):
+                                v_cert = client.resolve_local_service_certificate(
+                                    v_doc["drm"], v_pb.headers, log=ctx.log
+                                )
+                                if v_cert:
+                                    v_pb.drm.service_certificate = v_cert
+                            self._playback_handles[id(v_pb)] = v_handle
+                            deserialized_variants.append(v_pb)
+                        if deserialized_variants:
+                            pb.merge_manifests = True
+                            self._playback_variants[id(pb)] = deserialized_variants
                     yield ctx.emit(pb)
                     env = client.step(step_id=step_id, event="playback_ack", data={})
                     continue
@@ -1809,6 +2570,7 @@ class RemoteServiceProxy(Service):
         if self._active_client is client:
             self._active_client = None
             self._playback_handles.clear()
+            self._playback_variants.clear()
             client.close()
 
     def _yield_ask(self, ctx: FlowContext, doc: Mapping[str, Any]) -> Iterator[Ask]:
@@ -1972,9 +2734,8 @@ class RemoteServiceProxy(Service):
             hook=hook, payload={"playback_handle": self._playback_handle_for(playback), **payload}, log=log,
         )
 
-    @staticmethod
-    def _track_rows(streams):
-        # Only public metadata; stream.extra, signed URLs and headers stay local.
+    def _track_rows(self, streams, origins: Mapping[int, Playback] | None = None):
+        # Only public metadata; signed URLs and headers stay local.
         rows = []
         used = set()
         for index, stream in enumerate(streams):
@@ -1983,12 +2744,33 @@ class RemoteServiceProxy(Service):
             while key in used:
                 key += f"-{index}"
             used.add(key)
-            rows.append({
-                "track_id": key, "id": source, "media_type": stream.media_type,
-                "role": stream.role, "language": stream.language, "name": stream.name,
-                "codecs": stream.codecs, "resolution": stream.resolution, "bandwidth": stream.bandwidth,
-                "channels": stream.channels, "video_range": stream.video_range,
-            })
+            extra = stream.extra if isinstance(stream.extra, Mapping) else {}
+            row: dict[str, Any] = {
+                "track_id": key,
+                "id": source,
+                "group_id": stream.group_id,
+                "media_type": stream.media_type,
+                "role": stream.role,
+                "language": stream.language,
+                "name": stream.name,
+                "codecs": stream.codecs,
+                "resolution": stream.resolution,
+                "bandwidth": stream.bandwidth,
+                "channels": stream.channels,
+                "video_range": stream.video_range,
+            }
+            audio_track_id = extra.get("audioTrackId")
+            if audio_track_id:
+                row["audio_track_id"] = str(audio_track_id)
+            if extra.get("subtitle_original"):
+                row["subtitle_original"] = True
+            if extra.get("allowed_cpc"):
+                row["allowed_cpc"] = str(extra["allowed_cpc"])
+            if origins is not None and id(stream) in origins:
+                origin_handle = self._playback_handle_for(origins[id(stream)])
+                if origin_handle:
+                    row["playback_handle"] = origin_handle
+            rows.append(row)
         return rows
 
     def _media_url(self, value, *, checked_hosts: set[tuple[str, int]] | None = None):
@@ -2050,6 +2832,16 @@ class RemoteServiceProxy(Service):
                         format=stream.extension or "",
                     ))
             else:
+                if media == "subtitle":
+                    kind = extra.get("subtitle_kind") or stream.group_id or "normal"
+                    stream.extra["subtitle_kind"] = str(kind)
+                    if extra.get("subtitle_original"):
+                        stream.extra["subtitle_original"] = True
+                    raw_hdrs = row.get("headers")
+                    if isinstance(raw_hdrs, Mapping) and raw_hdrs:
+                        stream.extra["_unidl_subtitle_headers"] = {
+                            str(k): str(v) for k, v in raw_hdrs.items() if str(k).strip()
+                        }
                 parsed_segments: list[SegmentInfo] = []
                 for i, segment in enumerate(row.get("segments") or ()):
                     if not isinstance(segment, Mapping):
@@ -2076,10 +2868,33 @@ class RemoteServiceProxy(Service):
             additions.append(stream)
         return additions
 
+    def manifest_variants(self, playback: Playback, log: Callable[[str], None]) -> list[Playback]:
+        """Return independently authorized URSP variant Playbacks for merged track picking."""
+        del log
+        return list(self._playback_variants.get(id(playback)) or ())
+
     def filter_tracks(self, playback, tracks, log):
         streams = list(tracks.selectable_streams)
-        rows = self._track_rows(streams)
+        rows = self._track_rows(streams, origins=getattr(tracks, "origins", None))
         result = self._delivery_hook("filter_tracks", playback, {"tracks": rows}, log)
+        annotations = result.get("track_annotations")
+        if isinstance(annotations, Mapping):
+            by_id = {row["track_id"]: stream for stream, row in zip(streams, rows, strict=True)}
+            for tid, patch in annotations.items():
+                stream = by_id.get(str(tid))
+                if stream is None or not isinstance(patch, Mapping):
+                    continue
+                if patch.get("role"):
+                    new_role = str(patch["role"]).strip()
+                    existing_role = str(stream.role or "").strip()
+                    if new_role and new_role.casefold() not in existing_role.casefold():
+                        stream.role = f"{existing_role} {new_role}".strip()
+                if patch.get("original_language") is True:
+                    stream.extra["original_language"] = True
+                if patch.get("language"):
+                    stream.language = str(patch["language"]).strip()
+                if patch.get("name"):
+                    stream.name = str(patch["name"]).strip()
         keep = result.get("keep_track_ids", result.get("track_ids"))
         if keep is None:
             return None
@@ -2099,7 +2914,21 @@ class RemoteServiceProxy(Service):
         if isinstance(raw_urls, str):
             raw_urls = [raw_urls]
         urls = tuple(self._media_url(url) for url in raw_urls if url)
-        if not urls:
+        json_source = result.get("json_manifest")
+        source = None
+        base_url = None
+        if json_source is not None:
+            if not isinstance(json_source, Mapping):
+                raise UrspProtocolError("Renewed JSON manifest must be an object")
+            base_reference = (
+                result.get("manifest_base_url") or playback.manifest_base_url
+                or playback.manifest_url
+            )
+            if not base_reference:
+                raise UrspProtocolError("Renewed JSON source needs a network base URL")
+            base_url = self._media_url(base_reference)
+            source = DeliverySource.from_json(json_source)
+        if not urls and source is None:
             return None
         asset_id = str(result.get("asset_id") or result.get("vod_asset_id") or "")
         if isinstance(request, VodSourceExpired) and (not asset_id or asset_id != request.asset_id):
@@ -2107,6 +2936,7 @@ class RemoteServiceProxy(Service):
         headers = result.get("headers")
         return PlaybackSourceRenewal(
             manifest_urls=urls, asset_id=asset_id,
+            source=source, base_url=base_url,
             headers={str(k): str(v) for k, v in headers.items()} if isinstance(headers, Mapping) else None,
         )
 
@@ -2137,12 +2967,22 @@ class RemoteServiceProxy(Service):
         selected_only = bool(
             playback.drm and playback.drm.context.get("license_inventory_mode") == "selected"
         )
+        effective_system = (
+            str(playback.drm.system).strip().lower()
+            if playback.drm and playback.drm.system
+            else str(self.drm_system() or "").strip().lower()
+        )
+        probe_headers = dict(playback.headers or {})
+        playlist_probes_left = 6
+        init_probes_left = 4
         serialized_tracks: list[dict[str, Any]] = []
         session_fairplay_keys: list[list[str | None]] = []
         seen_session_fp: set[tuple[str, str | None]] = set()
         for stream in (selected_streams or ()):
             segments = getattr(stream, "segments", None) or ()
             seg_uris: list[str] = []
+            hls_keys: list[dict[str, str]] = []
+            seen_hls_keys: set[tuple[str, str]] = set()
             init_url = ""
             init_byte_range: list[int] | None = None
             for seg in segments:
@@ -2154,6 +2994,12 @@ class RemoteServiceProxy(Service):
                 ku = str(getattr(seg, "key_uri", None) or "").strip()
                 if ku and ku not in seg_uris:
                     seg_uris.append(ku)
+                if ku:
+                    sm = str(getattr(seg, "encryption_scheme", None) or "").strip().upper()
+                    sk = str(getattr(seg, "key_id", None) or "").strip()
+                    if (ku, sm) not in seen_hls_keys and len(hls_keys) < 16:
+                        seen_hls_keys.add((ku, sm))
+                        hls_keys.append({"uri": ku, "method": sm, "key_id": sk})
                 if len(seg_uris) >= 16 and init_url:
                     break
             extra = getattr(stream, "extra", None)
@@ -2167,9 +3013,76 @@ class RemoteServiceProxy(Service):
                         session_fairplay_keys.append([fp_uri, fp_kid])
             kind_str = str(getattr(stream, "kind", "") or getattr(stream, "media_type", "") or "")
             media_type_str = str(getattr(stream, "media_type", "") or kind_str)
+            encryption_str = str(
+                getattr(stream, "encryption", "")
+                or getattr(stream, "encryption_scheme", "")
+                or ""
+            )
+            playlist_url = str(extra_map.get("playlist_url") or "")
+            stream_url = str(
+                getattr(stream, "url", "") or getattr(stream, "original_url", "") or ""
+            )
+            is_hls_media = (
+                str(getattr(stream, "manifest_type", "") or "").strip().lower() == "hls"
+                and media_type_str.lower() not in {"subtitle", "subtitles", "text"}
+            )
+            is_legacy_saes = encryption_str.strip().upper() in {"SAMPLE-AES", "SAMPLE_AES"}
+            # Local zero-cloud-manifest probe for FairPlay/HLS playlists not yet expanded
+            if (
+                effective_system == "fairplay"
+                and is_hls_media
+                and not seg_uris
+                and not init_url
+                and playlist_probes_left > 0
+            ):
+                probe_target = playlist_url or stream_url
+                if probe_target.startswith("https://"):
+                    playlist_probes_left -= 1
+                    pl_probe = client.probe_local_hls_playlist(probe_target, probe_headers)
+                    if pl_probe:
+                        for ku in pl_probe.get("key_uris") or ():
+                            if ku not in seg_uris:
+                                seg_uris.append(ku)
+                        for hk in pl_probe.get("hls_keys") or ():
+                            if isinstance(hk, dict) and hk.get("uri"):
+                                hls_keys.append(hk)
+                        if pl_probe.get("encryption") and not encryption_str:
+                            encryption_str = str(pl_probe["encryption"])
+                        if pl_probe.get("is_legacy_sample_aes"):
+                            is_legacy_saes = True
+                        if pl_probe.get("init_url") and not init_url:
+                            init_url = str(pl_probe["init_url"])
+                            init_byte_range = pl_probe.get("init_byte_range")
+
+            if effective_system == "fairplay" and not init_url and not is_hls_media:
+                raw_track = extra_map.get("raw") or {}
+                byte_range = raw_track.get("init_range") or raw_track.get("initRange") or {}
+                if isinstance(byte_range, Mapping) and stream_url.startswith("https://"):
+                    try:
+                        start, end = int(byte_range["start"]), int(byte_range["end"])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                    else:
+                        if 0 <= start <= end:
+                            init_url, init_byte_range = stream_url, [start, end]
+            init_probe: dict[str, Any] = {}
+            if (
+                effective_system == "fairplay"
+                and init_url.startswith("https://")
+                and init_probes_left > 0
+            ):
+                init_probes_left -= 1
+                br_tuple = (
+                    (int(init_byte_range[0]), int(init_byte_range[1]))
+                    if isinstance(init_byte_range, list) and len(init_byte_range) == 2
+                    else None
+                )
+                init_probe = client.probe_local_init_segment(init_url, br_tuple, probe_headers)
+
             track_kids: list[str] = []
             for raw_kid in (
                 getattr(stream, "key_id", None),
+                init_probe.get("init_kid"),
                 *(extra_map.get("key_ids") or ()),
                 extra_map.get("key_id"),
                 *(getattr(seg, "key_id", None) for seg in segments),
@@ -2181,24 +3094,23 @@ class RemoteServiceProxy(Service):
                 "id": str(getattr(stream, "id", "") or ""),
                 "kind": kind_str,
                 "media_type": media_type_str,
-                "url": str(
-                    getattr(stream, "url", "") or getattr(stream, "original_url", "") or ""
-                ),
+                "url": stream_url,
                 "codec": str(getattr(stream, "codec", "") or getattr(stream, "codecs", "") or ""),
                 "language": str(getattr(stream, "language", "") or ""),
-                "key_id": str(getattr(stream, "key_id", "") or ""),
+                "key_id": str(getattr(stream, "key_id", "") or init_probe.get("init_kid") or ""),
                 "key_ids": track_kids,
                 "bandwidth": int(getattr(stream, "bandwidth", 0) or 0),
                 "video_range": str(getattr(stream, "video_range", "") or ""),
                 "key_uris": seg_uris,
-                "has_segments": bool(segments),
-                "encrypted": bool(getattr(stream, "encrypted", False)),
-                "encryption": str(
-                    getattr(stream, "encryption", "")
-                    or getattr(stream, "encryption_scheme", "")
-                    or ""
-                ),
-                "playlist_url": str(extra_map.get("playlist_url") or ""),
+                "hls_keys": hls_keys,
+                "has_segments": bool(segments) or bool(seg_uris) or bool(init_url),
+                "encrypted": bool(getattr(stream, "encrypted", False) or seg_uris),
+                "encryption": encryption_str,
+                "is_legacy_sample_aes": is_legacy_saes,
+                "has_init_map": bool(init_url or init_probe.get("has_init_map")),
+                "init_scheme": str(init_probe.get("init_scheme") or ""),
+                "init_kid": str(init_probe.get("init_kid") or ""),
+                "playlist_url": playlist_url,
             }
             if init_url:
                 track_doc["init_url"] = init_url
@@ -2237,6 +3149,12 @@ class RemoteServiceProxy(Service):
                 playback.drm.service_certificate = base64.b64decode(
                     str(drm_patch["service_certificate_b64"])
                 )
+            elif drm_patch.get("service_certificate_url") and not playback.drm.service_certificate:
+                cert_bytes = client.resolve_local_service_certificate(
+                    drm_patch, playback.headers, log=log
+                )
+                if cert_bytes:
+                    playback.drm.service_certificate = cert_bytes
             if drm_patch.get("playready_custom_data"):
                 playback.drm.playready_custom_data = str(drm_patch["playready_custom_data"])
             if drm_patch.get("license_handle"):
@@ -2411,17 +3329,25 @@ class RemoteServiceProxy(Service):
         client = self._active_client
         if client is None:
             return
+        variants = self._playback_variants.pop(id(playback), [])
+        targets = [playback, *variants]
         try:
             if client.session_id and self.REMOTE_DESCRIPTOR and "release" in self.REMOTE_DESCRIPTOR.hooks:
-                client.run_hook_to_completion(
-                    hook="release",
-                    payload={"playback_handle": self._playback_handle_for(playback)},
-                    log=log,
-                )
-        except Exception:
-            pass
+                for target in targets:
+                    handle = self._playback_handle_for(target)
+                    if not handle:
+                        continue
+                    try:
+                        client.run_hook_to_completion(
+                            hook="release",
+                            payload={"playback_handle": handle},
+                            log=log,
+                        )
+                    except Exception:
+                        pass
         finally:
-            self._playback_handles.pop(id(playback), None)
+            for target in targets:
+                self._playback_handles.pop(id(target), None)
             if not self._flow_running and not self._playback_handles:
                 self._close_flow(client)
 
@@ -2432,6 +3358,7 @@ def build_remote_service_class(
 ) -> type[RemoteServiceProxy]:
     """Synthesize a unique, Registry-compatible ``RemoteServiceProxy`` subclass."""
     safe_id = make_safe_remote_service_id(server, descriptor.id)
+    state_id = server.state_id(descriptor.id)
     compiled: list[re.Pattern[str]] = []
     for raw_pat in descriptor.url_patterns:
         try:
@@ -2463,13 +3390,14 @@ def build_remote_service_class(
     )
     attrs: dict[str, Any] = {
         "ID": safe_id,
+        "SETTINGS_ID": state_id,
         "NAME": descriptor.name,
         "TAG": descriptor.tag or descriptor.id.upper()[:8],
         "GEOFENCE": tuple(descriptor.geofence),
         "MEDIA_TYPES": media_kinds,
         "SETTINGS": remote_settings,
         "USES_COOKIES": uses_cookies,
-        "COOKIE_SERVICE_ID": (descriptor.id if server.is_official else safe_id)
+        "COOKIE_SERVICE_ID": (descriptor.id if server.is_official else state_id)
         if has_cookie_perm
         else "",
         "SUPPORTS_URL": "open_url" in caps or bool(compiled),

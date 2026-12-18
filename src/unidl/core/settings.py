@@ -113,6 +113,9 @@ class Setting:
             for item in values:
                 if item in allowed and item not in result:
                     result.append(item)
+            if len(result) > 1:
+                exclusive = {option.value for option in self.options if option.exclusive}
+                result = [item for item in result if item not in exclusive] or result[:1]
             return tuple(result)
         if self.kind == "choice" and self.options and not self.picker:
             # Not for a picker-backed choice. Its options are a snapshot of what

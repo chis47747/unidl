@@ -124,6 +124,7 @@ class ServiceContext:
     #: ids accepted before this service was renamed.  They are read-only
     #: compatibility paths; new state is always written under ``service_id``.
     legacy_service_ids: tuple[str, ...] = ()
+    cookie_service_id: str = ""
 
     def credential(self, slot: str = "default") -> Credential:
         return self.config.credential(
@@ -153,7 +154,7 @@ class ServiceContext:
     def cookie_path(self, profile: str = "") -> Path | None:
         """The cookie file in use for this service, if there is one."""
         return self.cookie_store.path_for(
-            self.service_id,
+            self.cookie_service_id or self.service_id,
             self.cookie_profile(profile),
             legacy_service_ids=self.legacy_service_ids,
         )
@@ -169,7 +170,7 @@ class ServiceContext:
         """
         try:
             return self.cookie_store.jar_for(
-                self.service_id,
+                self.cookie_service_id or self.service_id,
                 self.cookie_profile(profile),
                 legacy_service_ids=self.legacy_service_ids,
             )
@@ -178,7 +179,7 @@ class ServiceContext:
 
     def cookie_info(self, profile: str = ""):
         return self.cookie_store.info(
-            self.service_id,
+            self.cookie_service_id or self.service_id,
             self.cookie_profile(profile),
             legacy_service_ids=self.legacy_service_ids,
         )
@@ -187,7 +188,7 @@ class ServiceContext:
         """Write a session's cookies back, so a refreshed session survives."""
         return self.cookie_store.save(
             jar,
-            self.service_id,
+            self.cookie_service_id or self.service_id,
             self.cookie_profile(profile),
             legacy_service_ids=self.legacy_service_ids,
         )
@@ -403,6 +404,8 @@ class Service:
     #: Cookie storage owner when it intentionally differs from ``ID``. This is
     #: still a managed subdirectory name, never a caller-provided path.
     COOKIE_SERVICE_ID: str = ""
+    #: Optional private settings namespace independent of the public service ID.
+    SETTINGS_ID: str = ""
 
     #: Keep core's separate cookie-import menu entry for services whose cookie
     #: route is independent of their normal sign-in. A service with an explicit
@@ -942,7 +945,7 @@ class Service:
         service's account by accident.
         """
         profile = self.ctx.cookie_profile()
-        directory = self.ctx.cookie_store.directory_for(self.ID)
+        directory = self.ctx.cookie_store.directory_for(self.ctx.cookie_service_id or self.ID)
         existing = self.ctx.cookie_info()
         if existing is not None and existing.count:
             ctx.log(f"current cookies: {existing.line()}  ({existing.path})", "ok")
@@ -1833,7 +1836,7 @@ class ServiceRegistry:
         profile: str = "",
     ) -> Service:
         settings = Settings(
-            service_cls.ID,
+            getattr(service_cls, "SETTINGS_ID", "") or service_cls.ID,
             # with the config, so the CDM choices offer the devices that exist on
             # this machine rather than an empty list
             service_cls.setting_specs(config),

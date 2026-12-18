@@ -57,7 +57,7 @@ from .sabr_ump import (
     probe_sabr_ump_dvr_first_media_sequence,
     probe_sabr_ump_dvr_sequence_window,
 )
-from .transport_cipher import decrypt_transport_cipher_file, transport_cipher_context
+from .transport_cipher import decrypt_transport_cipher_file, transport_cipher_context, transport_fingerprint
 from .utils import (
     WINDOWS_INTERMEDIATE_PATH_LIMIT,
     bounded_child_path,
@@ -866,7 +866,7 @@ def _decrypt_transport_cipher_output(
     if hls_crypto is not None and _hls_method(hls_crypto.method) == "NONE":
         return
     context = transport_cipher_context(stream)
-    if context is None or context.get("decrypted"):
+    if context is None:
         return
     decrypt_transport_cipher_file(
         output_path,
@@ -875,7 +875,6 @@ def _decrypt_transport_cipher_output(
         cipher=str(context["cipher"]),
         codec=str(context.get("codec") or ""),
     )
-    context["decrypted"] = True
 
 
 def _copy_stream_part_to_output(
@@ -1979,6 +1978,7 @@ def _stream_resume_identity(stream: StreamInfo) -> str:
     payload = {
         "manifest_type": stream.manifest_type,
         "source_version": str(stream.extra.get("source_version") or ""),
+        **({"transport": scope} if (scope := transport_fingerprint(stream)) else {}),
         "media_type": stream.media_type,
         "url": _resume_url_key(stream.url),
         "original_url": _resume_url_key(stream.original_url),
@@ -2261,6 +2261,7 @@ def _vod_part_fingerprints(stream: StreamInfo, segments: list[SegmentInfo]) -> l
     fingerprints = []
     init = ""
     track_kid = str(stream.extra.get("key_id") or stream.extra.get("kid") or "")
+    transport = transport_fingerprint(stream)
     for segment in segments:
         inline = hashlib.sha256(segment.data).hexdigest() if segment.data is not None else None
         scheme = _hls_method(segment.encryption_scheme or stream.encryption_scheme)
@@ -2277,6 +2278,8 @@ def _vod_part_fingerprints(stream: StreamInfo, segments: list[SegmentInfo]) -> l
             segment.gap, segment.discontinuity_after, segment.allow_range_status_200,
             stream.vod_resume_generation if opaque_crypto else "",
         )
+        if transport:
+            identity = (*identity, transport)
         value = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         if segment.index == -1:
             init = value if inline is not None else f"{value}:{stream.vod_resume_generation}"
@@ -4611,7 +4614,7 @@ def _default_extension(stream: StreamInfo) -> str:
         return "eac3"
     if extension in {"ts", "mp3", "flac", "m4a", "mp4", "aac", "ac3", "eac3", "vtt", "srt", "ass", "ssa", "ttml", "webm"}:
         return extension
-    if stream.media_type == "subtitle":
+    if stream.media_type in {"subtitle", "subtitles", "text"}:
         codec = (stream.codecs or "").lower()
         if codec in {"ass", "ssa"}:
             return codec

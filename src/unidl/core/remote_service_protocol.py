@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import ipaddress
 import json
 import re
@@ -296,6 +297,26 @@ class RemoteServiceServerSpec:
     def is_cookie_read_allowed(self, service_id: str) -> bool:
         return str(service_id or "").strip().lower() in set(self.cookie_read_allowed)
 
+    def permits_cookie_use(self, descriptor: RemoteServiceDescriptor) -> bool:
+        return "cookies" in descriptor.permissions and (
+            self.is_official or "cookies" in self.approved_permissions
+        )
+
+    def permits_cookie_read(self, descriptor: RemoteServiceDescriptor) -> bool:
+        return (
+            "read_cookies" in descriptor.permissions
+            and self.is_cookie_read_allowed(descriptor.id)
+            and (self.is_official or "read_cookies" in self.approved_permissions)
+        )
+
+    def state_id(self, service_id: str) -> str:
+        """Own local state by source and credential, independently of UI labels."""
+        if self.is_official:
+            return make_safe_remote_service_id(self, service_id)
+        scope = (self.effective_cache_key, self.endpoint.rstrip("/"), self.token, service_id)
+        digest = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32]
+        return f"ursp_{self.slug[:24]}_{digest}"
+
     def needs_permission_review(self, descriptor: RemoteServiceDescriptor) -> bool:
         """True when a third-party service requests unapproved hosts or sensitive permissions."""
         if self.is_official:
@@ -313,10 +334,16 @@ class RemoteServiceServerSpec:
 
 
 def make_safe_remote_service_id(server: RemoteServiceServerSpec, remote_service_id: str) -> str:
-    """Produce a filesystem-safe, Registry-compatible ID without colons."""
-    clean_svc = _SLUG_RE.sub("_", remote_service_id.strip().lower()).strip("_") or "service"
+    """Keep simple historical IDs and disambiguate lossy slug conversions."""
+    raw = remote_service_id.strip().lower()
+    clean_svc = _SLUG_RE.sub("_", raw).strip("_") or "service"
     if server.is_official:
-        return f"remote_{clean_svc}"
+        # Both separators are valid registry characters. Do not merge two IDs.
+        return "remote_" + (raw if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", raw) else clean_svc)
+    # Custom services historically used underscores for single hyphens.
+    # Reserve a double separator for IDs that do not round trip.
+    if raw != clean_svc.replace("_", "-"):
+        clean_svc += "__" + hashlib.sha256(raw.encode()).hexdigest()[:16]
     return f"remote_{server.slug}_{clean_svc}"
 
 

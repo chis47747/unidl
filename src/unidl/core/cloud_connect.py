@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 import requests
 
 from .network import NetworkSession
+from .remote_service_protocol import RemoteServiceDescriptor
 
 DEFAULT_CLOUD_SERVER_URL = "https://api.unidlapp.com"
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -203,8 +204,12 @@ def probe_cloud_server(
     services: list[dict[str, Any]] = []
     if isinstance(raw_services, list):
         for item in raw_services:
-            if isinstance(item, dict) and str(item.get("id") or "").strip():
+            if isinstance(item, dict) and RemoteServiceDescriptor.from_dict(item) is not None:
                 services.append(dict(item))
+        if raw_services and not services:
+            # A nonempty but unusable list is not an authoritative revocation.
+            # Keep the last usable endpoint and catalog while refreshing quota.
+            services_endpoint = ""
 
     raw_drm_systems = payload.get("drm_systems")
     drm_systems: list[dict[str, Any]] = []
@@ -223,7 +228,7 @@ def probe_cloud_server(
         devices=tuple(devices),
         services_endpoint=services_endpoint,
         services=tuple(services),
-        services_present="services" in payload and isinstance(raw_services, list),
+        services_present=isinstance(raw_services, list) and (not raw_services or bool(services)),
         custom_drm_endpoint=custom_drm_endpoint,
         drm_systems=tuple(drm_systems),
         drm_systems_present="drm_systems" in payload and isinstance(raw_drm_systems, list),

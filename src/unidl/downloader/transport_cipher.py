@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,6 @@ from Crypto.Cipher import AES
 
 AES_CTR_CIPHER = "aes-ctr"
 SUPPORTED_TRANSPORT_CIPHERS = (AES_CTR_CIPHER,)
-_DECRYPTED_FILES: set[tuple[str, str, str, str, int, int, int, int]] = set()
 
 
 class TransportCipherError(ValueError):
@@ -21,27 +22,27 @@ def transport_cipher_context(stream: Any) -> dict[str, Any] | None:
     """Read a validated ``transport_cipher`` descriptor from ``stream.extra['raw']``."""
     extra = getattr(stream, "extra", None)
     raw = extra.get("raw") if isinstance(extra, dict) else None
-    value = raw.get("transport_cipher") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or "transport_cipher" not in raw:
+        return None
+    value = raw["transport_cipher"]
     if not isinstance(value, dict):
-        return None
-    cipher = str(value.get("cipher") or "").strip().casefold()
-    key = str(value.get("key") or "").strip()
-    iv = str(value.get("iv") or "").strip()
-    if cipher not in SUPPORTED_TRANSPORT_CIPHERS or len(key) != 32 or len(iv) != 32:
-        return None
-    try:
-        key_bytes = bytes.fromhex(key)
-        iv_bytes = bytes.fromhex(iv)
-    except ValueError:
-        return None
-    if len(key_bytes) != 16 or len(iv_bytes) != 16:
-        return None
-    value["cipher"] = cipher
-    value["key"] = key.casefold()
-    value["iv"] = iv.casefold()
-    value["codec"] = str(value.get("codec") or "").strip().casefold()
-    value["decrypted"] = bool(value.get("decrypted"))
-    return value
+        raise TransportCipherError("Invalid transport cipher descriptor")
+    # The manifest describes the source, never the state of a particular output.
+    return {
+        "cipher": _validate_cipher(value.get("cipher")),
+        "key": _hex_bytes(value.get("key"), label="key", expected_len=16).hex(),
+        "iv": _hex_bytes(value.get("iv"), label="IV", expected_len=16).hex(),
+        "codec": str(value.get("codec") or getattr(stream, "extension", "") or "").strip().casefold(),
+    }
+
+
+def transport_fingerprint(stream: Any) -> str:
+    """Versioned resume scope. No raw transport parameters in checkpoint files."""
+    context = transport_cipher_context(stream)
+    if context is None:
+        return ""
+    payload = json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(b"transport-assembled-v1\0" + payload).hexdigest()
 
 
 def decrypt_transport_cipher_bytes(
@@ -70,7 +71,7 @@ def decrypt_transport_cipher_file(
 ) -> Path:
     """Atomically decrypt one assembled media file in place."""
     source = Path(path)
-    algo = _validate_cipher(cipher)
+    _validate_cipher(cipher)
     key = _hex_bytes(key_hex, label="key", expected_len=16)
     iv = _hex_bytes(iv_hex, label="IV", expected_len=16)
     if not source.is_file():
@@ -78,58 +79,36 @@ def decrypt_transport_cipher_file(
     stat = source.stat()
     if stat.st_size == 0:
         raise TransportCipherError("Transport-encrypted media file is empty")
-    identity = (
-        str(source.resolve()),
-        algo,
-        key.hex(),
-        iv.hex(),
-        int(stat.st_dev),
-        int(stat.st_ino),
-        int(stat.st_size),
-        int(stat.st_mtime_ns),
-    )
-    if identity in _DECRYPTED_FILES:
-        return source
     if _looks_like_json_error(source):
         raise TransportCipherError(
             "Media CDN returned a JSON error instead of encrypted media; the URL may have expired"
         )
     if _looks_like_clear_media(source, codec or source.suffix):
-        _DECRYPTED_FILES.add(identity)
         return source
 
-    temporary = source.with_name(f".{source.name}.tcipher.tmp")
-    temporary.unlink(missing_ok=True)
+    temporary = None
     stream_cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=int.from_bytes(iv, "big"))
     try:
-        with source.open("rb") as input_file, temporary.open("wb") as output_file:
+        with source.open("rb") as input_file, tempfile.NamedTemporaryFile(
+            dir=source.parent, suffix=source.suffix, delete=False,
+        ) as output_file:
+            temporary = Path(output_file.name)
             while True:
                 chunk = input_file.read(1024 * 1024)
                 if not chunk:
                     break
                 output_file.write(stream_cipher.decrypt(chunk))
             output_file.flush()
+        if not _looks_like_clear_media(temporary, codec or source.suffix):
+            raise TransportCipherError("Transport output is not recognizable media; source retained")
         temporary.replace(source)
-        replaced = source.stat()
-        _DECRYPTED_FILES.add(
-            (
-                str(source.resolve()),
-                algo,
-                key.hex(),
-                iv.hex(),
-                int(replaced.st_dev),
-                int(replaced.st_ino),
-                int(replaced.st_size),
-                int(replaced.st_mtime_ns),
-            )
-        )
     except (OSError, ValueError) as exc:
-        temporary.unlink(missing_ok=True)
         if isinstance(exc, TransportCipherError):
             raise
         raise TransportCipherError(f"Stream transport decryption failed: {exc}") from exc
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return source
 
 
@@ -172,17 +151,34 @@ def _looks_like_json_error(path: Path) -> bool:
 def _looks_like_clear_media(path: Path, codec: str) -> bool:
     try:
         with path.open("rb") as input_file:
-            prefix = input_file.read(16)
+            prefix = input_file.read(512)
     except OSError as exc:
         raise TransportCipherError(f"Could not inspect media file: {exc}") from exc
+    # A format sanity check, not authentication. Require a real container or
+    # frame header before replacing the input, including for raw ADTS audio.
     kind = str(codec or "").casefold().lstrip(".")
+    if len(prefix) < 8:
+        return False
     if prefix.startswith(b"fLaC"):
         return True
-    if kind in {"ogg", "opus", "vorbis"} and prefix.startswith(b"OggS"):
+    if kind == "flac":
+        return False
+    if prefix[4:8] in {b"ftyp", b"styp", b"moof", b"moov", b"free", b"mdat"}:
         return True
-    if kind in {"mp3", "aac"} and prefix.startswith(b"ID3"):
+    if prefix.startswith((b"OggS", b"\x1aE\xdf\xa3", b"FORM", b"caff")):
         return True
-    return kind in {"mp4", "m4a", "aac", "alac"} and len(prefix) >= 8 and prefix[4:8] == b"ftyp"
+    if prefix.startswith(b"RIFF") and prefix[8:12] in {b"WAVE", b"AVI "}:
+        return True
+    if prefix.startswith(b"ID3") and len(prefix) >= 10 and prefix[3] in {2, 3, 4}:
+        return not any(b & 0x80 for b in prefix[6:10])
+    if prefix[0] == 0xFF and prefix[1] & 0xF6 == 0xF0:
+        size = ((prefix[3] & 3) << 11) | (prefix[4] << 3) | (prefix[5] >> 5)
+        return (prefix[2] >> 2) & 15 < 13 and 7 <= size <= path.stat().st_size
+    if prefix[0] == 0xFF and prefix[1] & 0xE0 == 0xE0 and prefix[1] & 6:
+        return prefix[1] & 0x18 != 8 and prefix[2] >> 4 != 15 and prefix[2] & 12 != 12
+    if prefix.startswith((b"\x0b\x77", b"\x7f\xfe\x80\x01", b"\x00\x00\x00\x01")):
+        return True
+    return len(prefix) > 376 and prefix[0] == prefix[188] == prefix[376] == 0x47
 
 
 __all__ = [
