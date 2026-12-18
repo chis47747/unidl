@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.9.3] - 2026-12-18
+
+### Remote services
+
+- Added multi-select settings and recognized sign-in from local tokens or cookies for hybrid remote services.
+- Improved playback compatibility by passing selected-track and license metadata through the remote service client.
+
+### Downloads
+
+- Added support for media streams that advertise standard AES-CTR transport encryption.
+- Removed leading ID3 tags when assembling packed HLS audio and standardized the EC-3 output extension as `.eac3`.
+
+### Rust crypto kernel
+
+- Included the unchanged Rust 0.1.1 binaries for macOS, Linux, and Windows on x86-64 and ARM64, with a SHA-256 checksum manifest, in the GitHub Release.
+
 ## [2.9.2] - 2026-12-17
 
 ### Remote services

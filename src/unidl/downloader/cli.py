@@ -163,6 +163,7 @@ from .sample_cbc import decrypt_sample_cbc_fmp4_parts
 from .selection import SelectionOptions, select_streams
 from .subtitles import SubtitleConversionError, convert_subtitle_file
 from .track_resume import TrackCheckpoint, task_cache_lock
+from .transport_cipher import decrypt_transport_cipher_file, transport_cipher_context
 from .utils import (
     WINDOWS_INTERMEDIATE_PATH_LIMIT,
     bounded_child_path,
@@ -2547,6 +2548,18 @@ def _download_selected_stream(
     if cached is not None:
         cached_path = cached.path
         cleanup_paths = list(cached.cleanup_paths)
+        tcipher = transport_cipher_context(stream)
+        if tcipher and not checkpoint.reached("ready") and not args.no_decrypt and not tcipher.get("decrypted"):
+            with status.spinning("Cached ✓", "Decrypting transport stream {spinner}"):
+                cached_path = decrypt_transport_cipher_file(
+                    cached_path,
+                    str(tcipher["key"]),
+                    str(tcipher["iv"]),
+                    cipher=str(tcipher["cipher"]),
+                    codec=str(tcipher.get("codec") or ""),
+                )
+            tcipher["decrypted"] = True
+            status.update("Cached ✓", "Decrypted ✓")
         audio_result = postprocess_audio_vivid(
             cached_path,
             stream,
@@ -2727,6 +2740,20 @@ def _download_selected_stream(
         audio_periods = None if args.no_decrypt else _dash_audio_section_durations(stream)
         if audio_periods and len(result.sections or []) != len(audio_periods):
             raise RuntimeError("DASH audio period windows do not match the downloaded sections.")
+        tcipher = transport_cipher_context(stream)
+        if tcipher and not args.no_decrypt and not tcipher.get("decrypted"):
+            with status.spinning("Downloaded ✓", "Decrypting transport stream {spinner}"):
+                current_path = decrypt_transport_cipher_file(
+                    current_path,
+                    str(tcipher["key"]),
+                    str(tcipher["iv"]),
+                    cipher=str(tcipher["cipher"]),
+                    codec=str(tcipher.get("codec") or ""),
+                )
+            tcipher["decrypted"] = True
+            status.set_path(current_path)
+            status.update("Downloaded ✓", "Transport clear ✓")
+            _log_line(args, f"Stream transport decrypted ({tcipher['cipher']})")
         if _is_sabr_stream(stream):
             _apply_sniffed_sabr_container_from_path(stream, current_path)
         status.set_path(current_path)
@@ -6228,6 +6255,8 @@ def _validate_audio_format_request(streams, args: argparse.Namespace) -> None:
         raise ValueError(f"--audio-format {output_format} live recording cannot be combined with --live-pipe-mux.")
     if getattr(args, "no_decrypt", False) and any(getattr(stream, "encrypted", False) for stream in audio_streams):
         raise ValueError(f"--audio-format {output_format} cannot transcode encrypted audio with --no-decrypt.")
+    if getattr(args, "no_decrypt", False) and any(transport_cipher_context(stream) for stream in audio_streams):
+        raise ValueError(f"--audio-format {output_format} cannot transcode transport-encrypted audio with --no-decrypt.")
 
 
 def _apply_audio_metadata_file(streams, input_path: str | Path) -> dict:

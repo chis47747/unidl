@@ -162,7 +162,7 @@ def validated_setting_specs(raw: object) -> tuple[dict[str, Any], ...]:
                 int(spec.get("default") or 0)
             except (ValueError, TypeError, OverflowError):
                 continue
-        elif kind == "choice":
+        elif kind in {"choice", "multi"}:
             choices = spec.get("choices")
             if not isinstance(choices, (list, tuple)) or not choices:
                 continue

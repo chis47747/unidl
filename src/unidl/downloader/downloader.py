@@ -57,6 +57,7 @@ from .sabr_ump import (
     probe_sabr_ump_dvr_first_media_sequence,
     probe_sabr_ump_dvr_sequence_window,
 )
+from .transport_cipher import decrypt_transport_cipher_file, transport_cipher_context
 from .utils import (
     WINDOWS_INTERMEDIATE_PATH_LIMIT,
     bounded_child_path,
@@ -567,7 +568,12 @@ def download_stream(
         if (max_speed or runtime is not None)
         else None
     )
-    if downloader == "auto":
+    transport_cipher = transport_cipher_context(stream)
+    if transport_cipher and not assemble_output:
+        raise DownloadError("Transport cipher decryption requires assembled output", url=stream.url)
+    if transport_cipher:
+        downloader = "python"
+    elif downloader == "auto":
         downloader = "python"
     prefer_curl = _should_prefer_curl(stream)
     if host_limiter is None:
@@ -597,6 +603,7 @@ def download_stream(
                 gate=gate,
                 assemble_output=assemble_output,
                 check_segments_count=check_segments_count,
+                strip_leading_id3=_is_packed_hls_audio_stream(stream),
             )
         except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
             if not (keep_temp or resume) and temp_root.exists():
@@ -628,6 +635,8 @@ def download_stream(
             progress_bytes=progress_bytes,
             host_limiter=host_limiter,
         )
+        _strip_leading_id3_in_place(stream, output_path)
+        _decrypt_transport_cipher_output(stream, output_path, hls_crypto=hls_crypto)
         final_size = output_path.stat().st_size if output_path.exists() else size
         _emit_progress(progress, stream, 1, 1, final_size, final_size, start, done=True)
         return DownloadResult(stream=stream, path=output_path)
@@ -670,8 +679,10 @@ def download_stream(
                 downloaded_bytes = progress_bytes.total if progress_bytes is not None else size
                 _emit_progress(progress, stream, completed, len(urls), downloaded_bytes, total_bytes, start)
             if assemble_output:
+                strip_id3 = _is_packed_hls_audio_stream(stream)
                 with output_path.open("wb") as output:
-                    _copy_stream_part_to_output(part_paths[0], output, segment=urls[0])
+                    _copy_stream_part_to_output(part_paths[0], output, segment=urls[0], strip_leading_id3=strip_id3)
+                _decrypt_transport_cipher_output(stream, output_path, hls_crypto=hls_crypto)
                 final_size = output_path.stat().st_size
             else:
                 final_size = _downloaded_part_paths_size(part_paths)
@@ -807,9 +818,11 @@ def download_stream(
         if len(part_paths) != len(urls):
             urls = _segment_urls(stream)
         if assemble_output:
+            strip_id3 = _is_packed_hls_audio_stream(stream)
             with output_path.open("wb") as output:
                 for part_path, segment in zip(part_paths, urls, strict=False):
-                    _copy_stream_part_to_output(part_path, output, segment=segment)
+                    _copy_stream_part_to_output(part_path, output, segment=segment, strip_leading_id3=strip_id3)
+            _decrypt_transport_cipher_output(stream, output_path, hls_crypto=hls_crypto)
             sections = _write_section_outputs(output_path, part_paths, urls)
             final_size = output_path.stat().st_size
         else:
@@ -844,15 +857,37 @@ def _validate_striped_blowfish_input(stream: StreamInfo, hls_crypto: HlsCrypto |
         raise DownloadError("BF_CBC_STRIPE requires one complete file; live, multipart and byte-range inputs are not supported.", url=stream.url)
 
 
+def _decrypt_transport_cipher_output(
+    stream: StreamInfo,
+    output_path: Path,
+    *,
+    hls_crypto: HlsCrypto | None = None,
+) -> None:
+    if hls_crypto is not None and _hls_method(hls_crypto.method) == "NONE":
+        return
+    context = transport_cipher_context(stream)
+    if context is None or context.get("decrypted"):
+        return
+    decrypt_transport_cipher_file(
+        output_path,
+        str(context["key"]),
+        str(context["iv"]),
+        cipher=str(context["cipher"]),
+        codec=str(context.get("codec") or ""),
+    )
+    context["decrypted"] = True
+
+
 def _copy_stream_part_to_output(
     path: Path,
     output,
     *,
     segment: SegmentInfo | None = None,
+    strip_leading_id3: bool = False,
 ) -> None:
     if segment is not None and segment.index == -1 and copy_gzip_mp4_init(path, output):
         return
-    _copy_file_to_output(path, output)
+    _copy_file_to_output(path, output, strip_leading_id3=strip_leading_id3)
 
 
 def _downloaded_part_paths_size(part_paths: list[Path]) -> int:
@@ -4390,6 +4425,7 @@ def _download_with_aria2c(
     gate: Callable[[], None] | None = None,
     assemble_output: bool = True,
     check_segments_count: bool = True,
+    strip_leading_id3: bool = False,
 ) -> None:
     executable = shutil.which("aria2c") or shutil.which("aria2")
     if not executable:
@@ -4490,7 +4526,7 @@ def _download_with_aria2c(
     if assemble_output:
         with output_path.open("wb") as output:
             for part, segment in zip(part_paths, segments, strict=True):
-                _copy_stream_part_to_output(part, output, segment=segment)
+                _copy_stream_part_to_output(part, output, segment=segment, strip_leading_id3=strip_leading_id3)
 
 
 def _output_path(stream: StreamInfo, output_dir: str | Path, filename: str | None) -> Path:
@@ -4507,15 +4543,72 @@ def _output_path(stream: StreamInfo, output_dir: str | Path, filename: str | Non
     return unique_path(bounded_path(candidate, max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT))
 
 
-def _copy_file_to_output(path: Path, output) -> None:
+def _id3v2_prefix_length(source) -> int:
+    source.seek(0, 2)
+    total = source.tell()
+    offset = 0
+    while True:
+        if offset + 10 > total:
+            return offset
+        source.seek(offset)
+        header = source.read(10)
+        if len(header) < 10 or header[:3] != b"ID3":
+            return offset
+        if any(byte & 0x80 for byte in header[6:10]):
+            return offset
+        size = 0
+        for byte in header[6:10]:
+            size = (size << 7) | byte
+        footer = 10 if (header[3] == 4 and (header[5] & 0x10)) else 0
+        next_offset = offset + 10 + size + footer
+        if next_offset > total:
+            return offset
+        offset = next_offset
+
+
+def _strip_leading_id3_in_place(stream: StreamInfo, output_path: Path) -> None:
+    if not _is_packed_hls_audio_stream(stream) or not output_path.is_file():
+        return
+    tmp_path = None
+    try:
+        with output_path.open("rb") as source:
+            skip = _id3v2_prefix_length(source)
+            if skip <= 0:
+                return
+            tmp_path = output_path.with_suffix(f"{output_path.suffix}.noid3")
+            with tmp_path.open("wb") as dst:
+                source.seek(skip)
+                shutil.copyfileobj(source, dst, length=1024 * 1024)
+        # Windows may refuse to replace the destination while it is open.
+        os.replace(tmp_path, output_path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _copy_file_to_output(path: Path, output, *, strip_leading_id3: bool = False) -> None:
     with path.open("rb") as source:
+        if strip_leading_id3:
+            skip = _id3v2_prefix_length(source)
+            source.seek(skip)
         shutil.copyfileobj(source, output, length=1024 * 1024)
+
+
+def _is_packed_hls_audio_stream(stream: StreamInfo) -> bool:
+    return (
+        getattr(stream, "manifest_type", None) == "hls"
+        and getattr(stream, "media_type", None) == "audio"
+        and not getattr(stream, "encrypted", False)
+        and _default_extension(stream) in {"aac", "ac3", "eac3"}
+    )
 
 
 def _default_extension(stream: StreamInfo) -> str:
     extension = (stream.extension or "").lower()
     if extension == "bbts":
         return "ts"
+    if extension == "ec3":
+        return "eac3"
     if extension in {"ts", "mp3", "flac", "m4a", "mp4", "aac", "ac3", "eac3", "vtt", "srt", "ass", "ssa", "ttml", "webm"}:
         return extension
     if stream.media_type == "subtitle":

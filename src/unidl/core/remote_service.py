@@ -24,7 +24,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -112,6 +112,21 @@ def format_access_revoked_error(service_name: str, *, fallback: str = "") -> str
     )
 
 
+def _supported_transport_ciphers() -> list[str]:
+    """Advertise local stream transport ciphers only when the active downloader supports them."""
+    import sys
+
+    try:
+        from ..downloader.transport_cipher import SUPPORTED_TRANSPORT_CIPHERS
+    except Exception:
+        return []
+    for mod_name in ("unidl.downloader.downloader", "unidl.downloader.cli"):
+        loaded = sys.modules.get(mod_name)
+        if loaded is not None and not hasattr(loaded, "transport_cipher_context"):
+            return []
+    return list(SUPPORTED_TRANSPORT_CIPHERS)
+
+
 def verify_remote_service_access(
     server: RemoteServiceServerSpec,
     descriptor: RemoteServiceDescriptor,
@@ -134,7 +149,7 @@ def verify_remote_service_access(
     if owns:
         http.trust_env = False
     client_ver = current_client_version()
-    client_caps: dict[str, Any] = {}
+    client_caps: dict[str, Any] = {"transport_ciphers": _supported_transport_ciphers()}
     if client_ver:
         client_caps["client_version"] = client_ver
     deadline = max(3.0, min(float(timeout), float(server.timeout)))
@@ -582,6 +597,7 @@ class RemoteServiceSessionClient:
             "cdm_op": True,
             "drm_op": True,
             "custom_drm_override": custom_drm_overrides,
+            "transport_ciphers": _supported_transport_ciphers(),
             "gzip_body": True,
             "max_response_bytes": DEFAULT_MAX_RESPONSE_BYTES,
         }
@@ -1153,6 +1169,76 @@ def _parse_iso_dt(value: Any) -> datetime | None:
         return None
 
 
+def _apply_remote_drm_context_fields(context: dict[str, Any], raw_drm: Mapping[str, Any]) -> None:
+    """Copy standard multi-header/KID DRM hints supplied by a URSP service."""
+    for list_key in ("pssh_values", "wrm_headers", "playready_psshs", "license_track_kids", "mpd_kids"):
+        raw_list = raw_drm.get(list_key)
+        if isinstance(raw_list, (list, tuple)):
+            cleaned = [str(item).strip() for item in raw_list if str(item or "").strip()]
+            if cleaned:
+                context[list_key] = cleaned
+    raw_aliases = raw_drm.get("kid_aliases")
+    if isinstance(raw_aliases, Mapping):
+        aliases: dict[str, list[str]] = {}
+        for src_raw, targets_raw in raw_aliases.items():
+            src = str(src_raw or "").strip().lower().replace("-", "")
+            if len(src) != 32:
+                continue
+            target_items = (
+                targets_raw
+                if isinstance(targets_raw, (list, tuple, set))
+                else [targets_raw]
+            )
+            cleaned_targets = list(
+                dict.fromkeys(
+                    t
+                    for raw_t in target_items
+                    if (t := str(raw_t or "").strip().lower().replace("-", ""))
+                    and len(t) == 32
+                )
+            )
+            if cleaned_targets:
+                aliases[src] = cleaned_targets
+        if aliases:
+            context["kid_aliases"] = aliases
+    raw_local_auths = raw_drm.get("local_drm_authorizations")
+    if isinstance(raw_local_auths, (list, tuple)):
+        cleaned_auths: list[dict[str, Any]] = []
+        for item in raw_local_auths:
+            if not isinstance(item, Mapping):
+                continue
+            entry: dict[str, Any] = {
+                "system": str(item.get("system") or "").strip().lower(),
+                "init_data": item.get("init_data"),
+                "pssh": item.get("pssh"),
+                "wrm_header": item.get("wrm_header"),
+                "kind": str(item.get("kind") or "").strip().lower(),
+            }
+            item_kids = item.get("mpd_kids")
+            if isinstance(item_kids, (list, tuple)):
+                entry["mpd_kids"] = [str(k).strip() for k in item_kids if str(k or "").strip()]
+            cleaned_auths.append(entry)
+        if cleaned_auths:
+            context["local_drm_authorizations"] = cleaned_auths
+    if raw_drm.get("selected_license_pssh"):
+        context["selected_license_pssh"] = True
+
+
+def _map_single_key_to_kids(pairs: list[str], mpd_kids: Any) -> list[str]:
+    """Map a single-key local ticket pair onto manifest default KIDs when they differ."""
+    kids = [
+        str(kid).strip().lower().replace("-", "")
+        for kid in (mpd_kids or ())
+        if str(kid or "").strip()
+    ]
+    if not kids or len(pairs) != 1 or ":" not in pairs[0]:
+        return pairs
+    ticket_kid, key_hex = pairs[0].split(":", 1)
+    norm_ticket = ticket_kid.strip().lower().replace("-", "")
+    mapped = [f"{kid}:{key_hex}" for kid in kids if kid != norm_ticket]
+    return [*mapped, *pairs]
+
+
 def _deserialize_playback(doc: Mapping[str, Any], default_service_id: str) -> tuple[Playback, str]:
     raw_title = doc.get("title") if isinstance(doc.get("title"), Mapping) else {}
     kind_raw = str(raw_title.get("kind") or "movie").strip().lower()
@@ -1204,6 +1290,7 @@ def _deserialize_playback(doc: Mapping[str, Any], default_service_id: str) -> tu
             ctx_dict["ursp_license_handle"] = str(raw_drm["license_handle"])
         if doc.get("playback_handle"):
             ctx_dict["ursp_playback_handle"] = str(doc["playback_handle"])
+        _apply_remote_drm_context_fields(ctx_dict, raw_drm)
         drm = DrmInfo(
             system=str(raw_drm["system"]).lower() if raw_drm.get("system") else None,
             pssh=raw_drm.get("pssh"),
@@ -1246,6 +1333,7 @@ def _deserialize_playback(doc: Mapping[str, Any], default_service_id: str) -> tu
         is_live=bool(doc.get("is_live", False)),
         drm=drm,
         keys=[str(k) for k in (doc.get("keys") or ())],
+        display_keys=[str(k) for k in (doc.get("display_keys") or ())],
         subtitle_references=sub_refs,
         chapters=chapters,
         attachments=attachments,
@@ -1333,6 +1421,34 @@ def _setting_specs_from_descriptor(desc: RemoteServiceDescriptor) -> list[Settin
                         "choice",
                         options=opts,
                         default=str(default) if default != "" else opts[0].value,
+                        help=help_text,
+                        resets_session=resets_session,
+                    )
+                )
+        elif kind == "multi":
+            raw_choices = raw.get("choices") or ()
+            opts = [
+                Option(str(c["value"]), str(c.get("label") or c["value"]))
+                if isinstance(c, Mapping)
+                else Option(str(c), str(c))
+                for c in raw_choices
+            ]
+            if opts:
+                allowed_vals = {o.value for o in opts}
+                if isinstance(default, (list, tuple, set, frozenset)):
+                    raw_defaults = [str(v) for v in default]
+                elif isinstance(default, str) and default.strip():
+                    raw_defaults = [p.strip() for p in default.replace("\n", ",").split(",")]
+                else:
+                    raw_defaults = []
+                valid_defaults = tuple(dict.fromkeys(v for v in raw_defaults if v in allowed_vals))
+                out.append(
+                    Setting(
+                        key,
+                        label,
+                        "multi",
+                        options=opts,
+                        default=valid_defaults,
                         help=help_text,
                         resets_session=resets_session,
                     )
@@ -1523,6 +1639,20 @@ class RemoteServiceProxy(Service):
             if info is not None and info.count > 0:
                 return AuthStatus(logged_in=True, label="Cookies ready")
             return AuthStatus(logged_in=False, label="Cookies needed")
+        if mode == "hybrid":
+            store = self._token_store_for_ursp()
+            if store.cache_dir.is_dir():
+                for path in store.cache_dir.iterdir():
+                    if not path.name.lower().endswith(".json") or path.is_symlink():
+                        continue
+                    if _usable_token(_read_token(store, path.name)):
+                        return live or AuthStatus(logged_in=True, label="Signed in (local token)", logout_available=True)
+            info = self.ctx.cookie_store.info(self._cookie_service_id(), self.ctx.cookie_profile())
+            if info is not None and info.count > 0:
+                return live or AuthStatus(logged_in=True, label="Cookies ready", logout_available=False)
+            if live is not None:
+                return live
+            return AuthStatus(logged_in=False, label="Not signed in")
         store = self._token_store_for_ursp()
         has_files = False
         if store.cache_dir.is_dir():
@@ -1567,7 +1697,8 @@ class RemoteServiceProxy(Service):
         # client-owned settings appended by Service.setting_specs().
         for spec in self.SETTINGS or _setting_specs_from_descriptor(desc):
             if not _is_protected_remote_setting_key(spec.key):
-                out[spec.key] = self.settings.get(spec.key, spec.default)
+                val = self.settings.get(spec.key, spec.default)
+                out[spec.key] = list(val) if isinstance(val, tuple) else val
         out["drm_system"] = self.drm_system()
         return out
 
@@ -1983,6 +2114,22 @@ class RemoteServiceProxy(Service):
         return self.reauthorize_playback(playback, request, log)
 
     def prepare_drm(self, playback: Playback, tracks, log: Callable[[str], None]) -> None:
+        selected_streams = getattr(tracks, "selected", None) if tracks is not None else None
+        if selected_streams is None and tracks is not None:
+            selected_streams = getattr(tracks, "streams", None)
+        if selected_streams is None and isinstance(tracks, (list, tuple)):
+            selected_streams = tracks
+        if playback.drm is not None and selected_streams:
+            media_types = sorted(
+                {
+                    str(getattr(stream, "media_type", "") or "").strip().lower()
+                    for stream in selected_streams
+                    if str(getattr(stream, "media_type", "") or "").strip()
+                }
+            )
+            if media_types:
+                playback.drm.context["license_track_media_types"] = media_types
+
         desc = self.REMOTE_DESCRIPTOR
         client = self._active_client
         if desc is None or client is None or "prepare_drm" not in desc.hooks or not client.session_id:
@@ -1993,11 +2140,6 @@ class RemoteServiceProxy(Service):
         serialized_tracks: list[dict[str, Any]] = []
         session_fairplay_keys: list[list[str | None]] = []
         seen_session_fp: set[tuple[str, str | None]] = set()
-        selected_streams = getattr(tracks, "selected", None) if tracks is not None else None
-        if selected_streams is None and tracks is not None:
-            selected_streams = getattr(tracks, "streams", None)
-        if selected_streams is None and isinstance(tracks, (list, tuple)):
-            selected_streams = tracks
         for stream in (selected_streams or ()):
             segments = getattr(stream, "segments", None) or ()
             seg_uris: list[str] = []
@@ -2025,6 +2167,16 @@ class RemoteServiceProxy(Service):
                         session_fairplay_keys.append([fp_uri, fp_kid])
             kind_str = str(getattr(stream, "kind", "") or getattr(stream, "media_type", "") or "")
             media_type_str = str(getattr(stream, "media_type", "") or kind_str)
+            track_kids: list[str] = []
+            for raw_kid in (
+                getattr(stream, "key_id", None),
+                *(extra_map.get("key_ids") or ()),
+                extra_map.get("key_id"),
+                *(getattr(seg, "key_id", None) for seg in segments),
+            ):
+                text_kid = str(raw_kid or "").strip()
+                if text_kid and text_kid not in track_kids:
+                    track_kids.append(text_kid)
             track_doc: dict[str, Any] = {
                 "id": str(getattr(stream, "id", "") or ""),
                 "kind": kind_str,
@@ -2035,6 +2187,9 @@ class RemoteServiceProxy(Service):
                 "codec": str(getattr(stream, "codec", "") or getattr(stream, "codecs", "") or ""),
                 "language": str(getattr(stream, "language", "") or ""),
                 "key_id": str(getattr(stream, "key_id", "") or ""),
+                "key_ids": track_kids,
+                "bandwidth": int(getattr(stream, "bandwidth", 0) or 0),
+                "video_range": str(getattr(stream, "video_range", "") or ""),
                 "key_uris": seg_uris,
                 "has_segments": bool(segments),
                 "encrypted": bool(getattr(stream, "encrypted", False)),
@@ -2066,7 +2221,7 @@ class RemoteServiceProxy(Service):
         )
         drm_patch = res.get("drm")
         if not isinstance(drm_patch, Mapping) and any(
-            k in res for k in ("materials", "material", "keys", "clear", "pssh", "wrm_header")
+            k in res for k in ("materials", "material", "keys", "clear", "pssh", "wrm_header", "wrm_headers")
         ):
             drm_patch = res
         if isinstance(drm_patch, Mapping) and playback.drm is not None:
@@ -2086,6 +2241,16 @@ class RemoteServiceProxy(Service):
                 playback.drm.playready_custom_data = str(drm_patch["playready_custom_data"])
             if drm_patch.get("license_handle"):
                 playback.drm.context["ursp_license_handle"] = str(drm_patch["license_handle"])
+            if drm_patch.get("license_url"):
+                playback.drm.license_url = str(drm_patch["license_url"])
+            _apply_remote_drm_context_fields(playback.drm.context, drm_patch)
+            if selected_only and (
+                drm_patch.get("wrm_header")
+                or drm_patch.get("wrm_headers")
+                or drm_patch.get("pssh")
+                or drm_patch.get("pssh_values")
+            ):
+                playback.drm.context.setdefault("selected_license_pssh", True)
 
             raw_mats: list[Mapping[str, Any]] = []
             if isinstance(drm_patch.get("materials"), list):
@@ -2123,6 +2288,69 @@ class RemoteServiceProxy(Service):
                 playback.keys = list(
                     dict.fromkeys(str(k).strip() for k in drm_patch["keys"] if str(k).strip())
                 )
+
+    def format_keys(self, playback: Playback, keys: list[str]) -> list[str]:
+        drm = playback.drm
+        aliases = drm.context.get("kid_aliases") if drm is not None else None
+        if not isinstance(aliases, Mapping) or not aliases:
+            return list(keys)
+        formatted: list[str] = []
+        for entry in keys:
+            text = str(entry or "").strip()
+            kid_raw, sep, val = text.partition(":")
+            if sep:
+                norm_kid = kid_raw.strip().lower().replace("-", "")
+                mapped = aliases.get(norm_kid)
+                if isinstance(mapped, (list, tuple)) and mapped:
+                    for alias in mapped:
+                        pair = f"{alias}:{val}"
+                        if pair not in formatted:
+                            formatted.append(pair)
+                    continue
+                if isinstance(mapped, str) and mapped:
+                    pair = f"{mapped}:{val}"
+                    if pair not in formatted:
+                        formatted.append(pair)
+                    continue
+            if text and text not in formatted:
+                formatted.append(text)
+        return formatted
+
+    def resolve_keys(self, playback: Playback, log=None) -> list[str]:
+        """Resolve local non-networked DRM tickets (single or per-track) with KID mapping."""
+        drm = playback.drm
+        if drm is None or not drm.needs_license:
+            return []
+        raw_records = drm.context.get("local_drm_authorizations")
+        if not isinstance(raw_records, list) or not raw_records:
+            resolved = list(super().resolve_keys(playback, log=log) or [])
+            return _map_single_key_to_kids(resolved, drm.context.get("mpd_kids"))
+        records = list(raw_records)
+        if drm.context.get("license_inventory_mode") == "selected":
+            media_types = set(drm.context.get("license_track_media_types") or ())
+            if media_types:
+                records = [
+                    rec
+                    for rec in records
+                    if not str(rec.get("kind") or "") or str(rec.get("kind") or "") in media_types
+                ]
+        keys: list[str] = []
+        for rec in records:
+            auth_drm = DrmInfo(
+                system=str(rec.get("system") or drm.system or "").lower() or None,
+                init_data=rec.get("init_data"),
+                pssh=rec.get("pssh"),
+                wrm_header=rec.get("wrm_header"),
+                headers=dict(drm.headers),
+                context={**drm.context, "local_drm_authorizations": []},
+                cdm=drm.cdm,
+            )
+            if not auth_drm.needs_license:
+                continue
+            scoped = replace(playback, drm=auth_drm, keys=[])
+            resolved = list(super().resolve_keys(scoped, log=log) or [])
+            keys.extend(_map_single_key_to_kids(resolved, rec.get("mpd_kids")))
+        return list(dict.fromkeys(keys))
 
     def get_license(self, challenge: bytes, drm: DrmInfo) -> bytes:
         client = self._active_client
@@ -2229,7 +2457,7 @@ def build_remote_service_class(
     caps = set(descriptor.capabilities)
     cls_name = "Remote_" + re.sub(r"[^A-Za-z0-9_]", "_", safe_id)
     remote_settings = tuple(_setting_specs_from_descriptor(descriptor))
-    uses_cookies = descriptor.auth_mode in {"cookies", "optional"}
+    uses_cookies = descriptor.auth_mode in {"cookies", "optional", "hybrid"}
     has_cookie_perm = uses_cookies or any(
         p in descriptor.permissions for p in ("cookies", "read_cookies")
     )
