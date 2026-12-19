@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.9.7] - 2026-12-19
+
+### Remote UniDL accounts
+
+- Added browser sign-in with a one-time code fallback for SSH and terminals without a local callback.
+- Added an Account tab for viewing quota and managing API keys, invites, passwords, two-factor authentication, and sign-out.
+- Added Discord linking and trial activation for eligible accounts.
+- Kept account sessions separate from API key profiles and restricted account requests to the official portal.
+
+### Remote services
+
+- Improved compatibility with SmartDNS and clarified blocked-address errors.
+
+### Rust crypto kernel
+
+- Included the unchanged Rust 0.1.1 binaries for six platforms in the GitHub Release, along with their SHA-256 checksums.
+
 ## [2.9.6] - 2026-12-19
 
 ### Tracks and downloads

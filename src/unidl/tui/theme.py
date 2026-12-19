@@ -3414,6 +3414,17 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
 #remote-unidl-modal-fields #remote-unidl-modal-secret-row Input {
     width: 1fr;
 }
+#remote-unidl-auth-status,
+#remote-unidl-mfa-secret,
+#remote-unidl-reveal-value {
+    padding: 1 0;
+    height: auto;
+}
+#remote-unidl-mfa-qr {
+    padding: 0 0 1 0;
+    height: auto;
+    color: $foreground;
+}
 #remote-unidl-modal-toggle-row Button {
     width: auto;
     min-width: 8;

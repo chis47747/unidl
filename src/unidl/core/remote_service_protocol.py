@@ -386,15 +386,23 @@ def host_matches_pattern(
 
 
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
-# RFC 2544 benchmark range; universally used as the local TUN Fake-IP pool by
-# Clash / Mihomo / Surge / sing-box / Shadowrocket on macOS/Windows/Linux.
-_FAKE_IP_TUN_NET = ipaddress.IPv4Network("198.18.0.0/15")
+# Non-LAN special-use IPv4 pools commonly returned by local TUN Fake-IP or
+# VPN SmartPlay/SmartDNS transparent proxy resolvers for validated public
+# hostnames (still strictly rejected as raw IP literals):
+# - 198.18.0.0/15 (RFC 2544): Clash / Mihomo / Surge / sing-box / Shadowrocket
+# - 192.0.0.0/24  (RFC 6890 IETF protocol assignments): NordVPN SmartPlay DNS
+_FAKE_IP_TUN_NETS = (
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+)
 
 
 def _is_fake_ip_tun_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    return isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_TUN_NET
+    return isinstance(addr, ipaddress.IPv4Address) and any(
+        addr in net for net in _FAKE_IP_TUN_NETS
+    )
 
 
 def is_forbidden_ip(ip_str: str, *, allow_fake_ip_tun: bool = False) -> bool:
@@ -562,10 +570,11 @@ def check_host_public_ips(hostname: str, port: int = 443, *, via_proxy: bool = F
     - When ``via_proxy`` is True, DNS resolution occurs on the user's explicit
       proxy server, so local ``getaddrinfo`` is skipped after rejecting local
       hostnames and raw private IPs.
-    - Otherwise, local DNS results in the RFC 2544 Fake-IP TUN range
-      (``198.18.0.0/15``) are permitted so system TUN proxies (Clash / Surge /
-      sing-box) continue to route validated public hostnames while real LAN,
-      loopback, CGNAT, ULA, and cloud-metadata IPs remain strictly blocked.
+    - Otherwise, local DNS results in known non-LAN transparent proxy / Fake-IP
+      pools (``198.18.0.0/15`` for Clash/Surge/sing-box TUN, and
+      ``192.0.0.0/24`` for NordVPN SmartPlay DNS) are permitted so validated
+      public hostnames keep routing while real LAN, loopback, CGNAT, ULA, and
+      cloud-metadata IPs remain strictly blocked.
     """
     clean_host = str(hostname or "").strip().lower().rstrip(".")
     try:
@@ -606,7 +615,9 @@ def check_host_public_ips(hostname: str, port: int = 443, *, via_proxy: bool = F
         ip_str = str(sockaddr[0])
         if is_forbidden_ip(ip_str, allow_fake_ip_tun=True):
             raise UrspSandboxError(
-                f"Host '{hostname}' resolved to forbidden private/local IP",
+                f"Host '{hostname}' resolved to forbidden private/local IP ({ip_str}). "
+                "If you are using a VPN/proxy or SmartDNS/ad-blocker that maps domains to private IPs, "
+                "configure the proxy URL directly in UniDL Settings -> Proxy or exclude this domain.",
                 code="private_ip_blocked",
             )
 

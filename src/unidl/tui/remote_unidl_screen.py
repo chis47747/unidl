@@ -27,6 +27,15 @@ from ..core.cloud_connect import (
     probe_cloud_server,
 )
 from ..core.i18n import phrase, tr
+from ..core.remote_account import (
+    AccountApiKeyItem,
+    OAuthExchangeResult,
+    RemoteAccountClient,
+    RemoteAccountError,
+    RemoteAccountSnapshot,
+    RemoteAccountStore,
+    StoredAccountSession,
+)
 from ..core.remote_unidl import (
     CDM_TIER_BY_KEY,
     CDM_TIER_SPECS,
@@ -54,9 +63,18 @@ from .bidi import escape_markup, visual_markup
 from .chrome import Chrome, CloseMark, KeyBar, refresh_locale_widgets
 from .confirm_sensitive import ConfirmSensitive
 from .input import ClipboardInput as Input
+from .remote_account_modals import (
+    BrowserAuthModal,
+    ChangePasswordModal,
+    CreateCloudKeyModal,
+    DisableMfaModal,
+    EnableMfaModal,
+    NewCloudKeyRevealModal,
+    RedeemInviteModal,
+)
 from .settings_layout import label_width, section_header_markup, setting_row
 
-_VALID_TABS = ("overview", "cdm", "vaults", "services", "keys")
+_VALID_TABS = ("overview", "cdm", "vaults", "services", "keys", "account")
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +442,7 @@ class RemoteUniDLScreen(Screen[None]):
         Binding("2", "tab_vaults", "Vaults", show=False),
         Binding("3", "tab_services", "Services", show=False),
         Binding("4", "tab_keys", "API Keys", show=False),
+        Binding("5", "tab_account", "Account", show=False),
         Binding("k", "tab_keys", "API Keys", show=False),
         Binding("a", "add_key", "Add key", show=False),
         Binding("e", "edit_key", "Edit key", show=False),
@@ -441,16 +460,32 @@ class RemoteUniDLScreen(Screen[None]):
         self._gate_show_endpoint = False
         self._generation = 0
         self._manage_saved = False
+        self._manage_account = False
+        self._account_snapshot: RemoteAccountSnapshot | None = None
+        self._account_loading = False
+        self._account_error = ""
 
     def _cfg(self) -> RemoteUniDLConfig:
         return self.app.config.remote_unidl_config()
 
+    def _account_store(self) -> RemoteAccountStore:
+        return RemoteAccountStore(self.app.config.paths.tokens)
+
+    def _stored_account(self) -> StoredAccountSession | None:
+        return self._account_store().load()
+
     def _gate_visible(self) -> bool:
         cfg = self._cfg()
+        if self._manage_account:
+            return False
         return not cfg.keys or (cfg.disconnected and not self._manage_saved)
 
     def _managing_saved_only(self) -> bool:
-        return bool(self._manage_saved and self._cfg().disconnected)
+        return bool(self._manage_saved and self._cfg().disconnected and not self._manage_account)
+
+    def _managing_account_only(self) -> bool:
+        cfg = self._cfg()
+        return bool(self._manage_account and (not cfg.keys or cfg.disconnected))
 
     def compose(self) -> ComposeResult:
         yield Chrome(show_search=False, show_settings=False)
@@ -513,9 +548,20 @@ class RemoteUniDLScreen(Screen[None]):
             yield Static("", id="remote-unidl-gate-status")
             with HorizontalScroll(id="remote-unidl-gate-actions"):
                 yield Button(
-                    tr("remote_unidl.gate.activate"),
+                    tr(
+                        "remote_unidl.gate.signin_discord",
+                        default="Sign in with Discord / Account",
+                    ),
                     variant="primary",
+                    id="remote-unidl-gate-signin",
+                )
+                yield Button(
+                    tr("remote_unidl.gate.activate"),
                     id="remote-unidl-activate",
+                )
+                yield Button(
+                    tr("remote_unidl.tab.account", default="Account"),
+                    id="remote-unidl-gate-account",
                 )
                 yield Button(
                     tr("remote_unidl.keys.custom_endpoint_btn"),
@@ -528,7 +574,7 @@ class RemoteUniDLScreen(Screen[None]):
                     id="remote-unidl-gate-cancel",
                 )
 
-        # --- Unlocked 4-Tab Settings (CDM / Vaults / Services / API Keys) ---
+        # --- Unlocked 6-Tab Settings (Overview / CDM / Vaults / Services / API Keys / Account) ---
         with Vertical(id="remote-unidl-unlocked"):
             yield Tabs(
                 Tab(tr("remote_unidl.tab.overview"), id="remote-unidl-tab-overview"),
@@ -536,6 +582,7 @@ class RemoteUniDLScreen(Screen[None]):
                 Tab(tr("remote_unidl.tab.vaults"), id="remote-unidl-tab-vaults"),
                 Tab(tr("remote_unidl.tab.services"), id="remote-unidl-tab-services"),
                 Tab(tr("remote_unidl.tab.keys"), id="remote-unidl-tab-keys"),
+                Tab(tr("remote_unidl.tab.account", default="Account"), id="remote-unidl-tab-account"),
                 id="remote-unidl-tabs",
             )
             with VerticalScroll(id="settings-group-help-scroll", can_focus=False):
@@ -543,6 +590,23 @@ class RemoteUniDLScreen(Screen[None]):
             yield Static("", id="remote-unidl-status-banner")
             yield OptionList(id="remote-unidl-list")
             with HorizontalScroll(id="remote-unidl-actions"):
+                yield Button(
+                    tr("remote_unidl.acct.signin_btn", default="Sign in (Browser)"),
+                    variant="primary",
+                    id="remote-unidl-acct-signin",
+                )
+                yield Button(
+                    tr("remote_unidl.acct.create_key_btn", default="Create Cloud Key"),
+                    id="remote-unidl-acct-create-key",
+                )
+                yield Button(
+                    tr("remote_unidl.acct.redeem_btn", default="Redeem Invite"),
+                    id="remote-unidl-acct-redeem",
+                )
+                yield Button(
+                    tr("remote_unidl.acct.logout_btn", default="Sign Out Account"),
+                    id="remote-unidl-acct-logout",
+                )
                 yield Button(tr("remote_unidl.keys.action_add"), id="remote-unidl-add-key")
                 yield Button(tr("remote_unidl.keys.action_edit"), id="remote-unidl-edit-key")
                 yield Button(tr("remote_unidl.keys.action_toggle"), id="remote-unidl-toggle-key")
@@ -580,6 +644,8 @@ class RemoteUniDLScreen(Screen[None]):
             self._tab = "services"
         elif key in {"keys", "key", "api_keys"}:
             self._tab = "keys"
+        elif key in {"account", "acct"}:
+            self._tab = "account"
         elif key == "cdm":
             self._tab = "cdm"
         else:
@@ -619,6 +685,27 @@ class RemoteUniDLScreen(Screen[None]):
         self.query_one("#remote-unidl-tab-vaults", Tab).label = tr("remote_unidl.tab.vaults")
         self.query_one("#remote-unidl-tab-services", Tab).label = tr("remote_unidl.tab.services")
         self.query_one("#remote-unidl-tab-keys", Tab).label = tr("remote_unidl.tab.keys")
+        self.query_one("#remote-unidl-tab-account", Tab).label = tr(
+            "remote_unidl.tab.account", default="Account"
+        )
+        self.query_one("#remote-unidl-gate-signin", Button).label = tr(
+            "remote_unidl.gate.signin_discord", default="Sign in with Discord / Account"
+        )
+        self.query_one("#remote-unidl-gate-account", Button).label = tr(
+            "remote_unidl.tab.account", default="Account"
+        )
+        self.query_one("#remote-unidl-acct-signin", Button).label = tr(
+            "remote_unidl.acct.signin_btn", default="Sign in (Browser)"
+        )
+        self.query_one("#remote-unidl-acct-create-key", Button).label = tr(
+            "remote_unidl.acct.create_key_btn", default="Create Cloud Key"
+        )
+        self.query_one("#remote-unidl-acct-redeem", Button).label = tr(
+            "remote_unidl.acct.redeem_btn", default="Redeem Invite"
+        )
+        self.query_one("#remote-unidl-acct-logout", Button).label = tr(
+            "remote_unidl.acct.logout_btn", default="Sign Out Account"
+        )
         self.query_one("#remote-unidl-add-key", Button).label = tr("remote_unidl.keys.action_add")
         self.query_one("#remote-unidl-edit-key", Button).label = tr("remote_unidl.keys.action_edit")
         self.query_one("#remote-unidl-toggle-key", Button).label = tr(
@@ -672,6 +759,9 @@ class RemoteUniDLScreen(Screen[None]):
         bar = self.query(KeyBar)
         if locked:
             self.query_one("#remote-unidl-saved", Button).display = bool(self._cfg().keys)
+            self.query_one("#remote-unidl-gate-account", Button).display = (
+                self._stored_account() is not None
+            )
             self._show_server_form()
             self.query_one("#remote-unidl-form", VerticalScroll).scroll_home(animate=False)
             self.query_one("#remote-unidl-gate-cancel", Button).label = phrase("Back")
@@ -685,33 +775,57 @@ class RemoteUniDLScreen(Screen[None]):
             return
 
         saved_only = self._managing_saved_only()
+        acct_only = self._managing_account_only()
         if saved_only:
             self._tab = "keys"
+        elif acct_only and self._tab not in {"account", "keys"}:
+            self._tab = "account"
         for tab_name in ("overview", "cdm", "vaults", "services"):
-            self.query_one(f"#remote-unidl-tab-{tab_name}", Tab).display = not saved_only
+            self.query_one(f"#remote-unidl-tab-{tab_name}", Tab).display = not (
+                saved_only or acct_only
+            )
+        self.query_one("#remote-unidl-tab-keys", Tab).display = (
+            not acct_only or bool(self._cfg().keys)
+        )
+        self.query_one("#remote-unidl-tab-account", Tab).display = not saved_only
         tabs = self.query_one("#remote-unidl-tabs", Tabs)
         target_tab = f"remote-unidl-tab-{self._tab}"
         if tabs.active != target_tab:
             tabs.active = target_tab
+        if self._tab == "account":
+            self._ensure_account_loaded()
         self._rebuild_unlocked()
         self._sync_action_bar_and_keybar()
         self.query_one("#remote-unidl-list", OptionList).focus()
 
     def _sync_action_bar_and_keybar(self) -> None:
         on_keys = self._tab == "keys"
+        on_account = self._tab == "account"
         saved_only = self._managing_saved_only()
+        acct_only = self._managing_account_only()
         selected_key = self._highlighted_key_profile() if on_keys else None
         has_key = selected_key is not None
+        signed_in = self._stored_account() is not None
+        snap = self._account_snapshot
+
+        self.query_one("#remote-unidl-acct-signin", Button).display = on_account and not signed_in
+        self.query_one("#remote-unidl-acct-create-key", Button).display = on_account and signed_in
+        self.query_one("#remote-unidl-acct-create-key", Button).disabled = (
+            snap is None or (snap.is_trial and not snap.trial_claimed) or snap.active_key_count >= snap.max_api_keys
+        )
+        self.query_one("#remote-unidl-acct-redeem", Button).display = on_account and signed_in
+        self.query_one("#remote-unidl-acct-logout", Button).display = on_account and signed_in
 
         self.query_one("#remote-unidl-add-key", Button).display = on_keys
         self.query_one("#remote-unidl-edit-key", Button).display = on_keys
         self.query_one("#remote-unidl-toggle-key", Button).display = on_keys
         self.query_one("#remote-unidl-delete-key", Button).display = on_keys
-        self.query_one("#remote-unidl-manage-keys", Button).display = not on_keys
-        self.query_one("#remote-unidl-portal", Button).display = self._tab == "overview"
+        self.query_one("#remote-unidl-manage-keys", Button).display = not on_keys and not on_account
+        self.query_one("#remote-unidl-portal", Button).display = self._tab in {"overview", "account"}
         self.query_one("#remote-unidl-revoke", Button).display = on_keys
         self.query_one("#remote-unidl-revoke", Button).disabled = not selected_key or selected_key.is_custom_endpoint
-        self.query_one("#remote-unidl-disconnect", Button).display = not saved_only
+        self.query_one("#remote-unidl-disconnect", Button).display = not saved_only and not acct_only
+        self.query_one("#remote-unidl-refresh", Button).display = not (on_account and not signed_in)
 
         self.query_one("#remote-unidl-edit-key", Button).disabled = not has_key
         self.query_one("#remote-unidl-toggle-key", Button).disabled = not has_key
@@ -720,8 +834,16 @@ class RemoteUniDLScreen(Screen[None]):
         bar = self.query(KeyBar)
         if not bar:
             return
-        if on_keys:
-            pairs: list[tuple[str, str]] = [
+        if on_account:
+            pairs: list[tuple[str, str]] = [("enter", tr("remote_unidl.acct.key_select", default="select"))]
+            if signed_in:
+                pairs.append(("r", tr("remote_unidl.key.refresh")))
+            if not acct_only:
+                pairs.append(("0-5", "tabs"))
+            pairs.append(("^b", "back"))
+            bar.first(KeyBar).render_pairs(*pairs)
+        elif on_keys:
+            pairs = [
                 ("enter", tr("remote_unidl.keys.key_use_edit")),
                 ("a", tr("remote_unidl.keys.key_add")),
                 ("e", tr("remote_unidl.keys.key_edit")),
@@ -730,13 +852,13 @@ class RemoteUniDLScreen(Screen[None]):
                 ("x", tr("remote_unidl.keys.key_delete")),
             ]
             if not saved_only:
-                pairs.append(("0-4", "tabs"))
+                pairs.append(("0-5", "tabs"))
             pairs.append(("^b", "back"))
             bar.first(KeyBar).render_pairs(*pairs)
         else:
             bar.first(KeyBar).render_pairs(
                 ("enter", "use / edit"),
-                ("0-4", "tabs"),
+                ("0-5", "tabs"),
                 ("r", tr("remote_unidl.key.refresh")),
                 ("k", tr("remote_unidl.tab.keys")),
                 ("d", tr("remote_unidl.key.disconnect")),
@@ -846,6 +968,7 @@ class RemoteUniDLScreen(Screen[None]):
             set_active_key(cfg, target.id)
         if not key_id or reconnect:
             self._manage_saved = False
+            self._manage_account = False
             self._tab = "overview"
         if self._save_and_rebuild(cfg):
             self.notify(
@@ -937,6 +1060,27 @@ class RemoteUniDLScreen(Screen[None]):
 
         status = self._status(cfg)
         info("status", status, tr("remote_unidl.action.refresh"))
+        stored_acct = self._stored_account()
+        if stored_acct is not None:
+            acct_label = stored_acct.display_name or DEFAULT_REMOTE_UNIDL_PORTAL
+            tier_tag = f" · {stored_acct.tier.upper()}" if stored_acct.tier else ""
+            acct_val = f"[$ok]● {escape_markup(acct_label + tier_tag)}[/]"
+        else:
+            acct_val = f"[$dim]{escape_markup(tr('remote_unidl.acct.not_signed_in_short', default='Not signed in · press Enter'))}[/]"
+        rows.append(
+            (
+                None,
+                _RemoteRow(
+                    "info:account_portal",
+                    tr("remote_unidl.tab.account", default="Account"),
+                    acct_val,
+                    tr(
+                        "remote_unidl.acct.overview_help",
+                        default="Manage your official app.unidlapp.com account: cloud API keys, invite upgrades, Discord binding, password, and 2FA.",
+                    ),
+                ),
+            )
+        )
         if profile:
             kind = "custom" if profile.is_custom_endpoint else "official"
             info("server", tr("remote_unidl." + kind) + " · " + profile.endpoint)
@@ -1198,7 +1342,333 @@ class RemoteUniDLScreen(Screen[None]):
             )
             return rows
 
+        if self._tab == "account":
+            return self._account_rows()
+
         return self._services_rows(cfg)
+
+    def _account_rows(self) -> list[tuple[str | None, _RemoteRow | None]]:
+        stored = self._stored_account()
+        if stored is None:
+            return [
+                (tr("remote_unidl.acct.section_portal", default="Official Remote UniDL Account"), None),
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:signin",
+                        tr("remote_unidl.gate.signin_discord", default="Sign in with Discord / Account"),
+                        f"[$accent]{escape_markup(tr('remote_unidl.acct.open_browser_val', default='Open browser -> app.unidlapp.com'))}[/]",
+                        tr(
+                            "remote_unidl.acct.signed_out_help",
+                            default="Sign in or register via your browser (Discord OAuth or existing email/password + 2FA). Once signed in, you can create/revoke cloud API keys, redeem invite codes, bind Discord, and manage password & 2FA here. Admin panel stays web-only.",
+                        ),
+                    ),
+                ),
+            ]
+
+        snap = self._account_snapshot
+        if snap is None:
+            if self._account_loading:
+                status_val = f"[$accent]{escape_markup(tr('remote_unidl.acct.loading', default='Loading account from app.unidlapp.com...'))}[/]"
+            elif self._account_error:
+                status_val = f"[$bad]{escape_markup(self._account_error)}[/]"
+            else:
+                status_val = f"[$dim]{escape_markup(tr('remote_unidl.action.refresh'))}[/]"
+            return [
+                (tr("remote_unidl.acct.section_portal", default="Official Remote UniDL Account"), None),
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:refresh",
+                        stored.display_name or DEFAULT_REMOTE_UNIDL_PORTAL,
+                        status_val,
+                        tr(
+                            "remote_unidl.acct.loading_help",
+                            default="Press Enter or R to load your latest cloud account details from app.unidlapp.com.",
+                        ),
+                    ),
+                ),
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:logout",
+                        tr("remote_unidl.acct.logout_btn", default="Sign Out Account"),
+                        f"[$dim]{escape_markup(tr('remote_unidl.acct.logout_this_val', default='This device'))}[/]",
+                        tr(
+                            "remote_unidl.acct.logout_help",
+                            default="Revoke this device's TUI account session token and remove it locally.",
+                        ),
+                    ),
+                ),
+            ]
+
+        tier_tone = "$warn" if snap.tier == "trial" else "$ok"
+        rows: list[tuple[str | None, _RemoteRow | None]] = [
+            (tr("remote_unidl.acct.section_overview", default="Account Overview"), None),
+            (
+                None,
+                _RemoteRow(
+                    "acct:refresh",
+                    tr("remote_unidl.acct.identity", default="Signed in as"),
+                    f"[{tier_tone}]● {escape_markup(snap.tier.upper())}[/]  {escape_markup(snap.display_name)}",
+                    tr(
+                        "remote_unidl.acct.identity_help",
+                        portal=snap.portal_url,
+                        default=f"Official account on {snap.portal_url}. Press Enter or R to refresh.",
+                    ),
+                ),
+            ),
+            (
+                None,
+                _RemoteRow(
+                    "acct:quota_info",
+                    tr("remote_unidl.acct.quota", default="Daily quota & RPM"),
+                    f"[$accent]{snap.today_usage} / {snap.daily_quota}[/]  [$dim]· {snap.rpm_limit} req/min[/]",
+                    tr(
+                        "remote_unidl.acct.quota_help",
+                        remaining=snap.daily_remaining,
+                        default=f"Remaining today: {snap.daily_remaining} requests. Quotas reset daily at 00:00 UTC.",
+                    ),
+                    disabled=True,
+                ),
+            ),
+            (
+                None,
+                _RemoteRow(
+                    "acct:scopes_info",
+                    tr("remote_unidl.acct.scopes", default="Authorized scopes"),
+                    f"[$dim]{escape_markup(', '.join(snap.scopes) if snap.scopes else '—')}[/]",
+                    tr(
+                        "remote_unidl.acct.scopes_help",
+                        default="Permissions granted to your API keys on this account.",
+                    ),
+                    disabled=True,
+                ),
+            ),
+        ]
+
+        if snap.discord_bound:
+            dc_label = f"@{snap.discord_username}" if snap.discord_username else snap.discord_user_id
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:discord_info",
+                        tr("remote_unidl.acct.discord", default="Discord account"),
+                        f"[$ok]● {escape_markup(dc_label)}[/]",
+                        tr(
+                            "remote_unidl.acct.discord_bound_help",
+                            uid=snap.discord_user_id,
+                            default=f"Bound Discord ID: {snap.discord_user_id}.",
+                        ),
+                        disabled=True,
+                    ),
+                )
+            )
+        elif snap.discord_configured:
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:bind_discord",
+                        tr("remote_unidl.acct.discord", default="Discord account"),
+                        f"[$warn]○ {escape_markup(tr('remote_unidl.acct.bind_discord_val', default='Not bound · press Enter to bind'))}[/]",
+                        tr(
+                            "remote_unidl.acct.bind_discord_help",
+                            default="Bind a Discord account via your browser to unlock invite code upgrades.",
+                        ),
+                    ),
+                )
+            )
+
+        if snap.can_claim_trial:
+            claim_hint = (
+                tr("remote_unidl.acct.claim_trial_browser", default="Open browser (Turnstile)")
+                if snap.turnstile_required
+                else tr("remote_unidl.acct.claim_trial_now", default="Claim now")
+            )
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:claim_trial",
+                        tr("remote_unidl.acct.claim_trial_label", default="Claim Trial API Key"),
+                        f"[$accent]{escape_markup(claim_hint)}[/]",
+                        tr(
+                            "remote_unidl.acct.claim_trial_help",
+                            quota=snap.trial_daily_quota,
+                            rpm=snap.trial_rpm_limit,
+                            default=f"Claim your one-time trial API key ({snap.trial_daily_quota}/day, {snap.trial_rpm_limit} RPM) and auto-activate UniDL.",
+                        ),
+                    ),
+                )
+            )
+
+        rows.append(
+            (
+                None,
+                _RemoteRow(
+                    "acct:redeem",
+                    tr("remote_unidl.acct.redeem_title", default="Redeem Invite Code"),
+                    f"[$accent]{escape_markup(tr('remote_unidl.acct.redeem_val', default='Upgrade tier & quota'))}[/]",
+                    tr(
+                        "remote_unidl.acct.redeem_help",
+                        default="Enter an invite code to monotonically upgrade your tier, daily quota, and scopes.",
+                    ),
+                ),
+            )
+        )
+
+        rows.append(
+            (
+                tr(
+                    "remote_unidl.acct.section_cloud_keys",
+                    active=snap.active_key_count,
+                    max=snap.max_api_keys,
+                    default=f"Cloud API Keys ({snap.active_key_count} / {snap.max_api_keys} active)",
+                ),
+                None,
+            )
+        )
+        can_create_regular = (
+            (not snap.is_trial or snap.trial_claimed)
+            and snap.active_key_count < snap.max_api_keys
+        )
+        if can_create_regular:
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:create_key",
+                        f"+ {tr('remote_unidl.acct.create_key_title', default='Create Cloud API Key')}",
+                        f"[$accent]{escape_markup(tr('remote_unidl.acct.create_key_hint', default='Mint & activate on this device'))}[/]",
+                        tr(
+                            "remote_unidl.acct.create_key_help",
+                            default="Creates a new API key on your account. You can activate it locally in one click.",
+                        ),
+                    ),
+                )
+            )
+        elif snap.active_key_count >= snap.max_api_keys:
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:keys_full",
+                        tr("remote_unidl.acct.keys_limit_label", default="Active key limit reached"),
+                        f"[$warn]{snap.active_key_count} / {snap.max_api_keys}[/]",
+                        tr(
+                            "remote_unidl.acct.keys_limit_help",
+                            default="Revoke an active cloud key below before creating a new one.",
+                        ),
+                        disabled=True,
+                    ),
+                )
+            )
+
+        if not snap.api_keys:
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:keys_empty",
+                        tr("remote_unidl.acct.no_cloud_keys", default="No cloud API keys yet"),
+                        "[$dim]—[/]",
+                        tr(
+                            "remote_unidl.acct.no_cloud_keys_help",
+                            default="Create or claim an API key above to activate Remote UniDL.",
+                        ),
+                        disabled=True,
+                    ),
+                )
+            )
+        else:
+            for item in snap.api_keys:
+                rows.append((None, self._cloud_key_row(item)))
+
+        rows.append((tr("remote_unidl.acct.section_security", default="Security & Session"), None))
+        rows.append(
+            (
+                None,
+                _RemoteRow(
+                    "acct:mfa",
+                    tr("remote_unidl.acct.mfa_label", default="Two-factor authentication (2FA)"),
+                    self._bool_pill(snap.totp_enabled),
+                    tr(
+                        "remote_unidl.acct.mfa_help",
+                        default="Press Enter to enable TOTP 2FA (with QR code & secret) or disable it.",
+                    ),
+                ),
+            )
+        )
+        if not snap.is_discord_only:
+            rows.append(
+                (
+                    None,
+                    _RemoteRow(
+                        "acct:password",
+                        tr("remote_unidl.acct.pwd_title", default="Change Account Password"),
+                        f"[$accent]{escape_markup(tr('remote_unidl.acct.pwd_val', default='Update password'))}[/]",
+                        tr(
+                            "remote_unidl.acct.pwd_help",
+                            default="Change your account password. All other web and TUI sessions will be signed out.",
+                        ),
+                    ),
+                )
+            )
+        rows.append(
+            (
+                None,
+                _RemoteRow(
+                    "acct:logout",
+                    tr("remote_unidl.acct.logout_btn", default="Sign Out Account"),
+                    f"[$dim]{escape_markup(tr('remote_unidl.acct.logout_this_val', default='This device'))}[/]",
+                    tr(
+                        "remote_unidl.acct.logout_help",
+                        default="Revoke this device's TUI account session token on the server and remove it locally.",
+                    ),
+                ),
+            )
+        )
+        rows.append(
+            (
+                None,
+                _RemoteRow(
+                    "acct:logout_all",
+                    tr("remote_unidl.acct.logout_all_btn", default="Sign Out All Devices"),
+                    f"[$warn]{escape_markup(tr('remote_unidl.acct.logout_all_val', default='Revoke all sessions'))}[/]",
+                    tr(
+                        "remote_unidl.acct.logout_all_help",
+                        default="Immediately invalidate every web portal and TUI account session across all devices.",
+                    ),
+                ),
+            )
+        )
+        return rows
+
+    def _cloud_key_row(self, item: AccountApiKeyItem) -> _RemoteRow:
+        if item.is_active:
+            badge = f"[$ok]● {escape_markup(tr('remote_unidl.acct.key_active', default='Active'))}[/]"
+            action_hint = tr(
+                "remote_unidl.acct.key_revoke_hint",
+                default="Press Enter to revoke this key on the server.",
+            )
+        else:
+            badge = f"[$dim]⊘ {escape_markup(tr('remote_unidl.acct.key_revoked', default='Revoked'))}[/]"
+            action_hint = tr(
+                "remote_unidl.acct.key_already_revoked",
+                default="This key is already revoked.",
+            )
+        used = item.last_used_at.replace("T", " ").replace("Z", " UTC") if item.last_used_at else tr("remote_unidl.acct.never_used", default="Never used")
+        val = f"{badge}  [$dim]{escape_markup(item.key_prefix)}... · {escape_markup(used)}[/]"
+        help_text = f"Prefix: {item.key_prefix}... · Last used: {used}\n{action_hint}"
+        return _RemoteRow(
+            f"acct:key:{item.id}",
+            item.label or f"Key #{item.id}",
+            val,
+            help_text,
+            disabled=not item.is_active,
+        )
 
     @staticmethod
     def _service_refresh_label(minutes: int) -> str:
@@ -1431,19 +1901,35 @@ class RemoteUniDLScreen(Screen[None]):
         profile = active_key_profile(cfg)
         healthy = cfg.is_active and profile and profile.verification == "connected"
         dot_tone = "$ok" if healthy and not cfg.is_low_quota() else "$warn"
-        if self._tab == "overview":
-            banner = tr("remote_unidl.tab.overview") + (f" · {cfg.daily_remaining} / {cfg.daily_limit}" if cfg.daily_limit > 0 else "")
-        if not cfg.is_active:
-            banner = tr("remote_unidl.tab.keys")
-        banner = f"{self._status(cfg)} · {banner}"
-        warn_suffix = (
-            f"  [$warn]({escape_markup(tr('remote_unidl.keys.low_quota_badge'))})[/]"
-            if cfg.is_low_quota()
-            else ""
-        )
-        self.query_one("#remote-unidl-status-banner", Static).update(
-            f"[{dot_tone}]●[/] {visual_markup(banner)}{warn_suffix}"
-        )
+        if self._tab == "account":
+            stored = self._stored_account()
+            if self._account_snapshot is not None:
+                snap = self._account_snapshot
+                acct_banner = f"{snap.display_name} · {snap.tier.upper()} · {snap.today_usage}/{snap.daily_quota}"
+                dot_tone = "$ok"
+            elif stored is not None:
+                acct_banner = stored.display_name or DEFAULT_REMOTE_UNIDL_PORTAL
+                dot_tone = "$accent" if self._account_loading else "$warn"
+            else:
+                acct_banner = tr("remote_unidl.acct.banner_signed_out", default="Not signed in to Remote UniDL Account")
+                dot_tone = "$dim"
+            self.query_one("#remote-unidl-status-banner", Static).update(
+                f"[{dot_tone}]●[/] {visual_markup(acct_banner)}"
+            )
+        else:
+            if self._tab == "overview":
+                banner = tr("remote_unidl.tab.overview") + (f" · {cfg.daily_remaining} / {cfg.daily_limit}" if cfg.daily_limit > 0 else "")
+            if not cfg.is_active:
+                banner = tr("remote_unidl.tab.keys")
+            banner = f"{self._status(cfg)} · {banner}"
+            warn_suffix = (
+                f"  [$warn]({escape_markup(tr('remote_unidl.keys.low_quota_badge'))})[/]"
+                if cfg.is_low_quota()
+                else ""
+            )
+            self.query_one("#remote-unidl-status-banner", Static).update(
+                f"[{dot_tone}]●[/] {visual_markup(banner)}{warn_suffix}"
+            )
 
         option_list = self.query_one("#remote-unidl-list", OptionList)
         prev_idx = option_list.highlighted
@@ -1623,8 +2109,16 @@ class RemoteUniDLScreen(Screen[None]):
             if tabs.active != "remote-unidl-tab-keys":
                 tabs.active = "remote-unidl-tab-keys"
             return
+        if self._managing_account_only() and tab not in {"account", "keys"}:
+            self._tab = "account"
+            tabs = self.query_one("#remote-unidl-tabs", Tabs)
+            if tabs.active != "remote-unidl-tab-account":
+                tabs.active = "remote-unidl-tab-account"
+            return
         if tab in _VALID_TABS and tab != self._tab:
             self._tab = tab
+            if tab == "account":
+                self._ensure_account_loaded()
             self._rebuild_unlocked()
             self._sync_action_bar_and_keybar()
 
@@ -1644,8 +2138,44 @@ class RemoteUniDLScreen(Screen[None]):
         if row.key == "info:active":
             self.action_tab_keys()
             return
+        if row.key == "info:account_portal":
+            self.action_tab_account()
+            return
         if row.key == "info:status":
             self.action_refresh_account()
+            return
+        if row.key == "acct:signin":
+            self._open_browser_auth("login")
+            return
+        if row.key == "acct:refresh":
+            self._refresh_portal_account(force=True)
+            return
+        if row.key == "acct:bind_discord":
+            self._open_browser_auth("bind")
+            return
+        if row.key == "acct:claim_trial":
+            self._trigger_claim_trial_key()
+            return
+        if row.key == "acct:create_key":
+            self._open_create_cloud_key()
+            return
+        if row.key == "acct:redeem":
+            self._open_redeem_invite()
+            return
+        if row.key == "acct:mfa":
+            self._trigger_mfa_action()
+            return
+        if row.key == "acct:password":
+            self._open_change_password()
+            return
+        if row.key == "acct:logout":
+            self._confirm_account_logout(all_sessions=False)
+            return
+        if row.key == "acct:logout_all":
+            self._confirm_account_logout(all_sessions=True)
+            return
+        if row.key.startswith("acct:key:"):
+            self._confirm_revoke_cloud_key(row.key.split("acct:key:", 1)[1])
             return
         if row.key == "cdm_enabled":
             cfg.cdm_enabled = not cfg.cdm_enabled
@@ -1850,6 +2380,22 @@ class RemoteUniDLScreen(Screen[None]):
         btn = event.button.id or ""
         if btn == "remote-unidl-activate":
             self._submit_gate()
+        elif btn == "remote-unidl-gate-signin":
+            self._open_browser_auth("login")
+        elif btn == "remote-unidl-gate-account":
+            self._invalidate_probe()
+            self._reset_gate()
+            self._manage_account = True
+            self._tab = "account"
+            self._sync_view()
+        elif btn == "remote-unidl-acct-signin":
+            self._open_browser_auth("login")
+        elif btn == "remote-unidl-acct-create-key":
+            self._open_create_cloud_key()
+        elif btn == "remote-unidl-acct-redeem":
+            self._open_redeem_invite()
+        elif btn == "remote-unidl-acct-logout":
+            self._confirm_account_logout(all_sessions=False)
         elif btn == "remote-unidl-reveal":
             field = self.query_one("#remote-unidl-api-key", Input)
             field.password = not field.password
@@ -1893,37 +2439,55 @@ class RemoteUniDLScreen(Screen[None]):
             return
         if self._gate_visible():
             return
-        if event.key in {"0", "1", "2", "3", "4"}:
+        if event.key in {"0", "1", "2", "3", "4", "5"}:
             event.stop()
             if self._managing_saved_only() and event.key != "4":
                 return
-            mapping = {"0": "overview", "1": "cdm", "2": "vaults", "3": "services", "4": "keys"}
+            if self._managing_account_only() and event.key not in {"4", "5"}:
+                return
+            if self._managing_account_only() and event.key == "4" and not self._cfg().keys:
+                return
+            mapping = {
+                "0": "overview",
+                "1": "cdm",
+                "2": "vaults",
+                "3": "services",
+                "4": "keys",
+                "5": "account",
+            }
             self._tab = mapping[event.key]
             self._sync_view()
 
     def action_tab_overview(self) -> None:
-        if not self._gate_visible() and not self._managing_saved_only():
+        if not self._gate_visible() and not self._managing_saved_only() and not self._managing_account_only():
             self._tab = "overview"
             self._sync_view()
 
     def action_tab_cdm(self) -> None:
-        if not self._gate_visible() and not self._managing_saved_only():
+        if not self._gate_visible() and not self._managing_saved_only() and not self._managing_account_only():
             self._tab = "cdm"
             self._sync_view()
 
     def action_tab_vaults(self) -> None:
-        if not self._gate_visible() and not self._managing_saved_only():
+        if not self._gate_visible() and not self._managing_saved_only() and not self._managing_account_only():
             self._tab = "vaults"
             self._sync_view()
 
     def action_tab_services(self) -> None:
-        if not self._gate_visible() and not self._managing_saved_only():
+        if not self._gate_visible() and not self._managing_saved_only() and not self._managing_account_only():
             self._tab = "services"
             self._sync_view()
 
     def action_tab_keys(self) -> None:
         if not self._gate_visible():
+            if self._managing_account_only() and not self._cfg().keys:
+                return
             self._tab = "keys"
+            self._sync_view()
+
+    def action_tab_account(self) -> None:
+        if not self._gate_visible() and not self._managing_saved_only():
+            self._tab = "account"
             self._sync_view()
 
     def action_add_key(self) -> None:
@@ -1986,6 +2550,9 @@ class RemoteUniDLScreen(Screen[None]):
     def action_refresh_account(self) -> None:
         if self._gate_visible():
             return
+        if self._tab == "account":
+            self._refresh_portal_account(force=True)
+            return
         cfg = self._cfg()
         target = self._highlighted_key_profile() if self._tab == "keys" else None
         if target is None:
@@ -2000,11 +2567,12 @@ class RemoteUniDLScreen(Screen[None]):
             )
 
     def action_disconnect(self) -> None:
-        if self._gate_visible() or self._managing_saved_only():
+        if self._gate_visible() or self._managing_saved_only() or self._managing_account_only():
             return
         cfg = self._cfg()
         cfg.disconnected = True
         self._manage_saved = False
+        self._manage_account = False
         sync_active_fields(cfg)
         if self._save_and_rebuild(cfg):
             self.notify(tr("remote_unidl.notify.disconnected"), timeout=4)
@@ -2015,5 +2583,554 @@ class RemoteUniDLScreen(Screen[None]):
             self._manage_saved = False
             self._sync_view()
             return True
+        if self._managing_account_only():
+            self._manage_account = False
+            self._sync_view()
+            return True
         self.dismiss(None)
         return True
+
+    # --------------------------------------------------------- Official Account API flows
+    def _account_client(self) -> RemoteAccountClient:
+        stored = self._stored_account()
+        portal = stored.portal_url if stored and stored.portal_url else DEFAULT_REMOTE_UNIDL_PORTAL
+        return RemoteAccountClient(portal)
+
+    def _ensure_account_loaded(self) -> None:
+        if self._stored_account() is not None and self._account_snapshot is None and not self._account_loading:
+            self._refresh_portal_account(force=False)
+
+    def _handle_account_error(self, exc: RemoteAccountError) -> None:
+        if exc.expired:
+            self._account_store().clear()
+            self._account_snapshot = None
+            self._account_error = ""
+            self.notify(
+                tr(
+                    "remote_unidl.acct.session_expired",
+                    default="Account session expired or was revoked. Please sign in again.",
+                ),
+                severity="warning",
+                timeout=6,
+            )
+            self._sync_view()
+            return
+        self._account_error = str(exc)
+        self.notify(str(exc), severity="error", timeout=6)
+        if not self._gate_visible() and self._tab == "account":
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+
+    def _open_browser_auth(self, action: str = "login") -> None:
+        self._invalidate_probe()
+        stored = self._stored_account()
+        portal = stored.portal_url if stored and stored.portal_url else DEFAULT_REMOTE_UNIDL_PORTAL
+        self.app.push_screen(
+            BrowserAuthModal(action=action, portal_url=portal),
+            self._apply_browser_auth_result,
+        )
+
+    def _apply_browser_auth_result(self, result: OAuthExchangeResult | None) -> None:
+        if result is None:
+            return
+        try:
+            self._account_store().save(
+                result.account_token,
+                portal_url=result.account.portal_url or DEFAULT_REMOTE_UNIDL_PORTAL,
+                snapshot=result.account,
+            )
+        except OSError as exc:
+            self.notify(str(exc), severity="error", timeout=6)
+            return
+        self._account_snapshot = result.account
+        self._account_error = ""
+        self.notify(
+            tr(
+                "remote_unidl.acct.signed_in_notify",
+                name=result.account.display_name,
+                default=f"Signed in as {result.account.display_name}.",
+            ),
+            timeout=4,
+        )
+
+        # Seamless 1-click activation when a trial API key was claimed during browser consent.
+        if result.newly_claimed_api_key:
+            self._manage_account = False
+            self._start_activation(
+                result.newly_claimed_api_key,
+                endpoint=DEFAULT_REMOTE_UNIDL_ENDPOINT,
+                label=result.newly_claimed_label or "tui-trial",
+                stay_unlocked=False,
+                reconnect=True,
+            )
+            return
+
+        cfg = self._cfg()
+        if not cfg.is_active:
+            self._manage_account = True
+            self._tab = "account"
+            self._sync_view()
+            snap = result.account
+            if (not snap.is_trial or snap.trial_claimed) and snap.active_key_count < snap.max_api_keys:
+                self._open_create_cloud_key()
+            return
+
+        self._tab = "account"
+        self._sync_view()
+
+    @work(exclusive=True, description="Fetch official Remote UniDL account")
+    async def _refresh_portal_account(self, *, force: bool = False) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            self._account_snapshot = None
+            return
+        if self._account_loading and not force:
+            return
+        self._account_loading = True
+        self._account_error = ""
+        if self.is_mounted and not self._gate_visible() and self._tab == "account":
+            self._rebuild_unlocked()
+        client = self._account_client()
+        try:
+            snap = await asyncio.to_thread(client.get_me, stored.account_token)
+        except RemoteAccountError as exc:
+            self._account_loading = False
+            if self.is_mounted:
+                self._handle_account_error(exc)
+            return
+        except Exception:
+            self._account_loading = False
+            if self.is_mounted:
+                self._handle_account_error(
+                    RemoteAccountError(tr("remote_unidl.state.unavailable"))
+                )
+            return
+        self._account_loading = False
+        self._account_snapshot = snap
+        try:
+            self._account_store().save(
+                stored.account_token,
+                portal_url=snap.portal_url or stored.portal_url,
+                snapshot=snap,
+            )
+        except OSError:
+            pass
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+
+    def _trigger_claim_trial_key(self) -> None:
+        snap = self._account_snapshot
+        if snap is None or not snap.can_claim_trial:
+            return
+        if snap.turnstile_required:
+            self._open_browser_auth("claim")
+            return
+        self._run_claim_trial_key()
+
+    @work(exclusive=True, description="Claim trial API key")
+    async def _run_claim_trial_key(self) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            api_key, snap = await asyncio.to_thread(
+                client.claim_trial_key, stored.account_token, label="tui-trial"
+            )
+        except RemoteAccountError as exc:
+            if exc.code == "turnstile_required":
+                self._open_browser_auth("claim")
+                return
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+        self.notify(
+            tr("remote_unidl.acct.trial_claimed_notify", default="Trial API key claimed! Activating..."),
+            timeout=4,
+        )
+        self._manage_account = False
+        self._start_activation(
+            api_key,
+            endpoint=DEFAULT_REMOTE_UNIDL_ENDPOINT,
+            label="tui-trial",
+            stay_unlocked=True,
+            reconnect=True,
+        )
+
+    def _open_create_cloud_key(self) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            self._open_browser_auth("login")
+            return
+        self.app.push_screen(
+            CreateCloudKeyModal(default_activate=True),
+            self._apply_create_cloud_key,
+        )
+
+    def _apply_create_cloud_key(self, result: tuple[str, bool] | None) -> None:
+        if result is None:
+            return
+        label, activate_here = result
+        self._run_create_cloud_key(label, activate_here)
+
+    @work(exclusive=True, description="Create cloud API key")
+    async def _run_create_cloud_key(self, label: str, activate_here: bool) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            api_key, key_item, snap = await asyncio.to_thread(
+                client.create_key, stored.account_token, label=label
+            )
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+        if activate_here:
+            self.notify(
+                tr(
+                    "remote_unidl.acct.key_created_activating",
+                    label=key_item.label,
+                    default=f"Cloud key '{key_item.label}' created — activating on this device...",
+                ),
+                timeout=4,
+            )
+            self._manage_account = False
+            self._start_activation(
+                api_key,
+                endpoint=DEFAULT_REMOTE_UNIDL_ENDPOINT,
+                label=key_item.label,
+                stay_unlocked=True,
+                reconnect=True,
+            )
+            return
+
+        def on_reveal_done(should_activate: bool | None) -> None:
+            if should_activate:
+                self._manage_account = False
+                self._start_activation(
+                    api_key,
+                    endpoint=DEFAULT_REMOTE_UNIDL_ENDPOINT,
+                    label=key_item.label,
+                    stay_unlocked=True,
+                    reconnect=True,
+                )
+
+        self.app.push_screen(
+            NewCloudKeyRevealModal(label=key_item.label, api_key=api_key),
+            on_reveal_done,
+        )
+
+    def _confirm_revoke_cloud_key(self, raw_id: str) -> None:
+        snap = self._account_snapshot
+        if snap is None:
+            return
+        try:
+            kid = int(raw_id)
+        except ValueError:
+            return
+        item = next((k for k in snap.api_keys if k.id == kid), None)
+        if item is None or not item.is_active:
+            return
+
+        def on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                self._run_revoke_cloud_key(item)
+
+        self.app.push_screen(
+            ConfirmSensitive(
+                tr("remote_unidl.acct.revoke_key_title", default="Revoke Cloud API Key"),
+                tr(
+                    "remote_unidl.acct.revoke_key_confirm",
+                    label=item.label,
+                    prefix=item.key_prefix,
+                    default=f"Permanently revoke '{item.label}' ({item.key_prefix}...) on the server? Any device using it will immediately lose access.",
+                ),
+                tr("remote_unidl.acct.revoke_btn", default="Revoke"),
+            ),
+            on_confirm,
+        )
+
+    @work(exclusive=True, description="Revoke cloud API key")
+    async def _run_revoke_cloud_key(self, item: AccountApiKeyItem) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            snap = await asyncio.to_thread(client.revoke_key, stored.account_token, item.id)
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+
+        # Mark any matching locally saved official key profile as expired so local UI stays accurate.
+        cfg = self._cfg()
+        changed_local = False
+        for profile in cfg.keys:
+            if not profile.is_custom_endpoint and profile.key_prefix == item.key_prefix:
+                profile.verification = "expired"
+                changed_local = True
+        if changed_local:
+            sync_active_fields(cfg)
+            self.app.config.save_remote_unidl(cfg)
+            self.app.refresh_resources()
+
+        self.notify(
+            tr(
+                "remote_unidl.acct.key_revoked_notify",
+                label=item.label,
+                default=f"Revoked cloud key '{item.label}'.",
+            ),
+            timeout=4,
+        )
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+
+    def _open_redeem_invite(self) -> None:
+        if self._stored_account() is None:
+            self._open_browser_auth("login")
+            return
+        self.app.push_screen(RedeemInviteModal(), self._apply_redeem_invite)
+
+    def _apply_redeem_invite(self, code: str | None) -> None:
+        if code:
+            self._run_redeem_invite(code)
+
+    @work(exclusive=True, description="Redeem invite code")
+    async def _run_redeem_invite(self, invite_code: str) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            msg, snap = await asyncio.to_thread(
+                client.redeem_invite, stored.account_token, invite_code
+            )
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+        try:
+            self._account_store().save(
+                stored.account_token,
+                portal_url=snap.portal_url or stored.portal_url,
+                snapshot=snap,
+            )
+        except OSError:
+            pass
+        self.notify(msg, timeout=6)
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+        # Automatically refresh active local key's quotas & remote services catalog after upgrade.
+        cfg = self._cfg()
+        active = active_key_profile(cfg)
+        if cfg.is_active and active is not None and not active.is_custom_endpoint:
+            self._start_activation(
+                active.api_key,
+                endpoint=active.endpoint,
+                label=active.label,
+                key_id=active.id,
+                stay_unlocked=True,
+            )
+
+    def _open_change_password(self) -> None:
+        snap = self._account_snapshot
+        if snap is None or snap.is_discord_only:
+            return
+        self.app.push_screen(ChangePasswordModal(), self._apply_change_password)
+
+    def _apply_change_password(self, result: tuple[str, str, str] | None) -> None:
+        if result is not None:
+            cur, new, confirm = result
+            self._run_change_password(cur, new, confirm)
+
+    @work(exclusive=True, description="Change account password")
+    async def _run_change_password(
+        self, current_password: str, new_password: str, confirm_password: str
+    ) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            new_token, msg, snap = await asyncio.to_thread(
+                client.change_password,
+                stored.account_token,
+                current_password=current_password,
+                new_password=new_password,
+                confirm_password=confirm_password,
+            )
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+        try:
+            self._account_store().save(
+                new_token,
+                portal_url=snap.portal_url or stored.portal_url,
+                snapshot=snap,
+            )
+        except OSError as exc:
+            self.notify(str(exc), severity="error", timeout=6)
+        self.notify(msg, timeout=5)
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+
+    def _trigger_mfa_action(self) -> None:
+        snap = self._account_snapshot
+        if snap is None:
+            return
+        if snap.totp_enabled:
+            self.app.push_screen(
+                DisableMfaModal(require_password=not snap.is_discord_only),
+                self._apply_disable_mfa,
+            )
+        else:
+            self._run_mfa_setup()
+
+    @work(exclusive=True, description="Start 2FA setup")
+    async def _run_mfa_setup(self) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            secret, uri = await asyncio.to_thread(client.mfa_setup, stored.account_token)
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        if self.is_mounted:
+            self.app.push_screen(
+                EnableMfaModal(secret=secret, otpauth_uri=uri),
+                self._apply_enable_mfa,
+            )
+
+    def _apply_enable_mfa(self, totp_code: str | None) -> None:
+        if totp_code:
+            self._run_mfa_enable(totp_code)
+
+    @work(exclusive=True, description="Enable 2FA")
+    async def _run_mfa_enable(self, totp_code: str) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            new_token, msg, snap = await asyncio.to_thread(
+                client.mfa_enable, stored.account_token, totp_code
+            )
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+        try:
+            self._account_store().save(
+                new_token,
+                portal_url=snap.portal_url or stored.portal_url,
+                snapshot=snap,
+            )
+        except OSError as exc:
+            self.notify(str(exc), severity="error", timeout=6)
+        self.notify(msg, timeout=5)
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+
+    def _apply_disable_mfa(self, result: tuple[str, str] | None) -> None:
+        if result is not None:
+            pwd, code = result
+            self._run_mfa_disable(pwd, code)
+
+    @work(exclusive=True, description="Disable 2FA")
+    async def _run_mfa_disable(self, current_password: str, totp_code: str) -> None:
+        stored = self._stored_account()
+        if stored is None:
+            return
+        client = self._account_client()
+        try:
+            new_token, msg, snap = await asyncio.to_thread(
+                client.mfa_disable,
+                stored.account_token,
+                current_password=current_password,
+                totp_code=totp_code,
+            )
+        except RemoteAccountError as exc:
+            self._handle_account_error(exc)
+            return
+        self._account_snapshot = snap
+        try:
+            self._account_store().save(
+                new_token,
+                portal_url=snap.portal_url or stored.portal_url,
+                snapshot=snap,
+            )
+        except OSError as exc:
+            self.notify(str(exc), severity="error", timeout=6)
+        self.notify(msg, timeout=5)
+        if self.is_mounted and not self._gate_visible():
+            self._rebuild_unlocked()
+            self._sync_action_bar_and_keybar()
+
+    def _confirm_account_logout(self, *, all_sessions: bool) -> None:
+        if self._stored_account() is None:
+            return
+        title = (
+            tr("remote_unidl.acct.logout_all_btn", default="Sign Out All Devices")
+            if all_sessions
+            else tr("remote_unidl.acct.logout_btn", default="Sign Out Account")
+        )
+        body = (
+            tr(
+                "remote_unidl.acct.logout_all_confirm",
+                default="Sign out every web portal and TUI account session across all devices? Your active API keys will keep working unless revoked.",
+            )
+            if all_sessions
+            else tr(
+                "remote_unidl.acct.logout_confirm",
+                default="Sign out your Remote UniDL account on this device? Your active API key will keep working unless disconnected or revoked.",
+            )
+        )
+
+        def on_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                self._run_account_logout(all_sessions=all_sessions)
+
+        self.app.push_screen(
+            ConfirmSensitive(title, body, tr("remote_unidl.acct.logout_btn", default="Sign Out")),
+            on_confirm,
+        )
+
+    @work(exclusive=True, description="Sign out Remote UniDL account")
+    async def _run_account_logout(self, *, all_sessions: bool) -> None:
+        stored = self._stored_account()
+        if stored is not None:
+            client = self._account_client()
+            try:
+                await asyncio.to_thread(
+                    client.logout, stored.account_token, all_sessions=all_sessions
+                )
+            except RemoteAccountError:
+                pass
+        self._account_store().clear()
+        self._account_snapshot = None
+        self._account_error = ""
+        if self._managing_account_only():
+            self._manage_account = False
+        self.notify(
+            tr(
+                "remote_unidl.acct.logged_out_notify",
+                default="Signed out of Remote UniDL account.",
+            ),
+            timeout=4,
+        )
+        if self.is_mounted:
+            self._sync_view()
