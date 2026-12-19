@@ -96,3 +96,25 @@
 5. **体积与文件白名单硬上限**：单次 `http_fetch` 回传正文默认上限 8 MiB；`save_sidecar` 仅允许字幕与图片扩展名（`.srt`/`.vtt`/`.ttml`/`.dfxp`/`.ass`/`.ssa`/`.jpg`/`.png`/`.webp`）写入受管字幕目录，严禁路径穿越或执行外部命令。
 
 完整的请求/响应 JSON 示例与 FastAPI 最小自建参考实现见英文主规范 [remote-service-protocol.md](../remote-service-protocol.md)。
+
+## 本地 HLS 探针计划（UniDL 2.9.6）
+
+客户端新增声明 `hls_drm_probe_selection`、`hls_metadata_probe`、
+`license_init_data`，保留 `prepare_drm_probe`。
+
+- `prepare_drm.tracks` 带稳定 `track_id`、分辨率、色域、码率、加密状态和播放列表地址；
+  selected 模式只提供最终加密轨道，不允许重新按公共画质、语言设置选轨。
+- 服务可返回 `{"hls_probe_track_ids": ["track-id"]}`。客户端核对输入 ID，
+  只允许音视频且不超过 1024 条，仅在本地读取指定 media playlist，再以
+  `hls_probed_track_ids` 调用一次 `prepare_drm`，轨道行带完整 `hls_keys`、key format
+  和 URI。不上传清单正文或媒体。单次准备中再次索要探针属于协议错误。
+- 全部计划完成后，服务可随 DRM init data 返回 `init_data_complete: true`，
+  Core 继续管理 vault/CDM，但不再次遍历完整 ladder。不得将猜测或不完整的 init data
+  标为完成；`license_track_kids` 描述本次授权的 key inventory。
+- `license` 传递当前 `pssh` 和 `wrm_header`，服务应绑定准确的授权来源，不能取第一条兜底。
+  返回 `fatal_error` 会立即终止后续 WV/PR license 尝试。
+- `filter_tracks` 可返回 `{"hls_metadata_probe": true}` 请求可选 VOD 元数据。
+  客户端本地探测 master 后，仅回传有界的 `hls_session_data` 属性和
+  `hls_metadata_probed: true`，不回传清单正文；Live 不走该元数据探针。
+  服务可返回毫秒单位 `chapters` 和有界 JSON `track_annotations[track_id].extra`
+  解析提示。站点标识、解释规则和元数据 API 始终留在私有插件；请求前须尊重客户端输出偏好。

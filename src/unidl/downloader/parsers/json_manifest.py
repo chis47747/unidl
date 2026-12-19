@@ -258,17 +258,19 @@ def _parse_source_record(uri, record, headers, probe_direct, fetch_child_playlis
     if annotations:
         # Refreshable signatures may change, but a query can also select a
         # different rendition. Never fall back to a non-unique path.
-        exact = {row["exact"]: row["labels"] for row in annotations if "exact" in row}
-        fallback = {row["identity"]: row["labels"] for row in annotations}
+        exact = {row["exact"]: row for row in annotations if "exact" in row}
+        fallback = {row["identity"]: row for row in annotations}
         counts = Counter(s.label_identity() for s in streams)
         repeated = Counter(row["identity"] for row in annotations)
         for stream in streams:
             identity = stream.label_identity()
-            labels = exact.get(stream.label_identity(exact=True))
-            if labels is None and counts[identity] == repeated[identity] == 1:
-                labels = fallback[identity]
-            if labels:
-                stream.apply_labels(labels)
+            row = exact.get(stream.label_identity(exact=True))
+            if row is None and counts[identity] == repeated[identity] == 1:
+                row = fallback[identity]
+            if row:
+                if row["labels"]:
+                    stream.apply_labels(row["labels"])
+                stream.preferred_source = row.get("preferred", False)
     for stream in streams:
         metadata = source_metadata({
             "url": record.get("url") or record.get("base_url") or "",
@@ -304,6 +306,8 @@ def _restore_track_metadata(streams, records):
 
 
 def _apply_track_metadata(stream, record):
+    if isinstance(record.get("annotations"), dict):
+        stream.apply_labels(record["annotations"])
     for field in (
         "media_type", "url", "original_url", "id", "group_id", "name", "language", "role", "bandwidth", "codecs",
         "resolution", "frame_rate", "channels", "extension", "video_range", "duration", "size_bytes",

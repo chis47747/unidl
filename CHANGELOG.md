@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.9.6] - 2026-12-19
+
+### Tracks and downloads
+
+- Preserved the selected source and audio roles across profile merges, playback renewal and master or media exports.
+- Kept Atmos and accessibility tracks distinct and stopped renewal when a named audio track changed.
+
+### Remote services
+
+- Added local HLS metadata probes with explicit failure and truncation reporting. Kept track filters and optional metadata preferences in effect during follow-up requests.
+- Improved HTTP profile selection, WebSocket cleanup and batch delivery.
+
+### Accounts and settings
+
+- Made saved account data more tolerant of malformed counters and rejected duplicate credentials during edits and non-finite timeout values.
+
 ## [2.9.5] - 2026-12-18
 
 ### Remote services

@@ -8,6 +8,7 @@ configuration tabs remain locked and hidden.
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
@@ -125,7 +126,7 @@ class _TimeoutModal(ModalScreen[float | None]):
         except ValueError:
             self._set_error(tr("remote_unidl.timeout_invalid"))
             return
-        if value < 1.0 or value > 300.0:
+        if not math.isfinite(value) or not 1.0 <= value <= 300.0:
             self._set_error(tr("remote_unidl.timeout_invalid"))
             return
         self.dismiss(value)
@@ -325,8 +326,13 @@ class _ApiKeyEditorModal(ModalScreen[_ApiKeyModalResult | None]):
             self._set_error(tr("remote_unidl.gate.need_key"))
             return
 
-        if any(k.api_key == effective_key and k.endpoint != endpoint
-               for k in self.app.config.remote_unidl_config().keys):
+        saved = self.app.config.remote_unidl_config().keys
+        if self._existing and any(
+            k.id != self._existing.id and k.api_key == effective_key and k.endpoint == endpoint for k in saved
+        ):
+            self._set_error(tr("remote_unidl.duplicate_key"))
+            return
+        if any(k.api_key == effective_key and k.endpoint != endpoint for k in saved):
             self._set_error(tr("remote_unidl.new_key"))
             return
 

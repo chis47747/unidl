@@ -13,6 +13,7 @@ from . import api, cli
 from .downloader import _resume_url_key
 from .embedding import DownloadCancelled, DownloadRuntime, VodTransferAttempt, proxy_scope, transfer_auth_status
 from .http_client import redirect_headers
+from .track_identity import rendition_features
 
 
 class VodRenewalError(RuntimeError):
@@ -34,15 +35,10 @@ def _semantic_shape(stream) -> tuple:
     )
 
 
-def _source_track(original):
-    if original.source_labels is not None:
-        language, role, name = original.source_labels
-        return replace(original, language=language, role=role, name=name, source_labels=None)
-    return original
-
-
 def _same_edition_track(original, fresh) -> int:
     if fresh.is_live or _semantic_shape(original) != _semantic_shape(fresh):
+        return -1
+    if rendition_features(original) != rendition_features(fresh):
         return -1
     left, right = original.total_duration, fresh.total_duration
     if left and right and abs(left - right) > max(0.75, min(left, right) * 0.002):
@@ -55,9 +51,16 @@ def _same_edition_track(original, fresh) -> int:
         original.name and original.name == fresh.name,
     )):
         return -1
-    # A named audio/text role must not silently become a different rendition
-    # when the service does not supply a stable identifier.
-    if not (stable_id or same_url) and original.media_type != "video" and original.name and original.name != fresh.name:
+    # Representation IDs are often reused between independent profiles.
+    if original.media_type != "video" and original.name and (
+        original.name.strip().casefold() != (fresh.name or "").strip().casefold()
+    ):
+        return -1
+    if original.remote_source_index is not None and not same_url and not original.name and not original.role:
+        # An ambiguous profile-local ID alone cannot prove a change of source.
+        if original.media_type != "video" and not original.group_id:
+            return -1
+    if original.remote_track_id and fresh.remote_track_id and original.remote_track_id != fresh.remote_track_id:
         return -1
     return (
         8 * stable_id + 4 * same_url + 2 * bool(original.group_id and original.group_id == fresh.group_id)
@@ -122,7 +125,7 @@ def _available_kids(keys: list[str], key_file: str | None, system: str) -> set[s
 
 def _refresh_inventory(backend, plan, originals, last_selected, options, renewed, system, check):
     keys = _replace_keys(list(options.keys), renewed.keys)
-    source_tracks = [_source_track(stream) for stream in originals]
+    source_tracks = [stream.source_track() for stream in originals]
     known = set(api.key_ids(last_selected))
     missing_keys = False
     for request in _candidate_requests(plan.manifest.request, renewed, options):
@@ -157,6 +160,7 @@ def _refresh_inventory(backend, plan, originals, last_selected, options, renewed
         for original, fresh in zip(originals, selected, strict=True):
             fresh.remote_track_id = original.remote_track_id
             fresh.remote_source_index = original.remote_source_index
+            fresh.preferred_source = original.preferred_source
             if labels := original.annotated_labels():
                 fresh.apply_labels(labels)
         chosen = {id(stream) for stream in selected}

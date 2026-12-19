@@ -41,9 +41,12 @@ def track_annotations(streams) -> dict[int, list[dict[str, Any]]]:
     """Portable label changes grouped by source, never by playback handle."""
     annotations: dict[int, list[dict[str, Any]]] = {}
     for stream in streams:
-        if getattr(stream, "source_labels", None) and (labels := stream.annotated_labels()):
+        labels = stream.annotated_labels() if getattr(stream, "overlay", None) else {}
+        preferred = getattr(stream, "preferred_source", False)
+        if labels or preferred:
             annotations.setdefault(stream.remote_source_index or 0, []).append({
                 "identity": stream.label_identity(), "exact": stream.label_identity(exact=True), "labels": labels,
+                **({"preferred": True} if preferred else {}),
             })
     return annotations
 
@@ -275,6 +278,7 @@ def validate_bundle(document: Mapping[str, Any]) -> None:
         if not isinstance(annotations, list) or any(
             not isinstance(row, dict) or not isinstance(row.get("identity"), str)
             or ("exact" in row and not isinstance(row["exact"], str))
+            or ("preferred" in row and type(row["preferred"]) is not bool)
             or not isinstance(row.get("labels"), dict) for row in annotations
         ):
             raise ManifestSourceError("Invalid manifest track annotations.")

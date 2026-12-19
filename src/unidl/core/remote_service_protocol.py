@@ -34,12 +34,15 @@ CLIENT_VERSION_HEADER = "X-UniDL-Version"
 REF_HEADER = "X-UniDL-Ref"
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB
 MAX_CA_BUNDLE_BYTES = 32 * 1024  # 32 KiB extra TLS CA PEM bundle per fetch
+MAX_CLIENT_CERT_BYTES = 32 * 1024  # 32 KiB client mTLS cert/key PEM limit per fetch
 
 SAFE_SIDECAR_EXTENSIONS = frozenset(
     {".srt", ".vtt", ".ttml", ".dfxp", ".ass", ".ssa", ".jpg", ".jpeg", ".png", ".webp"}
 )
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_SENSITIVE_PERMISSIONS = frozenset({"read_cookies", "cdm", "drm", "tls_ca", "ws"})
+_SENSITIVE_PERMISSIONS = frozenset(
+    {"read_cookies", "cdm", "drm", "tls_ca", "tls_client_cert", "ws"}
+)
 _VERSION_RE = re.compile(
     r"^[vV]?(\d+(?:\.\d+)*)"
     r"(?:[-._]?(dev|a|alpha|b|beta|rc|post)\.?(\d+)?)?"
@@ -507,6 +510,48 @@ def validate_ca_bundle_pem(raw: Any) -> str:
             code="invalid_ca_bundle",
         )
     return cleaned
+
+
+def validate_client_cert_pair(cert_raw: Any, key_raw: Any) -> tuple[str, str]:
+    """Validate an optional per-fetch PEM client certificate and private key pair."""
+    if (cert_raw is None or cert_raw == "") and (key_raw is None or key_raw == ""):
+        return "", ""
+    if not isinstance(cert_raw, str) or not isinstance(key_raw, str):
+        raise UrspSandboxError(
+            "http_fetch client_cert_pem and client_key_pem must be PEM strings",
+            code="invalid_client_cert",
+        )
+    cert_cleaned = cert_raw.strip()
+    key_cleaned = key_raw.strip()
+    if not cert_cleaned and not key_cleaned:
+        return "", ""
+    if not cert_cleaned or not key_cleaned:
+        raise UrspSandboxError(
+            "http_fetch client_cert_pem and client_key_pem must be supplied together",
+            code="invalid_client_cert",
+        )
+    if (
+        len(cert_cleaned.encode("utf-8")) > MAX_CLIENT_CERT_BYTES
+        or len(key_cleaned.encode("utf-8")) > MAX_CLIENT_CERT_BYTES
+    ):
+        raise UrspSandboxError(
+            f"http_fetch client_cert_pem/client_key_pem exceeds {MAX_CLIENT_CERT_BYTES} byte limit",
+            code="invalid_client_cert",
+        )
+    if "-----BEGIN CERTIFICATE-----" not in cert_cleaned or "-----END CERTIFICATE-----" not in cert_cleaned:
+        raise UrspSandboxError(
+            "http_fetch client_cert_pem must contain a PEM X.509 certificate",
+            code="invalid_client_cert",
+        )
+    if not re.search(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        key_cleaned,
+    ):
+        raise UrspSandboxError(
+            "http_fetch client_key_pem must contain a PEM private key",
+            code="invalid_client_cert",
+        )
+    return cert_cleaned, key_cleaned
 
 
 def check_host_public_ips(hostname: str, port: int = 443, *, via_proxy: bool = False) -> None:

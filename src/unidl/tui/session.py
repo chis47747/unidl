@@ -3216,8 +3216,6 @@ class SessionController:
             self.post_field("returned", playback.returned, "manifest")
         if playback.note:
             self.post_field("note", playback.note, "muted")
-        if playback.chapters:
-            self.post_field("chapters", chapter_model.summary(playback.chapters), "muted")
 
         if not playback.manifest_url and not playback.inline_manifest and playback.json_manifest is None:
             self.post_log("playback has no manifest input", "warning")
@@ -3249,6 +3247,10 @@ class SessionController:
                 "setting, or sign in again from this service's settings.",
             )
             return FAILED, "manifest unreadable"
+
+        # A service can add chapter metadata while filtering the track inventory.
+        if playback.chapters:
+            self.post_field("chapters", chapter_model.summary(playback.chapters), "muted")
 
         # A manifest that cannot be read does not always raise: an input UniDL
         # does not recognise parses to an empty ladder instead. Stopping here is

@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "unidl"
-version = "2.9.5"
+version = "2.9.6"
 description = "Integrated TUI for browsing streaming services and downloading selected media."
 readme = "README.md"
 license = "MIT"
@@ -78,6 +78,7 @@ unidl = "unidl.__main__:main"
 where = ["src"]
 namespaces = false
 include = [
+    "unidl.core.remote",
     "unidl", "unidl.core", "unidl.downloader", "unidl.downloader.cbcs_media", "unidl.downloader.parsers", "unidl.tui",
     "unidl.services",
     "unidl.services.abciview", "unidl.services.ard", "unidl.services.bbciplayer", "unidl.services.cbcgem",

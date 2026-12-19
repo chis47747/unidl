@@ -132,7 +132,7 @@ def _float(value: object, default: float, *, low: float = 1.0, high: float = 300
         return default
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if parsed != parsed or parsed <= 0:
         return default
@@ -144,9 +144,17 @@ def _int(value: object, default: int, *, low: int = 0, high: int = 100) -> int:
         return default
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(low, min(high, parsed))
+
+
+def _quota_fields(account: Mapping[str, Any]) -> dict[str, int]:
+    """Cached counters are advisory. An invalid counter must not block startup."""
+    return {
+        key: _int(account.get(key), 0, low=-1, high=2**63 - 1)
+        for key in ("daily_limit", "daily_used", "daily_remaining")
+    }
 
 
 def _safe_https_endpoint(raw: object) -> str:
@@ -168,7 +176,7 @@ def _parse_discovered_devices(raw_items: object) -> list[dict[str, Any]]:
                     "device_name": str(item.get("device_name")).strip(),
                     "system": str(item.get("system") or "widevine").strip().lower(),
                     "scheme": str(item.get("scheme") or "").strip(),
-                    "security_level": int(item.get("security_level") or 0),
+                    "security_level": _int(item.get("security_level"), 0, low=0, high=65535),
                 }
             )
     return discovered
@@ -597,7 +605,7 @@ def _parse_key_profiles(raw_keys: object) -> list[RemoteUniDLKeyProfile]:
         label = str(item.get("label") or "").strip() or (
             "Default" if idx == 0 else f"Key {idx + 1}"
         )
-        scopes = [str(s).strip().lower() for s in (item.get("scopes") or ()) if str(s).strip()]
+        scopes = _clean_id_list(item.get("scopes"))
         profiles.append(
             RemoteUniDLKeyProfile(
                 id=raw_id,
@@ -613,9 +621,7 @@ def _parse_key_profiles(raw_keys: object) -> list[RemoteUniDLKeyProfile]:
                 enabled=_bool(item.get("enabled"), True),
                 key_prefix=str(item.get("key_prefix") or "").strip(),
                 scopes=scopes,
-                daily_used=int(item.get("daily_used") or 0),
-                daily_limit=int(item.get("daily_limit") or 0),
-                daily_remaining=int(item.get("daily_remaining") or 0),
+                **_quota_fields(item),
                 discovered_devices=_parse_discovered_devices(item.get("discovered_devices")),
                 services_endpoint=_safe_https_endpoint(item.get("services_endpoint"))
                 if item.get("services_endpoint")
@@ -674,7 +680,7 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
     svc_disabled = _clean_id_list(services_sec.get("disabled_services"))
     svc_cookie_read = _clean_id_list(services_sec.get("cookie_read_allowed"))
     account_sec = section.get("account") if isinstance(section.get("account"), Mapping) else {}
-    scopes = [str(s).strip().lower() for s in (account_sec.get("scopes") or ()) if str(s).strip()]
+    scopes = _clean_id_list(account_sec.get("scopes"))
 
     key_settings = (
         section.get("key_settings") if isinstance(section.get("key_settings"), Mapping) else {}
@@ -696,9 +702,7 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
                 enabled=True,
                 key_prefix=str(account_sec.get("key_prefix") or "").strip(),
                 scopes=scopes,
-                daily_used=int(account_sec.get("daily_used") or 0),
-                daily_limit=int(account_sec.get("daily_limit") or 0),
-                daily_remaining=int(account_sec.get("daily_remaining") or 0),
+                **_quota_fields(account_sec),
                 discovered_devices=discovered,
                 services_endpoint=svc_endpoint,
                 discovered_services=svc_discovered,
@@ -743,9 +747,7 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
         cookie_read_allowed=svc_cookie_read,
         key_prefix=str(account_sec.get("key_prefix") or "").strip(),
         scopes=scopes,
-        daily_used=int(account_sec.get("daily_used") or 0),
-        daily_limit=int(account_sec.get("daily_limit") or 0),
-        daily_remaining=int(account_sec.get("daily_remaining") or 0),
+        **_quota_fields(account_sec),
     )
     return sync_active_fields(cfg)
 
@@ -878,6 +880,13 @@ def upsert_key_profile(
     target: RemoteUniDLKeyProfile | None = None
     if key_id:
         target = find_key_profile(cfg, key_id)
+        if target is None:
+            raise ValueError("This saved profile no longer exists")
+        if target.api_key != token and any(
+            other is not target and other.endpoint == endpoint and other.api_key.strip() == token
+            for other in cfg.keys
+        ):
+            raise ValueError("This API key already belongs to another saved profile")
     if target is None:
         # Deduplicate exact (endpoint, api_key) re-additions gracefully
         for existing in cfg.keys:

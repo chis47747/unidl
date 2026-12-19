@@ -475,3 +475,35 @@ def close_session(session_id: str):
     SESSIONS.pop(session_id, None)
     return {"protocol": "ursp/1", "session_id": session_id, "closed": True}
 ```
+
+## Local HLS Probe Plans (UniDL 2.9.6)
+
+Clients advertise `hls_drm_probe_selection`, `hls_metadata_probe` and
+`license_init_data` alongside `prepare_drm_probe`.
+
+- `prepare_drm.tracks` includes stable `track_id`, resolution, range, bandwidth,
+  encryption and playlist URL metadata. In selected mode this is the final
+  encrypted inventory, not a request to select output tracks again.
+- A hook may return `{"hls_probe_track_ids": ["track-id"]}`. Once per preparation,
+  the client validates those IDs against the input (audio/video only, at most
+  1024), probes only their media playlists locally, and calls `prepare_drm`
+  again with `hls_probed_track_ids`. Rows include all native `hls_keys`, their
+  key formats and complete URIs. No playlist body or media data is uploaded.
+  A second probe request in the same preparation is a protocol error.
+- After satisfying its entire probe plan, a service may return DRM init data
+  with `init_data_complete: true`. Core retains its vault/CDM loop but does not
+  rescan the ladder. The service must not mark incomplete or guessed init data
+  complete. The returned `license_track_kids` defines that license inventory.
+- `license` includes the current `pssh` and `wrm_header` in addition to its
+  challenge and opaque handles. Services can bind an exchange to its exact
+  authorization without selecting the first header. A result containing
+  `fatal_error` stops subsequent WV/PR license attempts for terminal failures.
+- For optional VOD metadata, `filter_tracks` may return
+  `{"hls_metadata_probe": true}`. The client probes the master locally and
+  repeats the hook with `hls_metadata_probed: true` and bounded structured
+  `hls_session_data` attributes, not the manifest text. Live is never probed
+  through this metadata path. A hook can return standard millisecond `chapters`
+  and bounded JSON `track_annotations[track_id].extra` parser metadata. All
+  provider-specific identifiers, interpretation and metadata API calls remain
+  in the remote plugin. Services must respect client output preferences before
+  requesting optional metadata.

@@ -57,6 +57,7 @@ from . import api
 from .captions import CAPTION, is_caption
 from .embedding import DownloaderThreadPoolExecutor, DownloadRuntime, LiveRecordingStopped, proxy_scope
 from .models import SegmentInfo, StreamInfo
+from .track_identity import rendition_features
 from .utils import looks_like_h266
 from .vod_renewal import run_renewable_vod
 
@@ -292,14 +293,18 @@ class NativeDownloaderBackend:
                 str(stream.group_id or ""),
             )
             fingerprint = (
-                source_identity, (stream.name or "") if media == "audio" or stream.source_labels else "",
-                bool(stream.extra.get("original_language")),
+                source_identity, (stream.name or "") if media in {"audio", "subtitle", "subtitles", "text"} else "",
+                rendition_features(stream),
             )
             existing = by_fingerprint.get(fingerprint)
             if existing is None:
                 by_fingerprint[fingerprint] = stream
                 continue
-            if visible_ids is not None and id(stream) in visible_ids and id(existing) not in visible_ids:
+            prefer = stream.preferred_source and not existing.preferred_source
+            if visible_ids is not None:
+                prefer = id(stream) in visible_ids and id(existing) not in visible_ids
+            if prefer:
+                stream.preferred_source = True
                 stream, existing = existing, stream
                 by_fingerprint[fingerprint] = existing
             existing.extra["source_metadata"] = merge_source_metadata(
@@ -435,8 +440,10 @@ class NativeDownloaderBackend:
         if not merged:
             # Keep a standalone manifest refreshable, including live playlists.
             return self.adopt(request, streams)
+        distinct = self._distinct_streams(streams, visible_ids)
+        # Preserve the winning origin and every annotation before discarding
+        # duplicates. Both master replay and frozen media use these records.
         annotations = track_annotations(streams)
-        streams = self._distinct_streams(streams, visible_ids)
         if annotations:
             document = dict(request.source.json_document)
             document["sources"] = [
@@ -444,7 +451,7 @@ class NativeDownloaderBackend:
                 for index, source in enumerate(document["sources"])
             ]
             request = replace(request, source=DeliverySource.from_json(document))
-        return self.adopt(request, streams)
+        return self.adopt(request, distinct)
 
     def export_media_manifest(self, manifest: ParsedManifest) -> dict[str, object]:
         """Keep original media playlist/MPD/ISM documents, not parsed segments."""
@@ -546,7 +553,10 @@ class NativeDownloaderBackend:
         # segment or key bytes. map preserves the original track order.
         with DownloaderThreadPoolExecutor(max_workers=min(8, len(children))) as pool:
             result = list(pool.map(snapshot, children))
-        return [{"type": "json", "document": source_bundle(result, mode="collection")}]
+        collection = {"type": "json", "document": source_bundle(result, mode="collection")}
+        if record.get("annotations"):
+            collection["annotations"] = record["annotations"]
+        return [collection]
 
     @staticmethod
     def _timeline_stream_key(stream: StreamInfo) -> tuple[object, ...]:
@@ -678,6 +688,8 @@ class NativeDownloaderBackend:
             "is_live": stream.is_live,
         }
         kids = api.stream_key_ids(stream)
+        if labels := stream.annotated_labels():
+            record["annotations"] = labels
         if kids:
             record["kid"] = kids[0]
             record["key_ids"] = list(kids)
