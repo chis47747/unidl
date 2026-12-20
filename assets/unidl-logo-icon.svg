@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="220" height="220" viewBox="0 0 220 220" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">UniDL</title>
-  <desc id="desc">UniDL download icon</desc>
-  <g fill="#079C8C">
-    <path d="M28 78h42v62c0 28 22 50 50 50h52c28 0 50-22 50-50V78h42v62c0 52-40 92-92 92h-52c-52 0-92-40-92-92V78Z" transform="translate(-36 -10) scale(.8)"/>
-    <path d="M92 20h42v42h30l-51 51-51-51h30V20Z" transform="translate(-36 -10) scale(.8)"/>
-  </g>
+  <desc id="desc">Refined interlocking UniDL mark</desc>
+  <path fill="#071A66" d="M76 72h86v218c0 39 20 64 57 74v84C137 438 76 381 76 289V72z"/>
+  <path fill="#5B3DF5" d="M436 72h-86v218c0 39-20 64-57 74v84c82-10 143-67 143-159V72z"/>
+  <path fill="#071A66" d="M162 72h94v72h-94z"/>
+  <path fill="#5B3DF5" d="M256 72h94v72h-94z"/>
 </svg>
