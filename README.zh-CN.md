@@ -2,6 +2,16 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+<p align="center">
+  <img src="assets/unidl-logo.svg" alt="UniDL" width="420">
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/ZpVqyZXdG">
+    <img src="https://img.shields.io/badge/Discord-加入社区-5865F2?logo=discord&logoColor=white" alt="加入 UniDL Discord 社区">
+  </a>
+</p>
+
 UniDL 是一款运行在终端里的流媒体浏览器、定时任务管理器与原生下载器。它把不同平台的检索、登录、轨道筛选、许可证解析、定时追更和下载混流统一在同一套终端界面中，不依赖外部下载器外壳。
 
 整体代码严格划分为三层，职责互不越界：

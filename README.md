@@ -2,6 +2,16 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+<p align="center">
+  <img src="assets/unidl-logo.svg" alt="UniDL" width="420">
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/ZpVqyZXdG">
+    <img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white" alt="Join the UniDL Discord community">
+  </a>
+</p>
+
 UniDL is a terminal-first media browser, scheduler, and native downloader for streaming services. It connects providers to one consistent workflow: browse or search a catalogue, sign in when needed, inspect the real track ladder, acquire DRM keys through the service's own contract, and download, schedule, or record the final output in the same application.
 
 The codebase keeps three layers strictly separated:
