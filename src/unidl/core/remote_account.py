@@ -37,6 +37,33 @@ ACCOUNT_SESSION_FILENAME = "remote_unidl_account.json"
 _TUI_TOKEN_PREFIX = "udl_acct_"
 
 
+def _response_bool(value: object, default: bool = False) -> bool:
+    """Coerce untrusted account JSON without treating ``"false"`` as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    return default
+
+
+def _response_int(value: object, default: int = 0, *, minimum: int | None = None) -> int:
+    """Parse a bounded integer from an untrusted portal response."""
+    if isinstance(value, bool):
+        result = default
+    else:
+        try:
+            result = int(value) if value not in (None, "") else default
+        except (TypeError, ValueError, OverflowError):
+            result = default
+    return max(minimum, result) if minimum is not None else result
+
+
 class RemoteAccountError(RuntimeError):
     """Structured error from the Remote UniDL Account API or OAuth flow."""
 
@@ -111,7 +138,7 @@ class RemoteAccountSnapshot:
                     id=kid,
                     label=str(item.get("label") or "").strip(),
                     key_prefix=str(item.get("key_prefix") or "").strip(),
-                    is_active=bool(item.get("is_active", False)),
+                    is_active=_response_bool(item.get("is_active", False)),
                     created_at=str(item.get("created_at") or "").strip(),
                     last_used_at=str(item.get("last_used_at") or "").strip(),
                 )
@@ -124,28 +151,28 @@ class RemoteAccountSnapshot:
         return cls(
             display_name=str(raw.get("display_name") or "").strip(),
             email=str(raw.get("email") or "").strip(),
-            is_discord_only=bool(raw.get("is_discord_only", False)),
+            is_discord_only=_response_bool(raw.get("is_discord_only", False)),
             tier=str(raw.get("tier") or "trial").strip().lower(),
-            is_trial=bool(raw.get("is_trial", False)),
-            discord_bound=bool(raw.get("discord_bound", False)),
+            is_trial=_response_bool(raw.get("is_trial", False)),
+            discord_bound=_response_bool(raw.get("discord_bound", False)),
             discord_user_id=str(raw.get("discord_user_id") or "").strip(),
             discord_username=str(raw.get("discord_username") or "").strip(),
-            discord_configured=bool(raw.get("discord_configured", False)),
-            totp_enabled=bool(raw.get("totp_enabled", False)),
-            today_usage=int(raw.get("today_usage") or 0),
-            daily_quota=int(raw.get("daily_quota") or 0),
-            daily_remaining=int(raw.get("daily_remaining") or 0),
-            rpm_limit=int(raw.get("rpm_limit") or 0),
+            discord_configured=_response_bool(raw.get("discord_configured", False)),
+            totp_enabled=_response_bool(raw.get("totp_enabled", False)),
+            today_usage=_response_int(raw.get("today_usage")),
+            daily_quota=_response_int(raw.get("daily_quota")),
+            daily_remaining=_response_int(raw.get("daily_remaining")),
+            rpm_limit=_response_int(raw.get("rpm_limit")),
             scopes=scopes,
-            active_key_count=int(raw.get("active_key_count") or 0),
-            max_api_keys=max(1, int(raw.get("max_api_keys") or 1)),
-            trial_claimed=bool(raw.get("trial_claimed", False)),
-            trial_issuance_enabled=bool(raw.get("trial_issuance_enabled", False)),
-            trial_daily_quota=int(raw.get("trial_daily_quota") or 0),
-            trial_rpm_limit=int(raw.get("trial_rpm_limit") or 0),
-            discord_claimed_ever=bool(raw.get("discord_claimed_ever", False)),
-            can_claim_trial=bool(raw.get("can_claim_trial", False)),
-            turnstile_required=bool(raw.get("turnstile_required", False)),
+            active_key_count=_response_int(raw.get("active_key_count")),
+            max_api_keys=_response_int(raw.get("max_api_keys"), 1, minimum=1),
+            trial_claimed=_response_bool(raw.get("trial_claimed", False)),
+            trial_issuance_enabled=_response_bool(raw.get("trial_issuance_enabled", False)),
+            trial_daily_quota=_response_int(raw.get("trial_daily_quota")),
+            trial_rpm_limit=_response_int(raw.get("trial_rpm_limit")),
+            discord_claimed_ever=_response_bool(raw.get("discord_claimed_ever", False)),
+            can_claim_trial=_response_bool(raw.get("can_claim_trial", False)),
+            turnstile_required=_response_bool(raw.get("turnstile_required", False)),
             api_endpoint=str(raw.get("api_endpoint") or "").strip(),
             portal_url=DEFAULT_REMOTE_UNIDL_PORTAL,
             api_keys=tuple(keys),
@@ -447,6 +474,9 @@ class LoopbackAuthServer:
             if self._closed:
                 return
             self._closed = True
+            # Wake ``wait()`` immediately when the modal is cancelled. Closing
+            # the HTTP server alone does not wake the separate callback waiter.
+            self._event.set()
             server = self._server
             self._server = None
         if server is not None:
@@ -590,8 +620,14 @@ class RemoteAccountClient:
         raw_acct = data.get("account")
         if not api_key or not isinstance(raw_key, dict) or not isinstance(raw_acct, dict):
             raise RemoteAccountError("Server did not return the created API key")
+        try:
+            key_id = _response_int(raw_key.get("id"), -1)
+        except (AttributeError, TypeError, ValueError):
+            key_id = -1
+        if key_id < 0:
+            raise RemoteAccountError("Remote UniDL returned an invalid API key id")
         key_item = AccountApiKeyItem(
-            id=int(raw_key["id"]),
+            id=key_id,
             label=str(raw_key.get("label") or label).strip(),
             key_prefix=str(raw_key.get("key_prefix") or "").strip(),
             is_active=bool(raw_key.get("is_active", True)),

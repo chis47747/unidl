@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.9.8] - 2026-12-21
+
+### Playback and metadata
+
+- Improved DASH and Smooth Streaming timing, HDR initialization, and MP4 metadata handling.
+- Preserved media and track metadata through download, session, and export flows.
+
+### Downloads and networking
+
+- Improved HTTP redirect handling, range requests, proxy behavior, and download progress.
+- Added safer scheduling and clearer remote-account error handling.
+
+### Services and interface
+
+- Updated Netflix, NBC, and Hulu Japan integrations.
+- Refined Remote UniDL account screens and the current project branding.
+
 ## [2.9.7] - 2026-12-19
 
 ### Remote UniDL accounts

@@ -1590,32 +1590,58 @@ class RemoteServiceProxy(Service):
         if mode in {"none", ""}:
             return AuthStatus(logged_in=False, label="Ready (no login)", anonymous_ok=True)
         server, desc = self.REMOTE_SERVER_SPEC, self.REMOTE_DESCRIPTOR
-        can_use_cookie = bool(server and desc and (server.permits_cookie_use(desc) or server.permits_cookie_read(desc)))
-        if mode == "optional":
-            info = self.ctx.cookie_info() if can_use_cookie else None
-            if info is not None and info.count > 0:
-                return AuthStatus(logged_in=True, label="Cookies ready", anonymous_ok=True)
-            return AuthStatus(logged_in=False, label="Anonymous", anonymous_ok=True)
+        requires_cookie_read = bool(desc and "read_cookies" in desc.permissions)
+        can_read_cookie = bool(server and desc and server.permits_cookie_read(desc))
+        can_use_cookie = bool(server and desc and (server.permits_cookie_use(desc) or can_read_cookie))
         if mode == "cookies":
-            info = self.ctx.cookie_info() if can_use_cookie else None
-            if info is not None and info.count > 0:
+            jar_usable = can_read_cookie if requires_cookie_read else can_use_cookie
+            info = self.ctx.cookie_info() if (jar_usable or can_use_cookie) else None
+            if jar_usable and info is not None and info.count > 0:
                 return AuthStatus(logged_in=True, label="Cookies ready")
+            if desc and "tokens" in desc.permissions:
+                store = self._token_store_for_ursp()
+                if store.cache_dir.is_dir():
+                    for path in store.cache_dir.iterdir():
+                        if not path.name.lower().endswith(".json") or path.is_symlink():
+                            continue
+                        if _usable_token(_read_token(store, path.name)):
+                            return AuthStatus(
+                                logged_in=True,
+                                label="Signed in (local token)",
+                                logout_available=True,
+                            )
+            if requires_cookie_read and not can_read_cookie and info is not None and info.count > 0:
+                return AuthStatus(logged_in=False, label="Allow cookie read or Sign in")
             return AuthStatus(logged_in=False, label="Cookies needed")
         store = self._token_store_for_ursp()
         has_files = False
-        if store.cache_dir.is_dir() and (mode != "hybrid" or (desc and "tokens" in desc.permissions)):
+        if store.cache_dir.is_dir() and (
+            mode not in {"hybrid", "optional"} or (desc and "tokens" in desc.permissions)
+        ):
             for path in store.cache_dir.iterdir():
                 if not path.name.lower().endswith(".json") or path.is_symlink():
                     continue
                 has_files = True
                 if _usable_token(_read_token(store, path.name)):
-                    return live or AuthStatus(logged_in=True, label="Signed in (local token)", logout_available=True)
+                    return live or AuthStatus(
+                        logged_in=True,
+                        label="Signed in (local token)",
+                        anonymous_ok=(mode == "optional"),
+                        logout_available=True,
+                    )
         # Some workflows authenticate entirely on the server. Only defer to
         # that status when there is no expired or invalid local session.
-        if mode == "hybrid" and can_use_cookie:
+        if mode in {"hybrid", "optional"} and can_use_cookie:
             info = self.ctx.cookie_info()
             if info is not None and info.count > 0:
-                return AuthStatus(logged_in=True, label="Cookies ready", logout_available=False)
+                return AuthStatus(
+                    logged_in=True,
+                    label="Cookies ready",
+                    anonymous_ok=(mode == "optional"),
+                    logout_available=False,
+                )
+        if mode == "optional":
+            return AuthStatus(logged_in=False, label="Anonymous", anonymous_ok=True)
         if not has_files and live is not None:
             return live
         return AuthStatus(logged_in=False, label="Not signed in")
@@ -1700,6 +1726,10 @@ class RemoteServiceProxy(Service):
 
                 if state == "ask":
                     ask_doc = env.get("ask") or {}
+                    ask_kind = str(ask_doc.get("type") or "pick").strip().lower()
+                    if ask_kind == "poll":
+                        env = yield from self._run_poll_ask(ctx, client, step_id, ask_doc)
+                        continue
                     try:
                         answer = yield from self._yield_ask(ctx, ask_doc)
                     except Back:
@@ -1832,6 +1862,152 @@ class RemoteServiceProxy(Service):
             finally:
                 client.close()
 
+    @staticmethod
+    def _parse_ask_lines(doc: Mapping[str, Any]) -> list[str | tuple[str, str]]:
+        return [
+            (str(item[0]), str(item[1]))
+            if isinstance(item, (list, tuple)) and len(item) == 2
+            else str(item)
+            for item in (doc.get("lines") or ())
+        ]
+
+    @staticmethod
+    def _parse_ask_qr(doc: Mapping[str, Any]) -> QrPresentation | None:
+        raw = doc.get("qr")
+        if isinstance(raw, str) and raw.strip():
+            return (
+                QrPresentation(image_data=raw)
+                if raw.startswith("data:image/")
+                else QrPresentation(payload=raw)
+            )
+        if isinstance(raw, Mapping) and (raw.get("payload") or raw.get("image_data")):
+            return QrPresentation(
+                payload=str(raw.get("payload") or ""),
+                image_data=str(raw.get("image_data") or ""),
+                fallback_url=str(raw.get("fallback_url") or ""),
+            )
+        return None
+
+    @staticmethod
+    def _bounded_poll_number(value: Any, default: float, low: float, high: float) -> float:
+        """Parse untrusted URSP poll timing without aborting the flow."""
+        if isinstance(value, bool):
+            return default
+        try:
+            number = float(value) if value not in (None, "") else default
+        except (TypeError, ValueError, OverflowError):
+            return default
+        if not math.isfinite(number):
+            return default
+        return max(low, min(number, high))
+
+    def _poll_presentation_key(self, doc: Mapping[str, Any]) -> tuple[Any, ...]:
+        qr = self._parse_ask_qr(doc)
+        qr_key = (qr.payload, qr.image_data, qr.fallback_url) if qr is not None else None
+        return (
+            str(doc.get("title") or self.NAME),
+            tuple(self._parse_ask_lines(doc)),
+            str(doc.get("hint") or ""),
+            str(doc.get("scope") or SCOPE_FLOW),
+            qr_key,
+        )
+
+    def _run_poll_ask(
+        self,
+        ctx: FlowContext,
+        client: RemoteServiceSessionClient,
+        step_id: str,
+        ask_doc: Mapping[str, Any],
+    ) -> Iterator[Ask]:
+        """Keep one Await card mounted across contiguous identical URSP poll ticks."""
+        title = str(ask_doc.get("title") or self.NAME)
+        scope = str(ask_doc.get("scope") or SCOPE_FLOW)
+        hint = str(ask_doc.get("hint") or "")
+        raw_lines = self._parse_ask_lines(ask_doc)
+        qr = self._parse_ask_qr(ask_doc)
+        base_interval = self._bounded_poll_number(ask_doc.get("interval_seconds"), 3.0, 0.5, 300.0)
+        raw_timeout = ask_doc.get("timeout_seconds") or ask_doc.get("expires_in")
+        poll_timeout = (
+            max(base_interval + 10.0, self._bounded_poll_number(raw_timeout, 900.0, 0.0, 1800.0))
+            if raw_timeout
+            else max(900.0, base_interval + 10.0)
+        )
+        initial_key = self._poll_presentation_key(ask_doc)
+
+        cur_step_id = step_id
+        current_interval = base_interval
+        next_poll_at = 0.0
+        first = True
+
+        def _poll_step() -> Any:
+            nonlocal cur_step_id, current_interval, next_poll_at, first
+            if first:
+                first = False
+                return None
+            if current_interval > base_interval and time.monotonic() + 0.05 < next_poll_at:
+                return None
+            try:
+                next_env = client.step(
+                    step_id=cur_step_id, event="ask_answer", data={"value": "tick"}
+                )
+                while str(next_env.get("state") or "") == "effect":
+                    for line in next_env.get("notices") or ():
+                        ctx.log(str(line))
+                    eff = next_env.get("effect") or {}
+                    eff_step = str(next_env.get("step_id") or "")
+                    try:
+                        ev_name, ev_data = client.execute_effect(eff, log=ctx.log)
+                    except Exception as exc:
+                        next_env = client.step(
+                            step_id=eff_step,
+                            event="effect_error",
+                            data={"message": str(exc)},
+                        )
+                    else:
+                        next_env = client.step(step_id=eff_step, event=ev_name, data=ev_data)
+            except Exception as exc:
+                # Surface protocol/network errors out of Await rather than letting
+                # run_await swallow them and keep polling a broken session.
+                return ("error", exc)
+
+            if str(next_env.get("state") or "") == "ask":
+                next_ask = next_env.get("ask") or {}
+                next_kind = str(next_ask.get("type") or "").strip().lower()
+                if next_kind == "poll" and self._poll_presentation_key(next_ask) == initial_key:
+                    for line in next_env.get("notices") or ():
+                        ctx.log(str(line))
+                    cur_step_id = str(next_env.get("step_id") or "")
+                    current_interval = self._bounded_poll_number(
+                        next_ask.get("interval_seconds"), base_interval, 0.5, 300.0
+                    )
+                    next_poll_at = (
+                        time.monotonic() + current_interval if current_interval > base_interval else 0.0
+                    )
+                    return None
+            return ("env", next_env)
+
+        try:
+            outcome = yield ctx.wait_for(
+                title,
+                raw_lines,
+                poll=_poll_step,
+                interval=base_interval,
+                timeout=poll_timeout,
+                hint=hint,
+                qr=qr,
+                scope=scope,
+            )
+        except Back:
+            return client.step(step_id=cur_step_id, event="back", data={})
+
+        if isinstance(outcome, tuple) and len(outcome) == 2:
+            tag, payload = outcome
+            if tag == "error":
+                raise payload
+            if tag == "env":
+                return payload
+        return client.step(step_id=cur_step_id, event="ask_answer", data={"value": outcome})
+
     def _yield_ask(self, ctx: FlowContext, doc: Mapping[str, Any]) -> Iterator[Ask]:
         kind = str(doc.get("type") or "pick").strip().lower()
         title = str(doc.get("title") or self.NAME)
@@ -1869,25 +2045,11 @@ class RemoteServiceProxy(Service):
             )
             return answer
 
-        raw_lines = [
-            (str(item[0]), str(item[1]))
-            if isinstance(item, (list, tuple)) and len(item) == 2
-            else str(item)
-            for item in (doc.get("lines") or ())
-        ]
+        raw_lines = self._parse_ask_lines(doc)
         if kind in {"prompt", "manual", "poll"}:
-            qr = None
-            raw = doc.get("qr")
-            if isinstance(raw, str) and raw.strip():
-                qr = QrPresentation(image_data=raw) if raw.startswith("data:image/") else QrPresentation(payload=raw)
-            elif isinstance(raw, Mapping) and (raw.get("payload") or raw.get("image_data")):
-                qr = QrPresentation(
-                    payload=str(raw.get("payload") or ""),
-                    image_data=str(raw.get("image_data") or ""),
-                    fallback_url=str(raw.get("fallback_url") or ""),
-                )
+            qr = self._parse_ask_qr(doc)
             if kind == "poll":
-                interval = max(0.5, min(float(doc.get("interval_seconds") or 3), 300))
+                interval = self._bounded_poll_number(doc.get("interval_seconds"), 3.0, 0.5, 300.0)
                 # Await polls once immediately; wait one interval before resuming /step.
                 first = True
 
@@ -2726,10 +2888,13 @@ def build_remote_service_class(
     caps = set(descriptor.capabilities)
     cls_name = "Remote_" + re.sub(r"[^A-Za-z0-9_]", "_", safe_id)
     remote_settings = tuple(_setting_specs_from_descriptor(descriptor))
-    uses_cookies = descriptor.auth_mode in {"cookies", "optional", "hybrid"}
-    has_cookie_perm = uses_cookies or any(
+    has_cookie_perm = any(
         p in descriptor.permissions for p in ("cookies", "read_cookies")
     )
+    uses_cookies = descriptor.auth_mode == "cookies" or (
+        descriptor.auth_mode in {"optional", "hybrid"} and has_cookie_perm
+    )
+    cookie_enabled = uses_cookies or has_cookie_perm
     attrs: dict[str, Any] = {
         "ID": safe_id,
         "SETTINGS_ID": state_id,
@@ -2740,7 +2905,7 @@ def build_remote_service_class(
         "SETTINGS": remote_settings,
         "USES_COOKIES": uses_cookies,
         "COOKIE_SERVICE_ID": (descriptor.id if server.is_official else state_id)
-        if has_cookie_perm
+        if cookie_enabled
         else "",
         "SUPPORTS_URL": "open_url" in caps or bool(compiled),
         "SUPPORTS_SEARCH": "search" in caps,

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -218,6 +218,16 @@ def _clean_id_list(raw_items: object) -> list[str]:
     return out
 
 
+_VAULT_WRITE_SCOPES = frozenset({"admin", "vault:submit", "vault:trusted"})
+
+
+def _scopes_allow_vault_write(scopes: Iterable[str] | None) -> bool:
+    return bool(
+        _VAULT_WRITE_SCOPES
+        & {str(s).strip().lower() for s in (scopes or ()) if str(s).strip()}
+    )
+
+
 def _mask_secret(api_key: str) -> str:
     key = api_key.strip()
     return "••••" + (key[-4:] if len(key) > 8 else "") if key else ""
@@ -233,6 +243,7 @@ class RemoteUniDLKeyProfile:
     api_key: str = field(default="", repr=False)
     enabled: bool = True
     auto_submit: bool = False
+    auto_submit_explicit: bool = False
     disabled_services: list[str] = field(default_factory=list)
     cookie_read_allowed: list[str] = field(default_factory=list)
     # Rotate the storage namespace without changing the UI's stable key id.
@@ -396,7 +407,7 @@ class RemoteUniDLConfig:
 
     @property
     def can_vault_write(self) -> bool:
-        return bool({"admin", "vault:submit", "vault:trusted"} & self.scope_set)
+        return _scopes_allow_vault_write(self.scopes)
 
     @property
     def active_key_label(self) -> str:
@@ -510,9 +521,11 @@ def sync_active_fields(cfg: RemoteUniDLConfig, *, select: str | None = None) -> 
     """Mirror the currently active enabled key profile onto top-level ``cfg`` fields."""
     if not cfg.keys:
         return cfg
-    # Consent belongs to one credential, never to the server selected next.
+    # Per-credential submission preference belongs to one credential, never to the server selected next.
     previous = find_key_profile(cfg, cfg.active_key_id)
     if previous:
+        if previous.auto_submit != cfg.vault_auto_submit:
+            previous.auto_submit_explicit = True
         previous.auto_submit = cfg.vault_auto_submit
         previous.disabled_services = list(cfg.disabled_services)
         previous.cookie_read_allowed = list(cfg.cookie_read_allowed)
@@ -606,12 +619,24 @@ def _parse_key_profiles(raw_keys: object) -> list[RemoteUniDLKeyProfile]:
             "Default" if idx == 0 else f"Key {idx + 1}"
         )
         scopes = _clean_id_list(item.get("scopes"))
+        can_write = _scopes_allow_vault_write(scopes)
+        explicit_submit = _bool(item.get("auto_submit_explicit"), False)
+        raw_auto_submit = item.get("auto_submit")
+        if explicit_submit:
+            profile_auto_submit = _bool(raw_auto_submit, can_write) and can_write
+        elif can_write:
+            # Accounts with write scope default to auto-submitting unless the user
+            # explicitly opted out (auto_submit_explicit=True).
+            profile_auto_submit = True
+        else:
+            profile_auto_submit = False
         profiles.append(
             RemoteUniDLKeyProfile(
                 id=raw_id,
                 label=label[:64],
                 endpoint=endpoint,
-                auto_submit=_bool(item.get("auto_submit"), False),
+                auto_submit=profile_auto_submit,
+                auto_submit_explicit=explicit_submit,
                 disabled_services=_clean_id_list(item.get("disabled_services")),
                 cookie_read_allowed=_clean_id_list(item.get("cookie_read_allowed")),
                 service_instance=str(item.get("service_instance") or ""),
@@ -693,6 +718,13 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
 
     # Seamless migration from single-key YAML format into multi-key list
     if not profiles and activated and api_key:
+        can_write_legacy = _scopes_allow_vault_write(scopes)
+        legacy_has_explicit = "auto_submit" in vault_sec and _bool(vault_sec.get("auto_submit_explicit"), False)
+        legacy_submit = (
+            _bool(vault_sec.get("auto_submit"), can_write_legacy) and can_write_legacy
+            if legacy_has_explicit
+            else can_write_legacy
+        )
         profiles = [
             RemoteUniDLKeyProfile(
                 id="default",
@@ -700,6 +732,8 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
                 endpoint=endpoint,
                 api_key=api_key,
                 enabled=True,
+                auto_submit=legacy_submit,
+                auto_submit_explicit=legacy_has_explicit,
                 key_prefix=str(account_sec.get("key_prefix") or "").strip(),
                 scopes=scopes,
                 **_quota_fields(account_sec),
@@ -712,6 +746,12 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
             )
         ]
         active_key_id = "default"
+
+    active_loaded = next(
+        (p for p in profiles if p.id == active_key_id and p.enabled and p.api_key.strip()),
+        next((p for p in profiles if p.enabled and p.api_key.strip()), None),
+    )
+    initial_auto_submit = bool(active_loaded.auto_submit) if active_loaded is not None else False
 
     cfg = RemoteUniDLConfig(
         endpoint=endpoint or DEFAULT_REMOTE_UNIDL_ENDPOINT,
@@ -732,7 +772,7 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
         disabled_drm_systems=custom_drm_disabled,
         vault_enabled=_bool(vault_sec.get("enabled"), True),
         vault_auto_lookup=_bool(vault_sec.get("auto_lookup"), True),
-        vault_auto_submit=_bool(vault_sec.get("auto_submit"), False) if active_key_id else False,
+        vault_auto_submit=initial_auto_submit,
         vault_backfill_local=_bool(vault_sec.get("backfill_local"), True),
         vault_priority=priority,
         vault_timeout=_float(vault_sec.get("timeout"), 15.0),
@@ -759,6 +799,7 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
             id="default", label="Default", endpoint=cfg.endpoint, api_key=cfg.api_key,
             enabled=cfg.activated, key_prefix=cfg.key_prefix, scopes=list(cfg.scopes),
             auto_submit=cfg.vault_auto_submit,
+            auto_submit_explicit=bool(not cfg.vault_auto_submit and _scopes_allow_vault_write(cfg.scopes)),
             daily_used=cfg.daily_used, daily_limit=cfg.daily_limit, daily_remaining=cfg.daily_remaining,
             discovered_devices=cfg.discovered_devices,
         ))
@@ -771,6 +812,7 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
             "api_key": p.api_key.strip(),
             "enabled": bool(p.enabled),
             "auto_submit": bool(p.auto_submit),
+            **({"auto_submit_explicit": True} if p.auto_submit_explicit else {}),
             **({"service_instance": p.service_instance} if p.service_instance else {}),
             "disabled_services": list(p.disabled_services),
             "cookie_read_allowed": list(p.cookie_read_allowed),
@@ -901,12 +943,15 @@ def upsert_key_profile(
             new_id = f"key_{secrets.token_hex(4)}"
         if not clean_label:
             clean_label = "Default" if not cfg.keys else f"Key {len(cfg.keys) + 1}"
+        default_submit = _scopes_allow_vault_write(status.scopes)
         target = RemoteUniDLKeyProfile(
             id=new_id,
             label=clean_label,
             endpoint=endpoint,
             api_key=token,
             enabled=bool(enabled),
+            auto_submit=default_submit,
+            auto_submit_explicit=False,
             key_prefix=status.key_prefix,
             scopes=list(status.scopes),
             daily_used=int(status.daily_used),
@@ -941,12 +986,24 @@ def upsert_key_profile(
             if target.id == cfg.active_key_id:
                 cfg.disabled_services = []
                 cfg.cookie_read_allowed = []
+        had_write = _scopes_allow_vault_write(target.scopes)
+        now_write = _scopes_allow_vault_write(status.scopes)
         if changed:
             target.custom_drm_endpoint = ""
             target.discovered_drm_systems = []
+            target.auto_submit = now_write
+            target.auto_submit_explicit = False
+            if target.id == cfg.active_key_id:
+                cfg.vault_auto_submit = now_write
+        elif not now_write:
             target.auto_submit = False
+            target.auto_submit_explicit = False
             if target.id == cfg.active_key_id:
                 cfg.vault_auto_submit = False
+        elif not had_write and not target.auto_submit_explicit:
+            target.auto_submit = True
+            if target.id == cfg.active_key_id:
+                cfg.vault_auto_submit = True
         target.endpoint = endpoint
         target.api_key = token
         target.enabled = bool(enabled)

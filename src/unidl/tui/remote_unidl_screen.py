@@ -2238,13 +2238,12 @@ class RemoteUniDLScreen(Screen[None]):
             self._save_and_rebuild(cfg)
             return
         if row.key == "vault_auto_submit":
-            if not cfg.vault_auto_submit:
-                if not cfg.can_vault_write:
-                    self.notify(tr("remote_unidl.notify.vault_readonly"), severity="warning", timeout=5)
-                    return
-                if not cfg.vault_enabled:
-                    self.notify(tr("remote_unidl.vault.enable_help"), severity="warning", timeout=5)
-                    return
+            if not cfg.can_vault_write:
+                self.notify(tr("remote_unidl.notify.vault_readonly"), severity="warning", timeout=5)
+                return
+            if not cfg.vault_enabled and (not cfg.vault_auto_submit or self._tab == "overview"):
+                self.notify(tr("remote_unidl.vault.enable_help"), severity="warning", timeout=5)
+                return
             cfg.vault_auto_submit = not cfg.vault_auto_submit
             self._save_and_rebuild(cfg)
             return
@@ -2706,6 +2705,17 @@ class RemoteUniDLScreen(Screen[None]):
                 )
             return
         self._account_loading = False
+        # The account can be changed while the request is in flight. Never let
+        # a late response for the old bearer token overwrite the new account's
+        # snapshot or persist old metadata back to its cache file.
+        current = self._stored_account()
+        if current is None or current.account_token != stored.account_token:
+            self._account_snapshot = None
+            self._account_error = ""
+            if self.is_mounted and not self._gate_visible():
+                self._rebuild_unlocked()
+                self._sync_action_bar_and_keybar()
+            return
         self._account_snapshot = snap
         try:
             self._account_store().save(

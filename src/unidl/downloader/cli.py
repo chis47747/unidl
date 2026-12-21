@@ -10195,17 +10195,17 @@ def _mux_inputs_for_tracks(
         tracks = [track for track in tracks if not _is_subtitle_stream(track.stream)]
     tracks = [track for track in tracks if not _empty_subtitle_track(track)]
     selected_streams = [track.stream for track in tracks]
-    starts = [_dash_mux_start(track.stream) for track in tracks]
+    starts, trims = _dash_mux_timing_for_tracks(tracks)
     known_starts = [start for start in starts if start is not None]
     base_start = min(known_starts) if known_starts else None
     inputs = [
         _mux_input_for_track(
             track,
             _mux_delay_ms(start, base_start),
-            trim_start_ms=_dash_mux_preroll_trim_ms(track.stream),
+            trim_start_ms=trim_ms,
             selected_streams=selected_streams,
         )
-        for track, start in zip(tracks, starts, strict=False)
+        for track, start, trim_ms in zip(tracks, starts, trims, strict=False)
     ]
     choice = resolve_default_audio(selected_streams, default_audio)
     subtitle_choice = (
@@ -10281,6 +10281,62 @@ def _mux_input_for_track(
             else False
         ),
     )
+
+
+def _dash_period_floor_key(period_start: float | None) -> int:
+    return int(round((period_start or 0.0) * 1000))
+
+
+def _dash_mux_timing_for_tracks(
+    tracks: list[_DownloadedTrack],
+) -> tuple[list[float | None], list[int | None]]:
+    """Compute per-track mux start times and preroll trims without trimming video.
+
+    Stream-copy ``-ss`` trimming on video snaps to the next IDR keyframe
+    (typically 2-6 seconds later), creating severe A/V desync against
+    frame-accurately trimmed audio. Keep video tracks untrimmed at their
+    signed presentation start and align non-video tracks relative to that
+    per-period floor.
+    """
+    video_floor_by_period: dict[int, float] = {}
+    for track in tracks:
+        stream = track.stream
+        if getattr(stream, "media_type", None) != "video":
+            continue
+        pres = _dash_mux_presentation_start(stream)
+        if pres is None or pres >= -0.001:
+            continue
+        key = _dash_period_floor_key(_dash_mux_period_start(stream))
+        current = video_floor_by_period.get(key)
+        if current is None or pres < current:
+            video_floor_by_period[key] = pres
+
+    starts: list[float | None] = []
+    trims: list[int | None] = []
+    for track in tracks:
+        stream = track.stream
+        period_start = _dash_mux_period_start(stream)
+        if (getattr(stream, "extra", None) or {}).get(DASH_SUBTITLE_PERIOD_ALIGNED) is True:
+            starts.append(period_start)
+            trims.append(None)
+            continue
+        pres = _dash_mux_presentation_start(stream)
+        if pres is None:
+            starts.append(period_start)
+            trims.append(None)
+            continue
+        if getattr(stream, "media_type", None) == "video":
+            starts.append((period_start or 0.0) + pres)
+            trims.append(None)
+            continue
+        floor = video_floor_by_period.get(_dash_period_floor_key(period_start), 0.0)
+        if pres < floor - 0.001:
+            starts.append((period_start or 0.0) + floor)
+            trims.append(int(round((floor - pres) * 1000)))
+        else:
+            starts.append((period_start or 0.0) + pres)
+            trims.append(None)
+    return starts, trims
 
 
 def _dash_mux_start(stream) -> float | None:
@@ -10780,6 +10836,21 @@ _JSON_SELECTED_TRACK_KID_PROBE_SIZES = (4 * 1024, 16 * 1024, 64 * 1024, 256 * 10
 _JSON_SELECTED_TRACK_KID_INIT_RANGE_PREFERENCE_THRESHOLD = 32 * 1024
 
 
+def _hydrate_video_range_from_init(stream, init_data: bytes | bytearray | None) -> None:
+    if not init_data or getattr(stream, "media_type", None) != "video":
+        return
+    if str(getattr(stream, "video_range", "") or "").strip().upper() not in {"", "SDR"}:
+        return
+    from .mp4_metadata import video_range_from_init
+
+    detected = video_range_from_init(init_data)
+    if detected:
+        stream.video_range = detected
+        extra = getattr(stream, "extra", None)
+        if isinstance(extra, dict):
+            extra.setdefault("video_range_source", "MP4 init colour/VUI via KID probe")
+
+
 def _hydrate_selected_stream_key_ids(
     stream,
     headers: dict[str, str],
@@ -10825,6 +10896,7 @@ def _hydrate_selected_stream_key_ids(
             except Exception:
                 init_data = None
             if init_data:
+                _hydrate_video_range_from_init(stream, init_data)
                 kids = (
                     webm_key_ids_from_bytes(init_data)
                     if _stream_uses_webm_container(stream)
@@ -10855,6 +10927,7 @@ def _hydrate_selected_stream_key_ids(
             if not init_range:
                 return
             continue
+        _hydrate_video_range_from_init(stream, init_data)
         kids = (
             webm_key_ids_from_bytes(init_data)
             if _stream_uses_webm_container(stream)

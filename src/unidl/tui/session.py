@@ -3776,6 +3776,8 @@ class SessionController:
                 for stream in tracks.selected
                 if stream.media_type == "video"
             ):
+                if actual := _actual_video_line(tracks):
+                    self.post_field("actual", actual, "ok")
                 self._name_release(playback, tracks, refresh=True)
             self.app.call_from_thread(self._refresh_delivery, playback, tracks)
         self._set_live_frame_mode(playback.is_live)

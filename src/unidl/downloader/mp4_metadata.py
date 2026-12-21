@@ -145,38 +145,326 @@ def audio_channel_count_from_init(data: bytes | bytearray) -> int | None:
     return None
 
 
-def video_range_from_init(data: bytes | bytearray) -> str | None:
-    """Read HDR transfer metadata from ISO-BMFF ``colr/nclx`` boxes."""
-    ranges: list[str] = []
-    raw = bytes(data)
-    offset = 0
-    while True:
-        index = raw.find(b"colr", offset)
-        if index < 4:
-            break
-        box_start = index - 4
-        size = int.from_bytes(raw[box_start:index], "big")
-        header_size = 8
-        if size == 1 and index + 12 <= len(raw):
-            size = int.from_bytes(raw[index + 4:index + 12], "big")
-            header_size = 16
-        end = box_start + size if size else len(raw)
-        payload_start = box_start + header_size
-        if size >= header_size and payload_start + 10 <= end <= len(raw):
-            payload = raw[payload_start:end]
-            if payload[:4] in {b"nclx", b"nclc"}:
-                primaries = int.from_bytes(payload[4:6], "big")
-                transfer = int.from_bytes(payload[6:8], "big")
-                if transfer == 18:
-                    ranges.append("HLG")
-                elif transfer in {14, 15, 16} and primaries == 9:
-                    ranges.append("HDR10")
-        offset = index + 4
-    if "HLG" in ranges:
+def _colour_range_from_cicp(
+    primaries: int,
+    transfer: int,
+    matrix: int | None = None,
+    *,
+    allow_bt2020_sdr_transfer: bool = False,
+) -> str | None:
+    if transfer == 18:
         return "HLG"
-    if "HDR10" in ranges:
+    if transfer == 16:
+        return "HDR10"
+    if allow_bt2020_sdr_transfer and transfer in {14, 15} and primaries == 9:
+        return "HDR10"
+    if primaries == 9 and matrix == 9 and transfer not in {1, 6, 13}:
         return "HDR10"
     return None
+
+
+def _rbsp_from_ebsp(data: bytes) -> bytes:
+    output = bytearray()
+    zero_count = 0
+    for byte in data:
+        if zero_count >= 2 and byte == 0x03:
+            zero_count = 0
+            continue
+        output.append(byte)
+        zero_count = zero_count + 1 if byte == 0 else 0
+    return bytes(output)
+
+
+class _BitReader:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.bit_position = 0
+
+    def read_bits(self, count: int) -> int:
+        value = 0
+        for _ in range(count):
+            if self.bit_position >= len(self.data) * 8:
+                raise EOFError("Unexpected end of HEVC bitstream.")
+            byte = self.data[self.bit_position // 8]
+            shift = 7 - (self.bit_position % 8)
+            self.bit_position += 1
+            value = (value << 1) | ((byte >> shift) & 1)
+        return value
+
+    def read_ue(self) -> int:
+        leading_zero_bits = 0
+        while self.read_bits(1) == 0:
+            leading_zero_bits += 1
+            if leading_zero_bits > 31:
+                raise EOFError("Invalid Exp-Golomb code in HEVC bitstream.")
+        suffix = self.read_bits(leading_zero_bits) if leading_zero_bits else 0
+        return (1 << leading_zero_bits) - 1 + suffix
+
+    def read_se(self) -> int:
+        code_num = self.read_ue()
+        value = (code_num + 1) // 2
+        return value if code_num % 2 else -value
+
+
+def _skip_hevc_profile_tier_level(reader: _BitReader, max_sub_layers_minus1: int) -> None:
+    reader.read_bits(2 + 1 + 5)
+    reader.read_bits(32)
+    reader.read_bits(4)
+    reader.read_bits(44)
+    reader.read_bits(8)
+    profile_present_flags: list[int] = []
+    level_present_flags: list[int] = []
+    for _ in range(max_sub_layers_minus1):
+        profile_present_flags.append(reader.read_bits(1))
+        level_present_flags.append(reader.read_bits(1))
+    if max_sub_layers_minus1 > 0:
+        for _ in range(max_sub_layers_minus1, 8):
+            reader.read_bits(2)
+    for index in range(max_sub_layers_minus1):
+        if profile_present_flags[index]:
+            reader.read_bits(2 + 1 + 5)
+            reader.read_bits(32)
+            reader.read_bits(4)
+            reader.read_bits(44)
+        if level_present_flags[index]:
+            reader.read_bits(8)
+
+
+def _skip_hevc_scaling_list_data(reader: _BitReader) -> None:
+    for size_id in range(4):
+        matrix_id = 0
+        while matrix_id < 6:
+            if not reader.read_bits(1):
+                reader.read_ue()
+            else:
+                coef_num = min(64, 1 << (4 + (size_id << 1)))
+                if size_id > 1:
+                    reader.read_se()
+                for _ in range(coef_num):
+                    reader.read_se()
+            matrix_id += 3 if size_id == 3 else 1
+
+
+def _skip_short_term_ref_pic_set(reader: _BitReader, index: int, total_count: int, delta_counts: list[int]) -> None:
+    inter_ref_pic_set_prediction_flag = index != 0 and bool(reader.read_bits(1))
+    if inter_ref_pic_set_prediction_flag:
+        delta_index = reader.read_ue() + 1 if index == total_count else 1
+        reader.read_bits(1)
+        reader.read_ue()
+        reference_index = index - delta_index
+        reference_count = delta_counts[reference_index] if 0 <= reference_index < len(delta_counts) else 0
+        predicted_count = 0
+        for _ in range(reference_count + 1):
+            used_by_curr_pic_flag = reader.read_bits(1)
+            use_delta_flag = 1 if used_by_curr_pic_flag else reader.read_bits(1)
+            if used_by_curr_pic_flag or use_delta_flag:
+                predicted_count += 1
+        delta_counts.append(predicted_count)
+        return
+
+    negative_count = reader.read_ue()
+    positive_count = reader.read_ue()
+    if negative_count > 64 or positive_count > 64:
+        raise EOFError("Invalid short-term ref pic set counts.")
+    for _ in range(negative_count):
+        reader.read_ue()
+        reader.read_bits(1)
+    for _ in range(positive_count):
+        reader.read_ue()
+        reader.read_bits(1)
+    delta_counts.append(negative_count + positive_count)
+
+
+def _hevc_vui_colour_description(reader: _BitReader) -> tuple[int, int, int] | None:
+    if reader.read_bits(1):
+        aspect_ratio_idc = reader.read_bits(8)
+        if aspect_ratio_idc == 255:
+            reader.read_bits(16)
+            reader.read_bits(16)
+    if reader.read_bits(1):
+        reader.read_bits(1)
+    if reader.read_bits(1):
+        reader.read_bits(3)
+        reader.read_bits(1)
+        if reader.read_bits(1):
+            return reader.read_bits(8), reader.read_bits(8), reader.read_bits(8)
+    return None
+
+
+def hevc_sps_colour_description(nal: bytes) -> tuple[int, int, int] | None:
+    """Parse ``(colour_primaries, transfer_characteristics, matrix_coeffs)`` from an HEVC SPS NAL."""
+    if len(nal) < 3:
+        return None
+    try:
+        reader = _BitReader(_rbsp_from_ebsp(nal[2:]))
+        reader.read_bits(4)
+        max_sub_layers_minus1 = reader.read_bits(3)
+        if max_sub_layers_minus1 > 6:
+            return None
+        reader.read_bits(1)
+        _skip_hevc_profile_tier_level(reader, max_sub_layers_minus1)
+        reader.read_ue()
+        chroma_format_idc = reader.read_ue()
+        if chroma_format_idc == 3:
+            reader.read_bits(1)
+        reader.read_ue()
+        reader.read_ue()
+        if reader.read_bits(1):
+            reader.read_ue()
+            reader.read_ue()
+            reader.read_ue()
+            reader.read_ue()
+        reader.read_ue()
+        reader.read_ue()
+        log2_max_pic_order_cnt_lsb = reader.read_ue() + 4
+        if log2_max_pic_order_cnt_lsb > 16:
+            return None
+        sub_layer_ordering_info_present_flag = reader.read_bits(1)
+        first_sub_layer = 0 if sub_layer_ordering_info_present_flag else max_sub_layers_minus1
+        for _ in range(first_sub_layer, max_sub_layers_minus1 + 1):
+            reader.read_ue()
+            reader.read_ue()
+            reader.read_ue()
+        for _ in range(6):
+            reader.read_ue()
+        if reader.read_bits(1) and reader.read_bits(1):
+            _skip_hevc_scaling_list_data(reader)
+        reader.read_bits(1)
+        reader.read_bits(1)
+        if reader.read_bits(1):
+            reader.read_bits(4)
+            reader.read_bits(4)
+            reader.read_ue()
+            reader.read_ue()
+            reader.read_bits(1)
+        num_short_term_ref_pic_sets = reader.read_ue()
+        if num_short_term_ref_pic_sets > 64:
+            return None
+        ref_pic_set_delta_counts: list[int] = []
+        for index in range(num_short_term_ref_pic_sets):
+            _skip_short_term_ref_pic_set(reader, index, num_short_term_ref_pic_sets, ref_pic_set_delta_counts)
+        if reader.read_bits(1):
+            num_long_term = reader.read_ue()
+            if num_long_term > 64:
+                return None
+            for _ in range(num_long_term):
+                reader.read_bits(log2_max_pic_order_cnt_lsb)
+                reader.read_bits(1)
+        reader.read_bits(1)
+        reader.read_bits(1)
+        if not reader.read_bits(1):
+            return None
+        return _hevc_vui_colour_description(reader)
+    except EOFError:
+        return None
+
+
+def _hvcc_sps_colour_descriptions(payload: bytes) -> list[tuple[int, int, int]]:
+    """Extract VUI colour tuples from SPS NAL units inside an ISO-BMFF ``hvcC`` box."""
+    if len(payload) < 23:
+        return []
+    num_arrays = payload[22]
+    cursor = 23
+    colours: list[tuple[int, int, int]] = []
+    for _ in range(num_arrays):
+        if cursor + 3 > len(payload):
+            break
+        nal_type = payload[cursor] & 0x3F
+        num_nalus = int.from_bytes(payload[cursor + 1 : cursor + 3], "big")
+        cursor += 3
+        for _ in range(num_nalus):
+            if cursor + 2 > len(payload):
+                return colours
+            nal_length = int.from_bytes(payload[cursor : cursor + 2], "big")
+            cursor += 2
+            if cursor + nal_length > len(payload):
+                return colours
+            nal = payload[cursor : cursor + nal_length]
+            cursor += nal_length
+            if nal_type == 33 or (len(nal) >= 2 and ((nal[0] >> 1) & 0x3F) == 33):
+                colour = hevc_sps_colour_description(nal)
+                if colour is not None:
+                    colours.append(colour)
+    return colours
+
+
+def video_range_from_init(data: bytes | bytearray) -> str | None:
+    """Read HDR / Dolby Vision metadata from ISO-BMFF ``colr``, ``hvcC``, ``vpcC``, and ``dvcC`` boxes."""
+    ranges: list[str] = []
+    has_dv = False
+    raw = bytes(data)
+    saw_boxes = False
+    for position, size, kind, header_size in walk_boxes(raw):
+        saw_boxes = True
+        payload = raw[position + header_size : position + size]
+        if kind == b"colr" and len(payload) >= 10 and payload[:4] in {b"nclx", b"nclc"}:
+            primaries = int.from_bytes(payload[4:6], "big")
+            transfer = int.from_bytes(payload[6:8], "big")
+            matrix = int.from_bytes(payload[8:10], "big")
+            detected = _colour_range_from_cicp(
+                primaries,
+                transfer,
+                matrix,
+                allow_bt2020_sdr_transfer=True,
+            )
+            if detected:
+                ranges.append(detected)
+        elif kind == b"hvcC" and len(payload) >= 23:
+            for primaries, transfer, matrix in _hvcc_sps_colour_descriptions(payload):
+                detected = _colour_range_from_cicp(primaries, transfer, matrix)
+                if detected:
+                    ranges.append(detected)
+        elif kind == b"vpcC" and len(payload) >= 12 and payload[0] == 1:
+            detected = _colour_range_from_cicp(payload[7], payload[8], payload[9])
+            if detected:
+                ranges.append(detected)
+        elif kind in {b"dvcC", b"dvvC"} and len(payload) >= 4:
+            has_dv = True
+            if len(payload) >= 5:
+                bl_compat_id = (payload[4] >> 4) & 0x0F
+                if bl_compat_id == 1:
+                    ranges.append("HDR10")
+                elif bl_compat_id == 4:
+                    ranges.append("HLG")
+
+    if not saw_boxes:
+        offset = 0
+        while True:
+            index = raw.find(b"colr", offset)
+            if index < 4:
+                break
+            box_start = index - 4
+            size = int.from_bytes(raw[box_start:index], "big")
+            header_size = 8
+            if size == 1 and index + 12 <= len(raw):
+                size = int.from_bytes(raw[index + 4 : index + 12], "big")
+                header_size = 16
+            end = box_start + size if size else len(raw)
+            payload_start = box_start + header_size
+            if size >= header_size and payload_start + 10 <= end <= len(raw):
+                payload = raw[payload_start:end]
+                if payload[:4] in {b"nclx", b"nclc"}:
+                    primaries = int.from_bytes(payload[4:6], "big")
+                    transfer = int.from_bytes(payload[6:8], "big")
+                    matrix = int.from_bytes(payload[8:10], "big")
+                    detected = _colour_range_from_cicp(
+                        primaries,
+                        transfer,
+                        matrix,
+                        allow_bt2020_sdr_transfer=True,
+                    )
+                    if detected:
+                        ranges.append(detected)
+            offset = index + 4
+
+    base_range = "HLG" if "HLG" in ranges else ("HDR10" if "HDR10" in ranges else None)
+    if has_dv:
+        if base_range == "HDR10":
+            return "DV+HDR10"
+        if base_range == "HLG":
+            return "DV+HLG"
+        return "DV"
+    return base_range
 
 
 def video_signature_from_init(data: bytes | bytearray) -> tuple[str, int, int, bytes | None] | None:
@@ -295,4 +583,10 @@ def normalize_empty_c608_samples(data: bytearray) -> int:
     return changed
 
 
-__all__ = ["audio_channel_count_from_init", "video_range_from_init", "video_signature_from_init", "normalize_empty_c608_samples"]
+__all__ = [
+    "audio_channel_count_from_init",
+    "hevc_sps_colour_description",
+    "video_range_from_init",
+    "video_signature_from_init",
+    "normalize_empty_c608_samples",
+]

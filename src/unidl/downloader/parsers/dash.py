@@ -1290,9 +1290,16 @@ def _dash_presentation_timing_extra(template: ET.Element) -> dict[str, float | i
     timescale = _int_or_none(template.attrib.get("timescale")) or 1
     presentation_time_offset = _int_or_none(template.attrib.get("presentationTimeOffset")) or 0
     first_time = _dash_first_segment_time(template)
-    if first_time is None and presentation_time_offset == 0:
-        return {}
-    first_time = first_time or 0
+    if first_time is None:
+        if presentation_time_offset == 0 and _int_or_none(template.attrib.get("duration")) is None:
+            return {}
+        # Without <SegmentTimeline>, ISO/IEC 23009-1 defines segment 0 as
+        # beginning at Period start (media clock == presentationTimeOffset),
+        # so there is no negative pre-period preroll to trim at mux time.
+        return {
+            "dash_presentation_time_offset": presentation_time_offset / max(1, timescale),
+            "dash_presentation_start": 0.0,
+        }
     presentation_start = (first_time - presentation_time_offset) / max(1, timescale)
     return {
         "dash_presentation_time_offset": presentation_time_offset / max(1, timescale),
@@ -1307,10 +1314,7 @@ def _dash_first_segment_time(template: ET.Element) -> int | None:
         if not nodes:
             return None
         return _int_or_none(nodes[0].attrib.get("t")) or 0
-    duration = _int_or_none(template.attrib.get("duration"))
-    if duration is None:
-        return None
-    return 0
+    return None
 
 
 def _dash_location(root: ET.Element, uri: str) -> str | None:

@@ -1108,7 +1108,7 @@ class Engine:
         detected = video_range_from_init(payload)
         if detected and detected != str(stream.video_range or "").strip().upper():
             stream.video_range = detected
-            stream.extra["video_range_source"] = "MP4 init colr/nclx via bitrate probe"
+            stream.extra["video_range_source"] = "MP4 init colour/VUI via bitrate probe"
             self.log(f"video color metadata corrected during bitrate probe: {detected}")
 
     def measure_video_bitrates(self, playback: Playback, tracks: TrackSet) -> None:

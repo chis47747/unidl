@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -17,7 +17,19 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
 
 from ..core.diagnostics import current_recorder
-from ..core.network import NetworkCancellation, SocketLease, network_checkpoint
+from ..core.network import (
+    _AIA_CACHE_LOCK,
+    _AIA_INTERMEDIATE_CACHE,
+    NetworkCancellation,
+    NetworkSession,
+    NetworkStopped,
+    SocketLease,
+    _build_base_ssl_context,
+    _fetch_aia_intermediates,
+    _is_missing_issuer_ssl_error,
+    _probe_peer_cert,
+    network_checkpoint,
+)
 from .embedding import current_download_runtime, current_proxy_policy, managed_run
 from .resume_versions import observe_media_response
 
@@ -322,16 +334,84 @@ class Http2DownloadResponse:
     url: str
 
 
+def _build_native_ssl_context(
+    base_context: ssl.SSLContext | None = None,
+    intermediate_pems: Sequence[str] = (),
+    *,
+    is_default_base: bool = True,
+) -> ssl.SSLContext:
+    """Build a strict TLS context combining OS roots + certifi and optional verified intermediates."""
+    if base_context is None or is_default_base:
+        context = _build_base_ssl_context(True)
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        root_pems = [
+            ssl.DER_cert_to_PEM_cert(der)
+            for der in base_context.get_ca_certs(binary_form=True)
+        ]
+        if root_pems:
+            context.load_verify_locations(cadata="\n".join(root_pems))
+    if intermediate_pems:
+        # Added intermediates must never act as independent trust anchors.
+        context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+        for pem in intermediate_pems:
+            context.load_verify_locations(cadata=pem)
+    return context
+
+
+def _probe_native_peer_cert(
+    host: str,
+    port: int,
+    *,
+    timeout: float,
+    proxy: str | None,
+) -> bytes | None:
+    """Fetch only the peer leaf certificate DER for AIA discovery without sending HTTP data."""
+    probe_timeout = min(float(timeout), 10.0) if timeout and timeout > 0 else 10.0
+    if proxy:
+        proxies = {"http": proxy, "https": proxy}
+        with NetworkSession() as probe_session:
+            probe_session.trust_env = False
+            return _probe_peer_cert(
+                probe_session,
+                f"https://{host}:{port}/",
+                proxies=proxies,
+                timeout=probe_timeout,
+            )
+    raw_sock = _create_connection((host, port), probe_timeout)
+    probe_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    probe_ctx.check_hostname = False
+    probe_ctx.verify_mode = ssl.CERT_NONE
+    tls_sock: ssl.SSLSocket | None = None
+    try:
+        with SocketLease(raw_sock, duplicate=True):
+            tls_sock = probe_ctx.wrap_socket(raw_sock, server_hostname=host)
+            tls_sock.settimeout(probe_timeout)
+            return tls_sock.getpeercert(binary_form=True)
+    finally:
+        try:
+            if tls_sock is not None:
+                tls_sock.close()
+            else:
+                raw_sock.close()
+        except OSError:
+            pass
+
+
 class NativeHttpClient:
     def __init__(self, max_idle_per_origin: int = 32):
         self._max_idle_per_origin = max(1, max_idle_per_origin)
         self._pools: dict[_Origin, deque[http.client.HTTPConnection]] = defaultdict(deque)
         self._connections: set[http.client.HTTPConnection] = set()
-        self._httpx_clients: dict[tuple[str | None, bool], _httpx.Client] = {}
+        self._httpx_clients: dict[tuple[str | None, bool, tuple[str, ...], int], _httpx.Client] = {}
         self._lock = threading.Lock()
         self._closing = False
         self._interrupt = NetworkCancellation()
-        self._tls_context = ssl.create_default_context()
+        self._default_tls_context = _build_native_ssl_context()
+        self._tls_context = self._default_tls_context
+        self._origin_tls_contexts: dict[_Origin, tuple[tuple[str, ...], ssl.SSLContext]] = {}
 
     def request(
         self,
@@ -489,16 +569,51 @@ class NativeHttpClient:
                 )
             return total, response
 
-    def _request_once(
-        self, method: str, url: str, headers: dict[str, str], timeout: float, body: bytes | None = None,
-        *, http2: bool = False,
-    ) -> HttpResponse | _HttpxResponse:
-        parsed = urlsplit(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise HttpClientError("Unsupported URL for native HTTP backend.")
-        proxy = _request_proxy(url)
-        if proxy or http2:
-            return self._request_with_httpx(method, url, headers, timeout, body, proxy=proxy, http2=http2)
+    def _is_default_tls_base(self) -> bool:
+        return self._tls_context is self._default_tls_context
+
+    def _aia_cache_key(self, origin: _Origin) -> tuple[str, int, str]:
+        trust_key = "" if self._is_default_tls_base() else f"custom:{id(self._tls_context)}"
+        return (origin.host.lower(), origin.port, trust_key)
+
+    def _cached_aia_pems(self, origin: _Origin) -> tuple[str, ...]:
+        key = self._aia_cache_key(origin)
+        with _AIA_CACHE_LOCK:
+            return _AIA_INTERMEDIATE_CACHE.get(key, ())
+
+    def _tls_context_for_origin(self, origin: _Origin) -> ssl.SSLContext:
+        cached = self._cached_aia_pems(origin)
+        with self._lock:
+            existing = self._origin_tls_contexts.get(origin)
+            if existing is not None:
+                existing_pems, existing_ctx = existing
+                if not cached or existing_pems == cached:
+                    return existing_ctx
+            if cached:
+                ctx = _build_native_ssl_context(
+                    self._tls_context,
+                    cached,
+                    is_default_base=self._is_default_tls_base(),
+                )
+                self._origin_tls_contexts[origin] = (cached, ctx)
+                return ctx
+            return self._tls_context
+
+    def _set_origin_intermediates(self, origin: _Origin, pems: tuple[str, ...]) -> None:
+        ctx = _build_native_ssl_context(
+            self._tls_context,
+            pems,
+            is_default_base=self._is_default_tls_base(),
+        )
+        with self._lock:
+            self._origin_tls_contexts[origin] = (pems, ctx)
+            stale = list(self._pools.pop(origin, ()))
+        for conn in stale:
+            self._discard(conn)
+
+    def _request_direct_once(
+        self, method: str, url: str, parsed, headers: dict[str, str], timeout: float, body: bytes | None,
+    ) -> HttpResponse:
         origin = _origin_from_url(url)
         connection = self._acquire(origin, timeout)
         path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
@@ -518,18 +633,83 @@ class NativeHttpClient:
             raise HttpClientError(str(exc) or exc.__class__.__name__) from exc
         return HttpResponse(self, origin, connection, response, url, sock)
 
-    def _request_with_httpx(self, method, url, headers, timeout, body, *, proxy, http2) -> _HttpxResponse:
+    def _request_once(
+        self, method: str, url: str, headers: dict[str, str], timeout: float, body: bytes | None = None,
+        *, http2: bool = False,
+    ) -> HttpResponse | _HttpxResponse:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise HttpClientError("Unsupported URL for native HTTP backend.")
+        proxy = _request_proxy(url)
+        origin = _origin_from_url(url)
+        cached_pems = self._cached_aia_pems(origin) if parsed.scheme == "https" else ()
+
+        def _dispatch(extra_pems: tuple[str, ...]) -> HttpResponse | _HttpxResponse:
+            if proxy or http2:
+                return self._request_with_httpx(
+                    method, url, headers, timeout, body,
+                    proxy=proxy, http2=http2, extra_intermediates=extra_pems,
+                )
+            return self._request_direct_once(method, url, parsed, headers, timeout, body)
+
+        try:
+            return _dispatch(cached_pems)
+        except HttpClientError as exc:
+            if parsed.scheme != "https" or not _is_missing_issuer_ssl_error(exc):
+                raise
+            cache_key = self._aia_cache_key(origin)
+            if cached_pems:
+                with _AIA_CACHE_LOCK:
+                    if _AIA_INTERMEDIATE_CACHE.get(cache_key) == cached_pems:
+                        _AIA_INTERMEDIATE_CACHE.pop(cache_key, None)
+                with self._lock:
+                    self._origin_tls_contexts.pop(origin, None)
+            try:
+                leaf_der = _probe_native_peer_cert(
+                    origin.host, origin.port, timeout=timeout, proxy=proxy
+                )
+            except NetworkStopped:
+                raise
+            except Exception:
+                leaf_der = None
+            if not leaf_der:
+                raise
+            proxies_map = {"http": proxy, "https": proxy} if proxy else None
+            aia_pems = _fetch_aia_intermediates(
+                leaf_der,
+                base_context=self._tls_context,
+                proxies=proxies_map,
+                timeout=min(float(timeout), 10.0) if timeout and timeout > 0 else 10.0,
+            )
+            if not aia_pems or aia_pems == cached_pems:
+                raise
+            with _AIA_CACHE_LOCK:
+                _AIA_INTERMEDIATE_CACHE[cache_key] = aia_pems
+            self._set_origin_intermediates(origin, aia_pems)
+            return _dispatch(aia_pems)
+
+    def _request_with_httpx(
+        self, method, url, headers, timeout, body, *, proxy, http2,
+        extra_intermediates: tuple[str, ...] = (),
+    ) -> _HttpxResponse:
         if _httpx is None:
             raise HttpClientError("The configured HTTP transport requires httpx.")
         try:
             with self._lock:
                 if self._closing:
                     raise HttpClientError("HTTP client is closed.")
-                route = (proxy, http2)
+                is_default = self._is_default_tls_base()
+                base_id = 0 if is_default else id(self._tls_context)
+                route = (proxy, http2, extra_intermediates, base_id)
                 client = self._httpx_clients.get(route)
                 if client is None:
+                    ssl_ctx = _build_native_ssl_context(
+                        self._tls_context,
+                        extra_intermediates,
+                        is_default_base=is_default,
+                    )
                     transport = _httpx.HTTPTransport(
-                        proxy=proxy, http2=http2, trust_env=False,
+                        verify=ssl_ctx, proxy=proxy, http2=http2, trust_env=False,
                         limits=_httpx.Limits(max_connections=64, max_keepalive_connections=16),
                     )
                     # HTTPX currently has no public synchronous network-backend
@@ -581,7 +761,9 @@ class NativeHttpClient:
                 self._connections.add(connection)
                 return connection
         if origin.scheme == "https":
-            connection = _TunedHTTPSConnection(origin.host, origin.port, timeout=timeout, context=self._tls_context)
+            connection = _TunedHTTPSConnection(
+                origin.host, origin.port, timeout=timeout, context=self._tls_context_for_origin(origin)
+            )
         else:
             connection = _TunedHTTPConnection(origin.host, origin.port, timeout=timeout)
         with self._lock:
@@ -621,6 +803,7 @@ class NativeHttpClient:
             self._connections.clear()
             clients = list(self._httpx_clients.values())
             self._httpx_clients.clear()
+            self._origin_tls_contexts.clear()
         # HTTPResponse owns a buffered socket reader. Closing the connection's
         # socket alone may leave that reader's reference alive, then block in
         # response.close() waiting for its read lock. Interrupt reads first.
@@ -707,7 +890,9 @@ def http2_download_to_file(
     if parsed.scheme != "https" or not parsed.hostname:
         raise HttpClientError(f"Unsupported URL for native HTTP/2 backend: {url}")
     port = parsed.port or 443
-    context = ssl.create_default_context()
+    with _AIA_CACHE_LOCK:
+        cached_pems = _AIA_INTERMEDIATE_CACHE.get((parsed.hostname.lower(), port, ""), ())
+    context = _build_native_ssl_context(intermediate_pems=cached_pems)
     context.set_alpn_protocols(["h2"])
     raw_sock = _create_connection((parsed.hostname, port), timeout)
     runtime = current_download_runtime()

@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "unidl"
-version = "2.9.7"
+version = "2.9.8"
 description = "Integrated TUI for browsing streaming services and downloading selected media."
 readme = "README.md"
 license = "MIT"
@@ -113,3 +113,10 @@ ignore = [
     "UP017",
     "UP042",
 ]
+
+[tool.pytest.ini_options]
+minversion = "8.1"
+consider_namespace_packages = true
+# Keep local experimental probes out of the default deterministic collection.
+# They remain runnable explicitly when their credentials and network are ready.
+norecursedirs = ["*_lab", "fairplay_lab", "chrome_cdm_lab"]

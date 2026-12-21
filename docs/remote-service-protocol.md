@@ -476,7 +476,7 @@ def close_session(session_id: str):
     return {"protocol": "ursp/1", "session_id": session_id, "closed": True}
 ```
 
-## Local HLS Probe Plans (UniDL 2.9.6)
+## Local HLS Probe Plans (UniDL 2.9.7)
 
 Clients advertise `hls_drm_probe_selection`, `hls_metadata_probe` and
 `license_init_data` alongside `prepare_drm_probe`.

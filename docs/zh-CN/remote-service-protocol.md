@@ -97,7 +97,7 @@
 
 完整的请求/响应 JSON 示例与 FastAPI 最小自建参考实现见英文主规范 [remote-service-protocol.md](../remote-service-protocol.md)。
 
-## 本地 HLS 探针计划（UniDL 2.9.6）
+## 本地 HLS 探针计划（UniDL 2.9.7）
 
 客户端新增声明 `hls_drm_probe_selection`、`hls_metadata_probe`、
 `license_init_data`，保留 `prepare_drm_probe`。

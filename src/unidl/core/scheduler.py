@@ -470,7 +470,10 @@ class ScheduleRunRecord:
             "finished_at": self.finished_at,
             "status": self.status,
             "summary": redact(self.summary),
-            "artifacts": [redact(item) for item in self.artifacts],
+            # Artifact paths are local pointers used for resume/open actions;
+            # redacting them makes a later history reload point at a file that
+            # does not exist. Secrets are never expected in output paths.
+            "artifacts": list(self.artifacts),
             "episodes": list(self.episodes),
             "logs": [redact(line) for line in self.logs[:MAX_LOG_LINES_PER_RUN]],
         }
@@ -1999,7 +2002,7 @@ def execute_scheduled_job(
         finished_at=format_iso_utc(finished),
         status=status,
         summary=redact(summary),
-        artifacts=[redact(item) for item in artifacts],
+        artifacts=list(artifacts),
         episodes=episodes,
         logs=sink.lines,
     )
