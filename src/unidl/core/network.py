@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import os
 import socket
 import ssl
 import threading
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -97,7 +98,7 @@ def network_checkpoint() -> None:
 
 
 @contextmanager
-def playback_cleanup_scope(*, timeout: float = 2.0):
+def playback_cleanup_scope(*, timeout: float = 6.0):
     """Permit only bounded cleanup requests after the owning job is canceled."""
     cleanup = NetworkCancellation()
     deadline = _cleanup_deadline.set(time.monotonic() + timeout)
@@ -112,6 +113,12 @@ def playback_cleanup_scope(*, timeout: float = 2.0):
         cleanup.cancel()
         _active.reset(scopes)
         _cleanup_deadline.reset(deadline)
+
+
+def current_cleanup_remaining() -> float | None:
+    """Return remaining seconds inside the active playback cleanup scope, if any."""
+    deadline = _cleanup_deadline.get()
+    return None if deadline is None else deadline - time.monotonic()
 
 
 @contextmanager
@@ -768,25 +775,71 @@ def reset_session_pools(session: Any) -> None:
                 pass
 
 
-def _contains_network_stopped(exc: BaseException) -> bool:
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Traverse linked causes, contexts, urllib3 reasons, and wrapped exception args."""
     seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
         seen.add(id(current))
-        if isinstance(current, NetworkStopped):
-            return True
-        current = current.__cause__ or current.__context__ or (current.args[0] if current.args and isinstance(current.args[0], BaseException) else None)
-    return False
+        yield current
+        for linked in (
+            current.__cause__,
+            current.__context__,
+            getattr(current, "reason", None),
+            *getattr(current, "args", ()),
+        ):
+            if isinstance(linked, BaseException) and id(linked) not in seen:
+                stack.append(linked)
+
+
+def _contains_network_stopped(exc: BaseException) -> bool:
+    return any(isinstance(current, NetworkStopped) for current in _iter_exception_chain(exc))
 
 
 def _is_cert_verify_ssl_error(exc: BaseException) -> bool:
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, ssl.SSLCertVerificationError) or "certificate_verify_failed" in str(current).lower():
+    for current in _iter_exception_chain(exc):
+        if isinstance(current, ssl.SSLCertVerificationError):
             return True
-        current = current.__cause__ or current.__context__
+        text = str(current).lower()
+        if "certificate_verify_failed" in text or "certificate verify failed" in text:
+            return True
+    return False
+
+
+def is_pre_response_transport_error(exc: BaseException) -> bool:
+    """Return True for connection/TLS drops before an upstream HTTP response arrived."""
+    if _contains_network_stopped(exc) or _is_cert_verify_ssl_error(exc):
+        return False
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return False
+    if isinstance(exc, (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout)):
+        return True
+    for current in _iter_exception_chain(exc):
+        if isinstance(
+            current,
+            (
+                ssl.SSLEOFError,
+                ConnectionResetError,
+                BrokenPipeError,
+                http.client.RemoteDisconnected,
+            ),
+        ):
+            return True
+        text = str(current).lower()
+        if any(
+            token in text
+            for token in (
+                "unexpected_eof_while_reading",
+                "eof occurred in violation of protocol",
+                "connection reset by peer",
+                "remotedisconnected",
+                "tunnel connection failed",
+            )
+        ):
+            return True
     return False
 
 
@@ -906,6 +959,32 @@ def _request_with_aia_once(
         raise last_exc from None
 
 
+def retry_transient_http_call(
+    session: Any,
+    call: Callable[[], requests.Response],
+    *,
+    retry_delays: Sequence[float] = (0.4, 0.8),
+    pre_response_only: bool = True,
+) -> requests.Response:
+    """Retry a callable HTTP invocation only on transient transport drops, resetting pools."""
+    delays = tuple(retry_delays)
+    matcher = is_pre_response_transport_error if pre_response_only else _is_transient_transport_error
+    for attempt in range(len(delays) + 1):
+        try:
+            return call()
+        except requests.RequestException as exc:
+            remaining = current_cleanup_remaining()
+            if (
+                attempt >= len(delays)
+                or (remaining is not None and remaining <= delays[attempt] + 0.5)
+                or not matcher(exc)
+            ):
+                raise
+            reset_session_pools(session)
+            network_retry_delay(delays[attempt])
+    raise AssertionError("unreachable")
+
+
 def request_with_aia_fallback(
     session: Any,
     method: str,
@@ -913,6 +992,7 @@ def request_with_aia_fallback(
     *,
     fallback_ca_pems: Sequence[str] = (),
     retry_delays: Sequence[float] = (),
+    pre_response_only: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
     """Send an HTTP request, recovering missing intermediate CA chains strictly via verified roots.
@@ -927,9 +1007,11 @@ def request_with_aia_fallback(
 
     When ``retry_delays`` is provided, bounded transient transport drops (such as
     local HTTP proxy ``503 Service Unavailable`` tunnel drops or EOF resets) also
-    clear pooled connections and retry after each delay.
+    clear pooled connections and retry after each delay. Set ``pre_response_only=True``
+    for non-idempotent requests so only pre-response TLS/proxy drops retry.
     """
     delays = tuple(retry_delays)
+    matcher = is_pre_response_transport_error if pre_response_only else _is_transient_transport_error
     for attempt in range(len(delays) + 1):
         try:
             response = _request_with_aia_once(
@@ -940,13 +1022,19 @@ def request_with_aia_fallback(
                 **kwargs,
             )
         except requests.RequestException as exc:
-            if attempt >= len(delays) or not _is_transient_transport_error(exc):
+            remaining = current_cleanup_remaining()
+            if (
+                attempt >= len(delays)
+                or (remaining is not None and remaining <= delays[attempt] + 0.5)
+                or not matcher(exc)
+            ):
                 raise
             reset_session_pools(session)
             network_retry_delay(delays[attempt])
             continue
         if (
-            attempt < len(delays)
+            not pre_response_only
+            and attempt < len(delays)
             and method.upper() in {"GET", "HEAD"}
             and getattr(response, "status_code", None) in {502, 503, 504}
         ):

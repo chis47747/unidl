@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -10,6 +11,7 @@ import os
 import re
 import ssl
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -17,13 +19,21 @@ from contextvars import copy_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
 
 from ...downloader.http_client import HttpClientError, redirect_headers, same_origin
-from ..network import NetworkSession, _build_base_ssl_context, _wrap_adapter_with_ssl_context
+from ..diagnostics import current_recorder, should_trace_url
+from ..network import (
+    NetworkSession,
+    _build_base_ssl_context,
+    _wrap_adapter_with_ssl_context,
+    current_cleanup_remaining,
+    request_with_aia_fallback,
+    retry_transient_http_call,
+)
 from ..remote_service_protocol import (
     DEFAULT_MAX_RESPONSE_BYTES,
     UrspProtocolError,
@@ -135,6 +145,26 @@ def _curl_cffi_available() -> bool:
         return False
 
 
+def _httpx_available() -> bool:
+    try:
+        import httpx  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _httpx_http2_available() -> bool:
+    if not _httpx_available():
+        return False
+    try:
+        import h2  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
 def _http_transport_errors() -> tuple[type[BaseException], ...]:
     errors: list[type[BaseException]] = [requests.RequestException]
     try:
@@ -145,7 +175,78 @@ def _http_transport_errors() -> tuple[type[BaseException], ...]:
             errors.append(req_exc)
     except Exception:
         pass
+    try:
+        import httpx
+
+        errors.append(httpx.HTTPError)
+    except Exception:
+        pass
+    try:
+        from rnet import exceptions as rnet_exc
+
+        for name in (
+            "TimeoutError",
+            "RequestError",
+            "ConnectionError",
+            "ConnectionResetError",
+            "DNSResolverError",
+            "BodyError",
+            "DecodingError",
+            "RedirectError",
+            "StatusError",
+            "UpgradeError",
+            "MIMEParseError",
+            "URLParseError",
+            "BuilderError",
+        ):
+            cls = getattr(rnet_exc, name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                errors.append(cls)
+    except Exception:
+        pass
     return tuple(errors)
+
+
+def _rnet_available() -> bool:
+    try:
+        import rnet  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_rnet_impersonate_target(requested: str) -> Any:
+    """Resolve an OkHttp / rnet TLS impersonation target if requested."""
+    raw = str(requested or "").strip().lower()
+    if not raw:
+        return None
+    # Prefer rnet explicitly for OkHttp profiles or explicit ``rnet:<profile>`` syntax.
+    explicit = False
+    if raw.startswith("rnet:"):
+        raw = raw[5:].strip()
+        explicit = True
+    if not raw or not re.fullmatch(r"[a-z0-9_.-]{2,40}", raw):
+        return None
+    if not explicit and not raw.startswith("okhttp"):
+        return None
+    try:
+        from rnet import Impersonate
+    except Exception:
+        return None
+    normalized = raw.replace("-", "_").replace(".", "_")
+    by_lower = {
+        name.lower(): getattr(Impersonate, name)
+        for name in dir(Impersonate)
+        if not name.startswith("_")
+    }
+    if normalized in by_lower:
+        return by_lower[normalized]
+    no_sep = normalized.replace("_", "")
+    for key, val in by_lower.items():
+        if key.replace("_", "") == no_sep:
+            return val
+    return None
 
 
 def _resolve_impersonate_target(requested: str) -> str:
@@ -182,6 +283,218 @@ class _ProviderSession(NetworkSession):
         # Requests otherwise drains even a streamed redirect to prepare Response.next.
         # Only _provider_response may follow a redirect after validating each hop.
         return iter(())
+
+
+def _merge_url_params(url: str, params: Mapping[str, Any] | None) -> str:
+    """Append ``params`` onto ``url`` like ``requests`` without wiping existing query parameters."""
+    if not params:
+        return url
+    pairs: list[tuple[str, str]] = []
+    for k, v in params.items():
+        if v is None:
+            continue
+        if isinstance(v, (list, tuple)):
+            for item in v:
+                if item is not None:
+                    pairs.append((str(k), str(item)))
+        else:
+            pairs.append((str(k), str(v)))
+    if not pairs:
+        return url
+    parts = urlsplit(url)
+    extra_q = urlencode(pairs)
+    new_q = f"{parts.query}&{extra_q}" if parts.query else extra_q
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, parts.fragment))
+
+
+class _HttpxResponseAdapter:
+    """Expose the bounded streaming response surface expected by ``ProviderTransport``."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+        self.status_code = int(response.status_code)
+        self.url = str(response.url)
+        self.headers = response.headers
+        jar = getattr(response.cookies, "jar", None)
+        if jar is not None:
+            # Avoid httpx.CookieConflict when Set-Cookie repeats a name across paths/domains.
+            self.cookies: Any = {
+                str(cookie.name): str(cookie.value)
+                for cookie in jar
+                if getattr(cookie, "name", None) and cookie.value is not None
+            }
+        else:
+            self.cookies = response.cookies
+
+    def iter_content(self, chunk_size: int = 16384) -> Iterator[bytes]:
+        return self._response.iter_bytes(chunk_size=chunk_size)
+
+    @property
+    def content(self) -> bytes:
+        return self._response.read()
+
+    def close(self) -> None:
+        self._response.close()
+
+
+class _HttpxSessionAdapter:
+    """Wrap ``httpx.Client`` behind the same ``request()`` / ``close()`` contract."""
+
+    _unidl_stream_capable = True
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        timeout: float = 30.0,
+        allow_redirects: bool = False,
+        data: Any = None,
+        json: Any = None,
+        stream: bool = True,
+    ) -> _HttpxResponseAdapter:
+        target_url = _merge_url_params(url, params)
+        req_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "timeout": timeout,
+        }
+        if json is not None:
+            req_kwargs["json"] = json
+        elif data is not None:
+            if isinstance(data, (bytes, bytearray)):
+                req_kwargs["content"] = bytes(data)
+            elif isinstance(data, str):
+                req_kwargs["content"] = data.encode("utf-8")
+            elif isinstance(data, Mapping):
+                req_kwargs["data"] = data
+            else:
+                req_kwargs["content"] = str(data).encode("utf-8")
+        req = self._client.build_request(method, target_url, **req_kwargs)
+        resp = self._client.send(req, stream=bool(stream), follow_redirects=bool(allow_redirects))
+        return _HttpxResponseAdapter(resp)
+
+    def close(self) -> None:
+        self._client.close()
+
+
+class _RnetResponseAdapter:
+    """Expose the bounded response surface expected by ``ProviderTransport`` for rnet."""
+
+    def __init__(self, reply: Any) -> None:
+        from requests.structures import CaseInsensitiveDict
+
+        self.status_code = int(reply.status)
+        self.url = str(reply.url)
+        self.headers = CaseInsensitiveDict()
+        raw_set_cookies: list[str] = []
+        for key, val in reply.headers.items():
+            if val is None:
+                continue
+            k_str = key.decode("ascii", errors="ignore") if isinstance(key, bytes) else str(key)
+            v_str = val.decode("latin-1", errors="ignore") if isinstance(val, bytes) else str(val)
+            if k_str.lower() == "set-cookie":
+                raw_set_cookies.append(v_str)
+            self.headers[k_str] = v_str
+        self._raw_set_cookies = raw_set_cookies
+        self.cookies: dict[str, str] = {}
+        self._content = bytes(reply.bytes())
+
+    def iter_content(self, chunk_size: int = 16384) -> Iterator[bytes]:
+        mv = memoryview(self._content)
+        for pos in range(0, len(mv), max(1, int(chunk_size))):
+            yield bytes(mv[pos : pos + chunk_size])
+
+    @property
+    def content(self) -> bytes:
+        return self._content
+
+    @property
+    def text(self) -> str:
+        from requests.utils import get_encoding_from_headers
+
+        encoding = get_encoding_from_headers(self.headers) or "utf-8"
+        return self._content.decode(encoding, errors="replace")
+
+    def close(self) -> None:
+        return None
+
+
+class _RnetSessionAdapter:
+    """Wrap ``rnet.BlockingClient`` behind the same ``request()`` / ``close()`` contract."""
+
+    _unidl_stream_capable = True
+
+    def __init__(self, target: Any, *, proxy: str | None = None, cookie_header: str = "") -> None:
+        from rnet import BlockingClient, Proxy
+
+        self._client = BlockingClient(
+            impersonate=target,
+            proxies=[Proxy.all(proxy)] if proxy else [],
+            no_proxy=not bool(proxy),
+            verify=True,
+            timeout=30,
+            allow_redirects=False,
+            cookie_store=False,
+        )
+        self._cookie_header = cookie_header
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, Any] | None = None,
+        timeout: float = 30.0,
+        allow_redirects: bool = False,
+        data: Any = None,
+        json: Any = None,
+        stream: bool = True,
+    ) -> _RnetResponseAdapter:
+        import json as _json
+        import math
+
+        from rnet import Method
+
+        del allow_redirects, stream
+        target_url = _merge_url_params(url, params)
+        req_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        if self._cookie_header and not any(k.lower() == "cookie" for k in req_headers):
+            req_headers["Cookie"] = self._cookie_header
+        body: bytes | str | None = None
+        if json is not None:
+            body = _json.dumps(json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if not any(k.lower() == "content-type" for k in req_headers):
+                req_headers["Content-Type"] = "application/json; charset=UTF-8"
+        elif data is not None:
+            if isinstance(data, (bytes, bytearray)):
+                body = bytes(data)
+            elif isinstance(data, str):
+                body = data.encode("utf-8")
+            elif isinstance(data, Mapping):
+                body = urlencode(list(data.items())).encode("utf-8")
+                if not any(k.lower() == "content-type" for k in req_headers):
+                    req_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                body = str(data).encode("utf-8")
+        seconds = max(1, math.ceil(float(timeout or 30.0)))
+        rnet_method = getattr(Method, str(method or "GET").upper())
+        with self._client.request(
+            rnet_method,
+            target_url,
+            headers=req_headers,
+            body=body,
+            timeout=seconds,
+        ) as reply:
+            return _RnetResponseAdapter(reply)
+
+    def close(self) -> None:
+        self._client = None
 
 
 def _resource_headers(origin: str | None, target: str, headers: Mapping[str, str]) -> dict[str, str]:
@@ -341,6 +654,42 @@ class ProviderTransport:
                 for spec in items:
                     pool.submit(copy_context().run, release, spec)
 
+    def _get_rnet_lock(self) -> threading.Lock:
+        lock = getattr(self, "_rnet_pool_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._rnet_pool_lock = lock
+        return lock
+
+    def _get_rnet_pool(self) -> dict[tuple[str, str, str], _RnetSessionAdapter]:
+        pool = getattr(self, "_rnet_pool", None)
+        if pool is None:
+            pool = {}
+            self._rnet_pool = pool
+        return pool
+
+    def _evict_rnet_session(self, session: Any) -> None:
+        pool_key = getattr(session, "_unidl_pool_key", None)
+        if not pool_key:
+            return
+        with self._get_rnet_lock():
+            existing = self._get_rnet_pool().get(pool_key)
+            if existing is session:
+                self._get_rnet_pool().pop(pool_key, None)
+
+    def _close_rnet_sessions(self) -> None:
+        pool = getattr(self, "_rnet_pool", None)
+        if not pool:
+            return
+        with self._get_rnet_lock():
+            adapters = list(pool.values())
+            pool.clear()
+        for adapter in adapters:
+            try:
+                adapter.close()
+            except Exception:
+                pass
+
     def _can_use_cookies(self) -> bool:
         return self.server.permits_cookie_use(self.descriptor)
 
@@ -348,7 +697,14 @@ class ProviderTransport:
         return self.server.permits_cookie_read(self.descriptor)
 
     def _build_provider_session(
-        self, *, use_cookies: bool, cookie_profile: str, impersonate: str = ""
+        self,
+        *,
+        use_cookies: bool,
+        cookie_profile: str,
+        impersonate: str = "",
+        http_client: str = "",
+        http2: bool | None = None,
+        extra_ssl_ctx: ssl.SSLContext | None = None,
     ) -> Any:
         if self._provider_factory is not None:
             return self._provider_factory()
@@ -359,6 +715,28 @@ class ProviderTransport:
                 cookie_svc_id,
                 cookie_profile or self.service.ctx.cookie_profile(),
             )
+        rnet_target = _resolve_rnet_impersonate_target(impersonate) if impersonate else None
+        if rnet_target is not None:
+            try:
+                proxy_url = str(self.service.ctx.proxy or "").strip() or None
+                cookie_hdr = ""
+                if jar is not None:
+                    cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in jar if c.name)
+                pool_key = (str(rnet_target), proxy_url or "", cookie_hdr)
+                with self._get_rnet_lock():
+                    pool = self._get_rnet_pool()
+                    adapter = pool.get(pool_key)
+                    if adapter is None:
+                        adapter = _RnetSessionAdapter(
+                            rnet_target, proxy=proxy_url, cookie_header=cookie_hdr
+                        )
+                        adapter._unidl_pool_key = pool_key  # type: ignore[attr-defined]
+                        if len(pool) >= 8:
+                            pool.clear()
+                        pool[pool_key] = adapter
+                    return adapter
+            except Exception:
+                LOG.debug("rnet impersonate=%s unavailable; falling back", impersonate)
         target = _resolve_impersonate_target(impersonate) if impersonate else ""
         if target:
             try:
@@ -391,6 +769,36 @@ class ProviderTransport:
                 return csess
             except Exception:
                 LOG.debug("curl_cffi impersonate=%s unavailable; falling back to requests", target)
+        req_client = str(http_client or "").strip().lower()
+        want_httpx = req_client == "httpx" or (not req_client and http2 is True)
+        if want_httpx:
+            try:
+                import httpx
+
+                proxy_url = str(self.service.ctx.proxy or "").strip() or None
+                use_h2 = _httpx_http2_available() if (http2 is None or http2) else False
+                ssl_ctx = extra_ssl_ctx if extra_ssl_ctx is not None else _build_base_ssl_context(True)
+                client = httpx.Client(
+                    http2=use_h2,
+                    verify=ssl_ctx,
+                    proxy=proxy_url,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
+                if jar is not None:
+                    for cookie in jar:
+                        try:
+                            client.cookies.set(
+                                cookie.name,
+                                cookie.value,
+                                domain=cookie.domain or "",
+                                path=cookie.path or "/",
+                            )
+                        except Exception:
+                            continue
+                return _HttpxSessionAdapter(client)
+            except Exception:
+                LOG.debug("httpx transport unavailable; falling back to requests")
         # Use user's service-level proxy and (only if allowed) local cookie jar.
         sess = _ProviderSession()
         sess.trust_env = False
@@ -410,6 +818,7 @@ class ProviderTransport:
     def _provider_response(
         self, method, url, *, headers, params, timeout, use_cookies, cookie_profile,
         body=None, json_body=None, max_hops=3, extra_ssl_ctx=None, impersonate="",
+        http_client="", http2=None,
     ) -> Iterator[Any]:
         """One transport boundary for workflow effects, cleanups and local probes."""
         if "http" not in self.descriptor.permissions:
@@ -421,8 +830,14 @@ class ProviderTransport:
             )
         current = self._provider_url(url)
         eff_impersonate = "" if extra_ssl_ctx is not None else str(impersonate or "").strip()
+        eff_client = str(http_client or "").strip().lower()
         session = self._build_provider_session(
-            use_cookies=use_cookies, cookie_profile=cookie_profile, impersonate=eff_impersonate
+            use_cookies=use_cookies,
+            cookie_profile=cookie_profile,
+            impersonate=eff_impersonate,
+            http_client=eff_client,
+            http2=http2,
+            extra_ssl_ctx=extra_ssl_ctx,
         )
         try:
             if extra_ssl_ctx is not None and isinstance(session, requests.Session):
@@ -431,15 +846,105 @@ class ProviderTransport:
                 options = {"json": json_body} if json_body is not None else {"data": body}
                 if isinstance(session, requests.Session) or getattr(session, "_unidl_stream_capable", False):
                     options["stream"] = True
-                response = session.request(
-                    method, current, headers=headers, params=params, timeout=timeout,
-                    allow_redirects=False, **options,
-                )
+                trace_direct = not isinstance(session, requests.Session)
+                traced_url = _merge_url_params(current, params) if trace_direct else current
+                recorder = current_recorder() if trace_direct and should_trace_url(traced_url) else None
+                req_payload = json_body if json_body is not None else body
+                if recorder is not None:
+                    traced_headers = dict(headers or {})
+                    has_session_cookies = bool(
+                        (use_cookies and self._can_use_cookies())
+                        or getattr(session, "_cookie_header", "")
+                    )
+                    if has_session_cookies and "cookie" not in {str(k).lower() for k in traced_headers}:
+                        traced_headers["Cookie"] = "<redacted>"
+                    recorder.record_request(method, traced_url, traced_headers, req_payload)
+                started = time.monotonic()
+                try:
+                    if isinstance(session, requests.Session):
+                        remaining = current_cleanup_remaining()
+                        delays = () if (remaining is not None and remaining <= 1.2) else (0.4,)
+                        pre_only = method.upper() not in {"GET", "HEAD"}
+                        if extra_ssl_ctx is None:
+                            response = request_with_aia_fallback(
+                                session,
+                                method,
+                                current,
+                                retry_delays=delays,
+                                pre_response_only=pre_only,
+                                headers=headers,
+                                params=params,
+                                timeout=timeout,
+                                allow_redirects=False,
+                                **options,
+                            )
+                        else:
+                            response = retry_transient_http_call(
+                                session,
+                                functools.partial(
+                                    session.request,
+                                    method,
+                                    current,
+                                    headers=headers,
+                                    params=params,
+                                    timeout=timeout,
+                                    allow_redirects=False,
+                                    **options,
+                                ),
+                                retry_delays=delays,
+                                pre_response_only=pre_only,
+                            )
+                    else:
+                        response = session.request(
+                            method, current, headers=headers, params=params, timeout=timeout,
+                            allow_redirects=False, **options,
+                        )
+                except Exception as exc:
+                    if recorder is not None:
+                        recorder.record_response(
+                            method,
+                            traced_url,
+                            None,
+                            request_body=req_payload,
+                            elapsed=time.monotonic() - started,
+                            error=exc,
+                        )
+                    self._evict_rnet_session(session)
+                    raise
                 try:
                     code = response.status_code
                     if not max_hops or code not in {301, 302, 303, 307, 308}:
-                        yield response
+                        body_err: BaseException | None = None
+                        try:
+                            yield response
+                        except BaseException as exc:
+                            body_err = exc
+                            raise
+                        finally:
+                            if recorder is not None:
+                                has_preview = (
+                                    isinstance(response, _RnetResponseAdapter)
+                                    or getattr(response, "_debug_body_preview", None) is not None
+                                )
+                                recorder.record_response(
+                                    method,
+                                    traced_url,
+                                    response,
+                                    request_body=req_payload,
+                                    streamed=not has_preview,
+                                    elapsed=time.monotonic() - started,
+                                    error=body_err,
+                                )
                         return
+                    if recorder is not None:
+                        recorder.record_response(
+                            method,
+                            traced_url,
+                            response,
+                            request_body=req_payload,
+                            streamed=True,
+                            elapsed=time.monotonic() - started,
+                        )
                     location = response.headers.get("Location")
                     if not location or hop >= max_hops:
                         raise UrspSandboxError("Unable to follow provider redirect")
@@ -458,14 +963,18 @@ class ProviderTransport:
                         raise UrspSandboxError("Cannot forward a provider request body across origins")
                     headers = redirect_headers(current, target, headers)
                     # Never carry a cookie jar, session auth or extra trust roots across origins.
-                    if self._provider_factory is None:
+                    if self._provider_factory is None and not getattr(session, "_unidl_pool_key", None):
                         session.close()
                     session = self._build_provider_session(
-                        use_cookies=False, cookie_profile="", impersonate=eff_impersonate
+                        use_cookies=False,
+                        cookie_profile="",
+                        impersonate=eff_impersonate,
+                        http_client=eff_client,
+                        http2=http2,
                     )
                 current = target
         finally:
-            if self._provider_factory is None:
+            if self._provider_factory is None and not getattr(session, "_unidl_pool_key", None):
                 session.close()
 
     def _exec_http_fetch(self, effect: Mapping[str, Any]) -> dict[str, Any]:
@@ -488,7 +997,20 @@ class ProviderTransport:
         cookie_profile = str(effect.get("cookie_profile") or "").strip()
         follow_redirects = _setting_bool(effect.get("follow_redirects"), True)
         timeout = max(1.0, min(60.0, float(effect.get("timeout") or 30.0)))
+        cleanup_remaining = current_cleanup_remaining()
+        if cleanup_remaining is not None:
+            if cleanup_remaining <= 0.3:
+                return {"status_code": 0, "url": raw_url, "headers": {}, "body_b64": "", "error": "playback cleanup timed out"}
+            if cleanup_remaining > 2.0:
+                timeout = min(timeout, max(1.0, cleanup_remaining - 1.5))
+            else:
+                timeout = min(timeout, max(0.25, cleanup_remaining * 0.5))
         impersonate = str(effect.get("impersonate") or "").strip()
+        http_client = str(effect.get("http_client") or "").strip().lower()
+        if http_client not in {"", "requests", "httpx"}:
+            http_client = ""
+        http2_raw = effect.get("http2")
+        http2 = None if http2_raw is None else _setting_bool(http2_raw, False)
         ca_bundle_pem = validate_ca_bundle_pem(effect.get("ca_bundle_pem"))
         if ca_bundle_pem:
             if not self.server.is_official and "tls_ca" not in self.descriptor.permissions:
@@ -520,13 +1042,19 @@ class ProviderTransport:
                 method, raw_url, headers=req_headers, params=req_params, body=raw_body or None,
                 timeout=timeout, use_cookies=use_cookies, cookie_profile=cookie_profile,
                 max_hops=5 if follow_redirects else 0, extra_ssl_ctx=extra_ssl_ctx,
-                impersonate=impersonate,
+                impersonate=impersonate, http_client=http_client, http2=http2,
             ) as resp:
                 skip = str(effect.get("body_mode") or "auto").strip().lower() == "none"
                 if skip:
                     body_b64, body_enc = "", "none"
                 else:
-                    body_b64, body_enc = encode_http_body(_read_provider_body(resp, DEFAULT_MAX_RESPONSE_BYTES))
+                    raw_resp_body = _read_provider_body(resp, DEFAULT_MAX_RESPONSE_BYTES)
+                    if current_recorder() is not None and not isinstance(resp, _RnetResponseAdapter):
+                        try:
+                            resp._debug_body_preview = raw_resp_body[:65536]  # type: ignore[attr-defined]
+                        except Exception:
+                            pass
+                    body_b64, body_enc = encode_http_body(raw_resp_body)
                 expose_resp_cookies = self._can_read_cookies() or not use_cookies
                 safe_headers = strip_sensitive_response_headers(
                     resp.headers, allow_cookies=expose_resp_cookies
@@ -540,7 +1068,10 @@ class ProviderTransport:
                         resp_cookies = {}
                     raw_obj = getattr(resp, "raw", None)
                     raw_hdrs = getattr(raw_obj, "headers", None)
-                    if raw_hdrs is not None and hasattr(raw_hdrs, "getlist"):
+                    raw_rnet_cookies = getattr(resp, "_raw_set_cookies", None)
+                    if raw_rnet_cookies:
+                        resp_set_cookies = [str(v) for v in raw_rnet_cookies if v]
+                    elif raw_hdrs is not None and hasattr(raw_hdrs, "getlist"):
                         resp_set_cookies = [str(v) for v in raw_hdrs.getlist("Set-Cookie") if v]
                     elif hasattr(resp.headers, "get_list"):
                         resp_set_cookies = [

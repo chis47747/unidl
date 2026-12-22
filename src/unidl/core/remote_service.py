@@ -32,6 +32,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 from ..downloader.models import SegmentInfo, StreamInfo
+from . import naming
 from . import remotecdm as remote_cdm_mod
 from .cache import TokenStore, secure_token_tree
 from .cdm import CdmError, system_of
@@ -54,7 +55,7 @@ from .flow import (
     FlowContext,
 )
 from .i18n import get_translator, phrase, tr
-from .network import NetworkSession
+from .network import NetworkSession, current_cleanup_remaining, request_with_aia_fallback
 from .playback import DrmInfo, ExternalTrack, Playback, SubtitleReference
 from .qr import QrPresentation
 from .remote.metadata import MetadataPolicy
@@ -65,7 +66,10 @@ from .remote.transport import (
     ProviderTransport,
     _curl_cffi_available,
     _gzip_unsupported,
+    _httpx_available,
+    _httpx_http2_available,
     _resource_headers,
+    _rnet_available,
     _setting_bool,
 )
 from .remote.transport import (
@@ -100,6 +104,7 @@ from .secureio import atomic_write_bytes, private_directory
 from .service import AuthStatus, Service, ServiceContext
 from .settings import Option, Setting, cookie_profile_setting
 from .titles import Title, TitleKind
+from .vault import vault_service_id
 
 LOG = logging.getLogger(__name__)
 _TOKEN_LOCK = threading.RLock()
@@ -397,8 +402,11 @@ def fetch_server_services(
     if session is None:
         http.trust_env = False
     try:
-        resp = http.get(
+        resp = request_with_aia_fallback(
+            http,
+            "GET",
             f"{base}/v1/services",
+            retry_delays=(0.2, 0.5),
             headers=_ursp_headers(server.token),
             timeout=max(5.0, float(server.timeout)),
             allow_redirects=False,
@@ -529,10 +537,16 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
             if not sent_gzip:
                 req_kwargs["json"] = body
 
+        remaining = current_cleanup_remaining()
+        retry_delays = () if (remaining is not None and remaining <= 1.5) else (0.2, 0.5)
+        control_pre_response_only = method.upper() not in {"GET", "HEAD", "DELETE"}
         try:
-            resp = self._control.request(
+            resp = request_with_aia_fallback(
+                self._control,
                 method,
                 f"{self.base_url}{path}",
+                retry_delays=retry_delays,
+                pre_response_only=control_pre_response_only,
                 headers=headers,
                 **req_kwargs,
             )
@@ -540,9 +554,13 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
                 # Graceful fallback for third-party URSP servers without gzip request decoding
                 self._gzip_requests = False
                 retry_headers = _ursp_headers(self.server.token)
-                resp = self._control.request(
+                retry_remaining = current_cleanup_remaining()
+                resp = request_with_aia_fallback(
+                    self._control,
                     method,
                     f"{self.base_url}{path}",
+                    retry_delays=() if (retry_remaining is not None and retry_remaining <= 1.5) else (0.2,),
+                    pre_response_only=True,
                     headers=retry_headers,
                     json=body,
                     timeout=max(5.0, float(self.server.timeout)),
@@ -634,6 +652,12 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
             "http_batch": True,
             "http_body_mode": True,
             "http_impersonate": _curl_cffi_available(),
+            "rnet_impersonate": _rnet_available(),
+            "mp4_sample_ecb": True,
+            "mp4_meta_probe_v2": True,
+            "browser_callback": True,
+            "http_client_httpx": _httpx_available(),
+            "http2": _httpx_http2_available(),
             "http_client_cert": True,
             "request_gzip": True,
             "cdm_op": True,
@@ -708,6 +732,7 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
     def close(self) -> None:
         self._clear_probe_cache()
         self._run_pending_cleanups()
+        self._close_rnet_sessions()
         self._close_all_ws()
         self._close_all_cdms()
         self._close_all_drm_clients()
@@ -888,7 +913,7 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
             if remote is not None:
                 if log:
                     log(f"Remote service CDM op via remote CDM {remote.name}")
-                client = remote_cdm_mod.RemoteCdm(remote, log=log, service=self.service.tag())
+                client = remote_cdm_mod.RemoteCdm(remote, log=log, service=vault_service_id(self.service))
                 sid = client.open()
                 remote_meta: dict[str, Any] = {}
                 if getattr(remote, "system_id", None) is not None:
@@ -1097,7 +1122,14 @@ def _apply_remote_drm_context_fields(context: dict[str, Any], raw_drm: Mapping[s
         if not cleaned_media or set(cleaned_media) - {"audio", "video"}:
             raise UrspProtocolError("Invalid license media types")
         context["license_media_types"] = list(dict.fromkeys(cleaned_media))
-    for list_key in ("pssh_values", "wrm_headers", "playready_psshs", "license_track_kids", "mpd_kids"):
+    for list_key in (
+        "pssh_values",
+        "wrm_headers",
+        "playready_psshs",
+        "license_track_kids",
+        "mpd_kids",
+        "mp4_meta_keys",
+    ):
         raw_list = raw_drm.get(list_key)
         if isinstance(raw_list, (list, tuple)):
             cleaned = [str(item).strip() for item in raw_list if str(item or "").strip()]
@@ -1170,8 +1202,78 @@ def _map_single_key_to_kids(pairs: list[str], mpd_kids: Any) -> list[str]:
     return [*mapped, *pairs]
 
 
+_SAFE_REMOTE_STANDALONE_ARGS = frozenset({
+    "--append-url-params",
+    "--live-perform-as-vod",
+    "--live-dvr-as-vod",
+    "--allow-hls-multi-ext-map",
+    "--vgc",
+    "--vgc-keep-opaque",
+    "--decode-audio-vivid",
+    "--no-live-real-time-merge",
+    "--no-live-keep-segments",
+    "--no-live-pipe-mux",
+})
+_SAFE_REMOTE_BOOL_ARGS = frozenset({
+    "--live-real-time-merge",
+    "--live-keep-segments",
+    "--live-pipe-mux",
+})
+_SAFE_REMOTE_VALUE_ARGS = frozenset({
+    "--ad-keyword",
+    "--custom-range",
+})
+_REMOTE_BOOL_TOKENS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
+
+
+def _deserialize_extra_args(raw: Any) -> list[str]:
+    """Allow only safe, typed Core delivery flags from remote playback payloads."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    tokens = [str(item).strip() for item in raw if item not in (None, "")]
+    if len(tokens) > 64:
+        tokens = tokens[:64]
+    accepted: list[str] = []
+    idx = 0
+    while idx < len(tokens) and len(accepted) < 32:
+        token = tokens[idx]
+        if len(token) > 256 or any(ch in token for ch in ("\x00", "\r", "\n")):
+            idx += 1
+            continue
+        flag, equals, inline = token.partition("=")
+        if flag in _SAFE_REMOTE_STANDALONE_ARGS and not equals:
+            accepted.append(flag)
+        elif flag in _SAFE_REMOTE_BOOL_ARGS:
+            if equals:
+                if inline.strip().lower() in _REMOTE_BOOL_TOKENS:
+                    accepted.append(f"{flag}={inline.strip().lower()}")
+            else:
+                accepted.append(flag)
+                if idx + 1 < len(tokens) and tokens[idx + 1].strip().lower() in _REMOTE_BOOL_TOKENS:
+                    idx += 1
+                    accepted.append(tokens[idx].strip().lower())
+        elif flag in _SAFE_REMOTE_VALUE_ARGS:
+            if equals:
+                val = inline.strip()
+                if val and len(val) <= 200 and not any(ch in val for ch in ("\x00", "\r", "\n")):
+                    accepted.append(f"{flag}={val}")
+            elif idx + 1 < len(tokens):
+                idx += 1
+                val = tokens[idx].strip()
+                if val and len(val) <= 200 and not any(ch in val for ch in ("\x00", "\r", "\n")):
+                    accepted.extend((flag, val))
+        else:
+            LOG.debug("Ignoring unsupported remote extra_args flag: %s", flag)
+        idx += 1
+    return accepted
+
+
 def _deserialize_playback(
-    doc: Mapping[str, Any], default_service_id: str, *, metadata: MetadataPolicy | None = None,
+    doc: Mapping[str, Any],
+    default_service_id: str,
+    *,
+    metadata: MetadataPolicy | None = None,
+    save_name_fn: Callable[[Title], str] | None = None,
 ) -> tuple[Playback, str]:
     raw_title = doc.get("title") if isinstance(doc.get("title"), Mapping) else {}
     kind_raw = str(raw_title.get("kind") or "movie").strip().lower()
@@ -1246,9 +1348,31 @@ def _deserialize_playback(
     ]
     chapters, attachments, lyrics = (metadata or MetadataPolicy()).read(doc, title)
 
+    raw_save_name = str(doc.get("save_name") or "").strip()
+    has_structured_title = bool(
+        str(raw_title.get("name") or raw_title.get("channel") or "").strip()
+    )
+    use_raw_save_name = (
+        bool(doc.get("custom_save_name"))
+        or not has_structured_title
+        or (
+            bool(raw_save_name)
+            and naming._find_release_marker(raw_save_name, allow_live_source=title.is_live) is not None
+        )
+    )
+    if use_raw_save_name:
+        resolved_save_name = raw_save_name or title.name or "output"
+    else:
+        formatted = (
+            save_name_fn(title)
+            if callable(save_name_fn)
+            else naming.save_name_for(title)
+        )
+        resolved_save_name = str(formatted or raw_save_name or title.name or "output")
+
     pb = Playback(
         title=title,
-        save_name=str(doc.get("save_name") or title.name or "output"),
+        save_name=resolved_save_name,
         manifest_url=doc.get("manifest_url"),
         vod_asset_id=str(doc.get("vod_asset_id") or doc.get("asset_id") or ""),
         manifest_base_url=doc.get("manifest_base_url"),
@@ -1264,6 +1388,7 @@ def _deserialize_playback(
         chapters=chapters,
         attachments=attachments,
         lyrics=lyrics,
+        extra_args=_deserialize_extra_args(doc.get("extra_args")),
         strict_track_selection=bool(doc.get("strict_track_selection", False)),
         video_range_hint=str(doc.get("video_range_hint") or ""),
         video_quality_hint=str(doc.get("video_quality_hint") or ""),
@@ -1547,7 +1672,9 @@ class RemoteServiceProxy(Service):
             custom_ids = [
                 sid
                 for sid in desc.drm_systems
-                if (sys_obj := get_drm(sid)) is not None and sys_obj.is_custom_remote
+                if (sys_obj := get_drm(sid)) is not None
+                and sys_obj.is_custom_remote
+                and sid != "mp4_sample_ecb"
             ]
             if custom_ids:
                 specs.append(custom_drm_backend_setting(custom_ids, config))
@@ -1744,7 +1871,12 @@ class RemoteServiceProxy(Service):
                     pb_doc = env.get("playback") or {}
                     client._clear_probe_cache()
                     metadata = MetadataPolicy.for_service(self)
-                    pb, pb_handle = _deserialize_playback(pb_doc, self.REMOTE_SERVICE_ID or self.ID, metadata=metadata)
+                    pb, pb_handle = _deserialize_playback(
+                        pb_doc,
+                        self.REMOTE_SERVICE_ID or self.ID,
+                        metadata=metadata,
+                        save_name_fn=self.save_name,
+                    )
                     client._probe_scope = pb_handle
                     if self.ctx.proxy and not pb.proxy:
                         pb.proxy = self.ctx.proxy
@@ -1777,7 +1909,10 @@ class RemoteServiceProxy(Service):
                                 continue
                             try:
                                 v_pb, v_handle = _deserialize_playback(
-                                    v_doc, self.REMOTE_SERVICE_ID or self.ID, metadata=metadata,
+                                    v_doc,
+                                    self.REMOTE_SERVICE_ID or self.ID,
+                                    metadata=metadata,
+                                    save_name_fn=self.save_name,
                                 )
                                 if self.ctx.proxy and not v_pb.proxy:
                                     v_pb.proxy = self.ctx.proxy
@@ -2046,7 +2181,7 @@ class RemoteServiceProxy(Service):
             return answer
 
         raw_lines = self._parse_ask_lines(doc)
-        if kind in {"prompt", "manual", "poll"}:
+        if kind in {"prompt", "manual", "poll", "browser_callback"}:
             qr = self._parse_ask_qr(doc)
             if kind == "poll":
                 interval = self._bounded_poll_number(doc.get("interval_seconds"), 3.0, 0.5, 300.0)
@@ -2065,14 +2200,29 @@ class RemoteServiceProxy(Service):
                     hint=hint, qr=qr, scope=scope,
                 )
                 return "tick"
+            from .browser_callback import BrowserCallbackSpec
+
+            raw_cb = doc.get("callback_capture")
+            if raw_cb is None and kind == "browser_callback":
+                raw_cb = doc
+            cb_spec = BrowserCallbackSpec.from_dict(raw_cb) if isinstance(raw_cb, Mapping) else None
+            lines_out = list(raw_lines)
+            if cb_spec is not None and cb_spec.authorize_url:
+                has_link = any(
+                    isinstance(item, tuple) and len(item) == 2 and str(item[1]) == cb_spec.authorize_url
+                    for item in lines_out
+                )
+                if not has_link:
+                    lines_out.insert(0, ("Open", cb_spec.authorize_url))
             answer = yield ctx.text(
                 title,
                 placeholder=str(doc.get("placeholder") or doc.get("prompt_label") or ""),
                 qr=qr,
                 default=str(doc.get("default") or ""),
-                password=bool(doc.get("secret", False)),
-                lines=raw_lines,
+                password=bool(doc.get("secret", cb_spec is not None)),
+                lines=lines_out,
                 scope=scope,
+                browser_callback=cb_spec,
             )
             return answer
 
@@ -2572,6 +2722,54 @@ class RemoteServiceProxy(Service):
                     track_doc["hls_probe_status"] = "truncated"
                     track_doc["truncated"] = True
             serialized_tracks.append(track_doc)
+        mp4_meta_values: dict[str, dict[str, str]] = {}
+        wanted_mp4_keys = list(
+            (playback.drm.context.get("mp4_meta_keys") or ()) if playback.drm else ()
+        )[:8]
+        if wanted_mp4_keys:
+            from ..downloader.mp4_sample_ecb import Mp4SampleEcbError, probe_remote_mp4_meta
+
+            candidate_urls: list[tuple[str, dict[str, str]]] = []
+            seen_mp4_urls: set[str] = set()
+            for stream in (selected_streams or ()):
+                extra_map = getattr(stream, "extra", None) or {}
+                src_url = str(getattr(stream, "url", "") or "").strip()
+                if not src_url.lower().startswith(("http://", "https://")):
+                    continue
+                if src_url in seen_mp4_urls:
+                    continue
+                seen_mp4_urls.add(src_url)
+                merged_hdrs = _resource_headers(probe_origin, src_url, playback.headers)
+                src_hdrs = extra_map.get("_unidl_source_headers")
+                if isinstance(src_hdrs, Mapping):
+                    merged_hdrs = {
+                        **merged_hdrs,
+                        **{str(k): str(v) for k, v in src_hdrs.items() if str(k).strip()},
+                    }
+                candidate_urls.append((src_url, merged_hdrs))
+                if len(candidate_urls) >= 8:
+                    break
+            if not candidate_urls and playback.manifest_url.lower().startswith(("http://", "https://")):
+                candidate_urls.append(
+                    (
+                        playback.manifest_url,
+                        _resource_headers(probe_origin, playback.manifest_url, playback.headers),
+                    )
+                )
+            for target_url, target_headers in candidate_urls:
+                try:
+                    safe_url = client._provider_url(target_url)
+                    probed = probe_remote_mp4_meta(
+                        safe_url,
+                        target_headers,
+                        wanted_mp4_keys,
+                        proxy=self.ctx.proxy,
+                    )
+                    if probed:
+                        mp4_meta_values[target_url] = probed
+                except (Mp4SampleEcbError, UrspSandboxError) as exc:
+                    log(f"MP4 metadata probe skipped for {target_url}: {exc}")
+
         prepare_payload = {
             "playback_handle": self._playback_handle_for(playback),
             "system": playback.drm.system if playback.drm else self.drm_system(),
@@ -2580,6 +2778,7 @@ class RemoteServiceProxy(Service):
                 (playback.drm.context.get("license_track_kids") or ()) if playback.drm else ()
             ),
             "hls_session_fairplay_keys": session_fairplay_keys,
+            "mp4_meta_values": mp4_meta_values,
             "tracks": serialized_tracks,
         }
         res = client.run_hook_to_completion(hook="prepare_drm", payload=prepare_payload, log=log)

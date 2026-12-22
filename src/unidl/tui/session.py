@@ -3828,7 +3828,7 @@ class SessionController:
                     attachment_paths = self.engine.download_attachments(
                         playback,
                         self.settings,
-                        service=self.service.ID,
+                        service=str(getattr(self.service, "_EXPORT_SOURCE_ID", "") or self.service.ID),
                     )
                 except Exception as exc:
                     self.post_log(f"could not download attachments: {exc}", "warning")

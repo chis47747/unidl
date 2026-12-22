@@ -55,7 +55,7 @@ _MEDIA_PATH = re.compile(
     re.I,
 )
 _MEDIA_CONTENT = re.compile(
-    r"(?:^|/)(?:video|audio|mp4|mpeg|mp2t|aac|ac3|eac3|octet-stream)(?:$|[+;])",
+    r"(?:^(?:video|audio|image|font)/|(?:^|/)(?:mp4|mpeg|mp2t|aac|ac3|eac3|octet-stream)(?:$|[+;]))",
     re.I,
 )
 _LICENSE_PATH = re.compile(
@@ -85,6 +85,27 @@ def _license_url(url: str) -> bool:
 
 def _trace_url(url: str) -> bool:
     return not bool(_MEDIA_PATH.search(url or ""))
+
+
+def should_trace_url(url: str) -> bool:
+    """Return True when diagnostics tracing should record a request for *url*."""
+    return _trace_url(url)
+
+
+def _safe_response_preview(response: Any, *, limit: int) -> str | None:
+    """Return a bounded body preview without draining streams or failing on minimal adapters."""
+    explicit = getattr(response, "_debug_body_preview", None)
+    if explicit is not None:
+        return _body_preview(explicit, limit=limit)
+    if hasattr(response, "text"):
+        try:
+            return _body_preview(response.text, limit=limit)
+        except Exception as exc:  # pragma: no cover - unusual response object
+            return f"<response preview unavailable: {exc}>"
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return _body_preview(bytes(content), limit=limit)
+    return None
 
 
 def redact_url(url: str, *, preserve_manifest: bool = False) -> str:
@@ -292,7 +313,14 @@ class DebugRecorder:
             else 0
         )
         headers = getattr(response, "headers", {}) if response is not None else {}
-        content_type = str((headers or {}).get("Content-Type", ""))
+        content_type = ""
+        if isinstance(headers, Mapping):
+            content_type = str(headers.get("Content-Type", ""))
+            if not content_type:
+                for hdr_name, hdr_val in headers.items():
+                    if str(hdr_name).lower() == "content-type":
+                        content_type = str(hdr_val)
+                        break
         is_license = _license_url(url)
         failed = error is not None or status >= 400 or status == 0
         timing = f" {elapsed * 1000:.0f}ms" if elapsed is not None else ""
@@ -309,22 +337,20 @@ class DebugRecorder:
             self.log(f"error: {type(error).__name__}: {error}", event="api.response")
         # Do not consume media streams or dump successful license bodies.  API
         # responses and failed requests are the useful diagnostic evidence.
-        is_media = bool(_MEDIA_PATH.search(url or "") or _MEDIA_CONTENT.search(content_type or ""))
-        should_preview = (failed and not is_media) or (
+        is_media_content = bool(_MEDIA_CONTENT.search(content_type or ""))
+        is_media = bool(_MEDIA_PATH.search(url or "") or is_media_content)
+        should_preview = (failed and not is_media_content) or (
             not failed
             and not is_license
             and not is_media
             and not _MANIFEST_PATH.search(url or "")
         )
         if response is not None and should_preview and not streamed:
-            try:
-                body = response.text
-            except Exception as exc:  # pragma: no cover - unusual response object
-                body = f"<response preview unavailable: {exc}>"
-            self.log(
-                f"response body: {_body_preview(body, limit=_MAX_LICENSE_PREVIEW if is_license and failed else _MAX_PREVIEW)}",
-                event="api.response",
+            preview = _safe_response_preview(
+                response, limit=_MAX_LICENSE_PREVIEW if is_license and failed else _MAX_PREVIEW
             )
+            if preview is not None:
+                self.log(f"response body: {preview}", event="api.response")
         if is_license and failed:
             self.log(f"license challenge: {_body_preview(request_body, limit=_MAX_LICENSE_PREVIEW)}", event="license.failure")
 
@@ -457,6 +483,7 @@ __all__ = [
     "redact_text",
     "redact_url",
     "safe_log_text",
+    "should_trace_url",
 ]
 
 safe_log_text = _safe_log_text

@@ -1,7 +1,7 @@
 """Official Remote UniDL Account OAuth (RFC 8252 Loopback + PKCE) and Account API client.
 
 Security boundaries:
-- Strictly communicates with the official portal origin (``https://app.unidlapp.com``) over HTTPS
+- Strictly communicates with the official portal origin (``https://app.unidl.net``) over HTTPS
   with ``allow_redirects=False`` and ``trust_env=False``.
 - Stores the dedicated ``udl_acct_...`` bearer token in an owner-only (``0o600``) file inside
   ``config.paths.tokens`` — strictly separate from ``unidl.yaml`` and from API keys
@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
-from .network import NetworkSession
+from .network import NetworkSession, request_with_aia_fallback
 from .remote_unidl import DEFAULT_REMOTE_UNIDL_PORTAL
 from .secureio import FILE_MODE, atomic_write_text, locked_path, private_directory
 
@@ -216,7 +216,11 @@ def normalize_portal_url(
     host = (parsed.hostname or "").lower()
     if not host or parsed.username is not None or parsed.path or "?" in text or "#" in text:
         raise RemoteAccountError("Invalid Remote UniDL portal URL")
-    if parsed.scheme == "https" and host == urlparse(DEFAULT_REMOTE_UNIDL_PORTAL).hostname and port in (None, 443):
+    official_hosts = {
+        urlparse(DEFAULT_REMOTE_UNIDL_PORTAL).hostname,
+        "app.unidlapp.com",
+    }
+    if parsed.scheme == "https" and host in official_hosts and port in (None, 443):
         return DEFAULT_REMOTE_UNIDL_PORTAL
     if allow_http_localhost and parsed.scheme == "http" and host in {"127.0.0.1", "localhost"}:
         return text
@@ -491,7 +495,7 @@ class LoopbackAuthServer:
 
 
 class RemoteAccountClient:
-    """HTTPS-only client for ``https://app.unidlapp.com/auth/cli/account/*``."""
+    """HTTPS-only client for ``https://app.unidl.net/auth/cli/account/*``."""
 
     def __init__(
         self,
@@ -527,9 +531,12 @@ class RemoteAccountClient:
         try:
             with NetworkSession() as session:
                 session.trust_env = False
-                resp = session.request(
+                resp = request_with_aia_fallback(
+                    session,
                     method,
                     url,
+                    retry_delays=(0.2, 0.5),
+                    pre_response_only=(method.upper() not in {"GET", "HEAD"}),
                     headers=headers,
                     json=payload if payload is not None else None,
                     timeout=self.timeout,

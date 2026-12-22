@@ -1076,7 +1076,7 @@ class RemoteUniDLScreen(Screen[None]):
                     acct_val,
                     tr(
                         "remote_unidl.acct.overview_help",
-                        default="Manage your official app.unidlapp.com account: cloud API keys, invite upgrades, Discord binding, password, and 2FA.",
+                        default="Manage your official app.unidl.net account: cloud API keys, invite upgrades, Discord binding, password, and 2FA.",
                     ),
                 ),
             )
@@ -1357,7 +1357,7 @@ class RemoteUniDLScreen(Screen[None]):
                     _RemoteRow(
                         "acct:signin",
                         tr("remote_unidl.gate.signin_discord", default="Sign in with Discord / Account"),
-                        f"[$accent]{escape_markup(tr('remote_unidl.acct.open_browser_val', default='Open browser -> app.unidlapp.com'))}[/]",
+                        f"[$accent]{escape_markup(tr('remote_unidl.acct.open_browser_val', default='Open browser -> app.unidl.net'))}[/]",
                         tr(
                             "remote_unidl.acct.signed_out_help",
                             default="Sign in or register via your browser (Discord OAuth or existing email/password + 2FA). Once signed in, you can create/revoke cloud API keys, redeem invite codes, bind Discord, and manage password & 2FA here. Admin panel stays web-only.",
@@ -1369,7 +1369,7 @@ class RemoteUniDLScreen(Screen[None]):
         snap = self._account_snapshot
         if snap is None:
             if self._account_loading:
-                status_val = f"[$accent]{escape_markup(tr('remote_unidl.acct.loading', default='Loading account from app.unidlapp.com...'))}[/]"
+                status_val = f"[$accent]{escape_markup(tr('remote_unidl.acct.loading', default='Loading account from app.unidl.net...'))}[/]"
             elif self._account_error:
                 status_val = f"[$bad]{escape_markup(self._account_error)}[/]"
             else:
@@ -1384,7 +1384,7 @@ class RemoteUniDLScreen(Screen[None]):
                         status_val,
                         tr(
                             "remote_unidl.acct.loading_help",
-                            default="Press Enter or R to load your latest cloud account details from app.unidlapp.com.",
+                            default="Press Enter or R to load your latest cloud account details from app.unidl.net.",
                         ),
                     ),
                 ),
@@ -1725,7 +1725,7 @@ class RemoteUniDLScreen(Screen[None]):
                     f"[$dim]{escape_markup(cfg.effective_services_endpoint)}[/]",
                     tr(
                         "remote_unidl.services.endpoint_help",
-                        default="Discovered automatically from /v1/ping (defaults to https://svc.unidlapp.com). Third-party URSP servers are managed under Remote resources → Services.",
+                        default="Discovered automatically from /v1/ping (defaults to https://svc.unidl.net). Third-party URSP servers are managed under Remote resources → Services.",
                     ),
                     disabled=True,
                 ),

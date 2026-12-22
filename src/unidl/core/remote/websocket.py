@@ -13,6 +13,7 @@ from typing import Any
 
 import requests
 
+from ..network import _build_base_ssl_context
 from ..remote_service_protocol import (
     UrspProtocolError,
     UrspSandboxError,
@@ -242,6 +243,10 @@ class WebSocketTransport:
                     code="tls_ca_not_allowed",
                 )
             ssl_ctx = _ssl_context_with_extra_ca(ca_bundle_pem)
+        elif safe_url.lower().startswith("wss://"):
+            # Load both OS trust roots and certifi (matching HTTP/httpx TLS) to avoid
+            # Windows/frozen SSLCertVerificationError on wss:// hosts like pubby.indazn.com.
+            ssl_ctx = _build_base_ssl_context(True)
 
         raw_subprotos = effect.get("subprotocols")
         subprotocols = (

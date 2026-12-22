@@ -9,6 +9,7 @@ when something is, rather than toggling the row like Textual normally does.
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any
 
@@ -909,6 +910,11 @@ class ManualStep:
         qr = getattr(self.ask, "qr", None)
         if qr is not None and qr.open_url:
             return qr.open_url
+        cb = getattr(self.ask, "browser_callback", None)
+        if cb is not None and getattr(cb, "authorize_url", ""):
+            url = str(cb.authorize_url)
+            if url.startswith(("http://", "https://")):
+                return url
         return None
 
     def copyable(self) -> str:
@@ -948,6 +954,9 @@ class TextWidget(ManualStep, AskWidget):
 
     def __init__(self, ask: Ask) -> None:
         super().__init__(ask)
+        self._cb_stop = threading.Event()
+        self._cb_thread: threading.Thread | None = None
+        self._cb_watcher: Any = None
         if self.manual:
             # the same card as the waiting panel: this is the same step, and the
             # only difference is that its answer arrives here
@@ -955,15 +964,26 @@ class TextWidget(ManualStep, AskWidget):
 
     @property
     def manual(self) -> bool:
-        return bool(self.ask.lines or self.ask.qr)
+        return bool(
+            self.ask.lines
+            or self.ask.qr
+            or getattr(self.ask, "browser_callback", None) is not None
+        )
 
     def compose(self):
+        cb_spec = getattr(self.ask, "browser_callback", None)
         if self.manual:
             if self.ask.title:
                 yield Label(visual_markup(self.ask.title), classes="await-title")
             if self.ask.qr is not None:
                 yield QrWidget(self.ask.qr)
             yield from self.manual_rows()
+            if cb_spec is not None:
+                yield Label(
+                    f"[$accent]●[/] [$dim]{visual_markup(tr('ask.callback.watching', default='Waiting for browser callback (auto-login) — or paste the final URL below'))}[/]",
+                    id="callback-watch-status",
+                    classes="await-keys",
+                )
             # no digit keys here: the field has the focus, so a digit is a digit
             keys = [tr("ask.copy_value")] if self.ask.actions else []
             if self.link() is not None:
@@ -972,7 +992,7 @@ class TextWidget(ManualStep, AskWidget):
             for index, row in enumerate([row for row in rows if row]):
                 yield Label(
                     f"[$dim]{visual_markup(row)}[/]",
-                    classes="await-keys" if index == 0 else "await-keys thin",
+                    classes="await-keys" if (index == 0 and cb_spec is None) else "await-keys thin",
                 )
         else:
             yield from self._header()
@@ -992,6 +1012,105 @@ class TextWidget(ManualStep, AskWidget):
         field = next(iter(self.query(Input)), None)
         if field is not None:
             field.focus()
+        cb_spec = getattr(self.ask, "browser_callback", None)
+        if cb_spec is not None:
+            self._start_callback_watcher(cb_spec)
+
+    def _set_callback_status(self, markup: str) -> None:
+        if not self.is_mounted:
+            return
+        labels = list(self.query("#callback-watch-status"))
+        if labels:
+            labels[0].update(markup)
+
+    def _start_callback_watcher(self, spec: Any) -> None:
+        from ..core.browser_callback import BrowserCallbackWatcher, is_desktop_session
+
+        factory = getattr(self, "_callback_watcher_factory", None)
+        is_headless = bool(getattr(self.app, "is_headless", False))
+        desktop = is_desktop_session()
+
+        if factory is None and (is_headless or not desktop):
+            if not desktop and not is_headless:
+                self._set_callback_status(
+                    f"[$dim]{visual_markup(tr('ask.callback.manual_only', default='Remote/headless session — open the link on another device and paste the callback URL below'))}[/]"
+                )
+            return
+
+        if not is_headless and desktop and getattr(spec, "auto_open", True):
+            url = str(getattr(spec, "authorize_url", "") or self.link() or "")
+            if url.startswith(("http://", "https://")):
+                opener = getattr(self.app, "open_url", None)
+                if callable(opener):
+                    try:
+                        opener(url)
+                    except Exception:
+                        pass
+
+        self._cb_stop.clear()
+
+        def _watch() -> None:
+            watcher = None
+            try:
+                watcher = factory(spec) if callable(factory) else BrowserCallbackWatcher(spec)
+                self._cb_watcher = watcher
+                while not self._cb_stop.is_set() and not self._answered:
+                    match = watcher.poll()
+                    if match is not None:
+                        def _finish(matched=match) -> None:
+                            if self._answered or self._cb_stop.is_set():
+                                return
+                            self._set_callback_status(
+                                f"[$ok]✓[/] {visual_markup(tr('ask.callback.captured', source=matched.source, default=f'Callback captured ({matched.source}), signing in...'))}"
+                            )
+                            self.answer(matched.url)
+
+                        try:
+                            self.app.call_from_thread(_finish)
+                        except Exception:
+                            pass
+                        return
+                    if getattr(watcher, "expired", False):
+                        def _timed_out() -> None:
+                            self._set_callback_status(
+                                f"[$warn]![/] [$dim]{visual_markup(tr('ask.callback.timeout', default='Auto-detection timed out — paste the callback URL below'))}[/]"
+                            )
+
+                        try:
+                            self.app.call_from_thread(_timed_out)
+                        except Exception:
+                            pass
+                        return
+                    self._cb_stop.wait(0.75)
+            except Exception:
+                pass
+            finally:
+                if watcher is not None:
+                    try:
+                        watcher.close()
+                    except Exception:
+                        pass
+                self._cb_watcher = None
+
+        thread = threading.Thread(target=_watch, name="unidl-callback-watch", daemon=True)
+        self._cb_thread = thread
+        thread.start()
+
+    def _stop_callback_watcher(self) -> None:
+        self._cb_stop.set()
+        watcher = self._cb_watcher
+        if watcher is not None:
+            try:
+                watcher.close()
+            except Exception:
+                pass
+
+    def answer(self, value: Any) -> None:
+        self._stop_callback_watcher()
+        super().answer(value)
+
+    def on_unmount(self) -> None:
+        self._stop_callback_watcher()
 
     def action_open_link(self) -> None:
         opener = getattr(self.screen, "open_manual_link", None)

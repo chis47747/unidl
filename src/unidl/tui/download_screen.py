@@ -1182,7 +1182,10 @@ class DownloadScreen(AskHost):
             try:
                 downloads = engine.save_dir(
                     self.controller.settings,
-                    getattr(self.controller.service, "ID", ""),
+                    str(
+                        getattr(self.controller.service, "_EXPORT_SOURCE_ID", "")
+                        or getattr(self.controller.service, "ID", "")
+                    ),
                     title=playback.title,
                 )
             except Exception:

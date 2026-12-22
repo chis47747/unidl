@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import http.client
 import re
 import socket
@@ -16,7 +17,7 @@ from typing import BinaryIO
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
 
-from ..core.diagnostics import current_recorder
+from ..core.diagnostics import current_recorder, should_trace_url
 from ..core.network import (
     _AIA_CACHE_LOCK,
     _AIA_INTERMEDIATE_CACHE,
@@ -431,13 +432,14 @@ class NativeHttpClient:
         crossed_origin = False
         for _ in range(max(0, max_redirects) + 1):
             recorder = current_recorder()
-            if recorder is not None:
+            trace = recorder is not None and should_trace_url(current_url)
+            if trace:
                 recorder.record_request(method, current_url, request_headers, current_body)
             started = time.monotonic()
             try:
                 response = self._request_once(method, current_url, request_headers, timeout, current_body, http2=http2)
             except Exception as exc:
-                if recorder is not None:
+                if recorder is not None and (trace or not isinstance(exc, NetworkStopped)):
                     recorder.record_response(
                         method,
                         current_url,
@@ -447,12 +449,31 @@ class NativeHttpClient:
                         error=exc,
                     )
                 raise
-            if recorder is not None:
+            if recorder is not None and (trace or response.status >= 400):
+                if response.status >= 400 and method != "HEAD":
+                    try:
+                        raw_err = response.read(65536)
+                    except NetworkStopped:
+                        raise
+                    except Exception:
+                        raw_err = b""
+                    if (
+                        raw_err
+                        and isinstance(response, HttpResponse)
+                        and (response.get_header("Content-Encoding") or "").strip().lower() == "gzip"
+                    ):
+                        try:
+                            raw_err = gzip.decompress(raw_err)
+                        except Exception:
+                            pass
+                    if raw_err:
+                        response._debug_body_preview = raw_err  # type: ignore[attr-defined]
                 recorder.record_response(
                     method,
                     current_url,
                     response,
                     request_body=current_body,
+                    streamed=response.status < 400,
                     elapsed=time.monotonic() - started,
                 )
             if response.status not in {301, 302, 303, 307, 308}:

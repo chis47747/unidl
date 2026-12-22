@@ -35,6 +35,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .vault import vault_service_id
+
 if TYPE_CHECKING:
     from .playback import DrmInfo
 
@@ -554,7 +556,7 @@ def _widevine_remote_keys(exchange: Exchange) -> list[str]:
                 lambda challenge: exchange.service.get_license(challenge, exchange.drm),
                 certificate=exchange.drm.service_certificate,
                 log=exchange.log,
-                service=getattr(exchange.service, "ID", ""),
+                service=vault_service_id(exchange.service),
                 required_kids=wanted,
             )
         return remotecdm.widevine_keys(
@@ -563,7 +565,7 @@ def _widevine_remote_keys(exchange: Exchange) -> list[str]:
             lambda challenge: exchange.service.get_license(challenge, exchange.drm),
             certificate=exchange.drm.service_certificate,
             log=exchange.log,
-            service=getattr(exchange.service, "ID", ""),
+            service=vault_service_id(exchange.service),
         )
 
     return _collect_widevine_keys(exchange, get_one)
@@ -652,7 +654,7 @@ def _widevine_challenge(exchange: Exchange) -> bytes:
 
         _maybe_fetch_keyxtractor_service_cert(exchange)
         with remotecdm.RemoteCdm(
-            exchange.remote, log=exchange.log, service=getattr(exchange.service, "ID", "")
+            exchange.remote, log=exchange.log, service=vault_service_id(exchange.service)
         ) as cdm:
             if getattr(exchange.remote, "is_keyxtractor", False) and exchange.drm.service_certificate:
                 cdm.set_service_certificate(exchange.drm.service_certificate)
@@ -949,7 +951,7 @@ def _playready_challenge(exchange: Exchange) -> bytes:
         from . import remotecdm
 
         with remotecdm.RemoteCdm(
-            exchange.remote, log=exchange.log, service=getattr(exchange.service, "ID", "")
+            exchange.remote, log=exchange.log, service=vault_service_id(exchange.service)
         ) as cdm:
             init_data = (
                 _playready_pssh_for_header(exchange.init_data, exchange.drm)
@@ -997,7 +999,7 @@ def _playready_remote_keys(exchange: Exchange) -> list[str]:
                 header,
                 lambda challenge: exchange.service.get_license_soap(challenge, exchange.drm),
                 log=exchange.log,
-                service=getattr(exchange.service, "ID", ""),
+                service=vault_service_id(exchange.service),
                 required_kids=playready.key_ids_from_header(header),
                 init_pssh=_playready_pssh_for_header(header, exchange.drm),
             )
@@ -1006,7 +1008,7 @@ def _playready_remote_keys(exchange: Exchange) -> list[str]:
             header,
             lambda challenge: exchange.service.get_license_soap(challenge, exchange.drm),
             log=exchange.log,
-            service=getattr(exchange.service, "ID", ""),
+            service=vault_service_id(exchange.service),
         )
 
     return _collect_playready_keys(exchange, get_one)
@@ -1265,6 +1267,15 @@ register_custom_remote(
     rank=46,
 )
 
+MP4_SAMPLE_ECB = "mp4_sample_ecb"
+
+register_custom_remote(
+    MP4_SAMPLE_ECB,
+    label="MP4 Sample ECB",
+    help_text="Generic MP4 per-sample AES-128-ECB decryption backed by cloud key derivation; zero local DRM logic.",
+    rank=47,
+)
+
 
 def init_data_for(drm: DrmInfo, system_id: str) -> str | None:
     """The init data the named system reads, whichever field that is."""
@@ -1283,6 +1294,7 @@ def set_init_data(drm: DrmInfo, system_id: str, value: str | None) -> None:
 __all__ = [
     "FAIRPLAY",
     "MONALISA",
+    "MP4_SAMPLE_ECB",
     "NAGRA",
     "PLAYREADY",
     "WIDEVINE",

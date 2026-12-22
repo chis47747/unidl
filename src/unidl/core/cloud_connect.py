@@ -9,10 +9,10 @@ from urllib.parse import urlparse
 
 import requests
 
-from .network import NetworkSession
+from .network import NetworkSession, request_with_aia_fallback
 from .remote_service_protocol import RemoteServiceDescriptor
 
-DEFAULT_CLOUD_SERVER_URL = "https://api.unidlapp.com"
+DEFAULT_CLOUD_SERVER_URL = "https://api.unidl.net"
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -98,8 +98,11 @@ def probe_cloud_server(
     session = NetworkSession()
     session.trust_env = False
     try:
-        response = session.get(
+        response = request_with_aia_fallback(
+            session,
+            "GET",
             f"{base}/v1/ping",
+            retry_delays=(0.2, 0.5),
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
@@ -110,6 +113,10 @@ def probe_cloud_server(
         )
     except requests.RequestException as exc:
         raise CloudConnectError("Could not reach server", state="offline") from exc
+    finally:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
 
     if 300 <= response.status_code < 400:
         raise CloudConnectError(

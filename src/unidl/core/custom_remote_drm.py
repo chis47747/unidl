@@ -22,7 +22,7 @@ import requests
 
 from .cdm import CdmError
 from .cloud_connect import CloudConnectError, normalize_cloud_server_url
-from .network import NetworkSession
+from .network import NetworkSession, request_with_aia_fallback
 
 URDP_PROTOCOL = "urdp/1"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -283,9 +283,12 @@ class CustomRemoteDrmClient:
     ) -> dict[str, Any]:
         url = f"{self.spec.base_url}{path}"
         try:
-            resp = self._session.request(
+            resp = request_with_aia_fallback(
+                self._session,
                 method,
                 url,
+                retry_delays=(0.2, 0.5),
+                pre_response_only=(method.upper() not in {"GET", "HEAD"}),
                 json=payload,
                 headers=self._headers(service_tag),
                 timeout=self.spec.timeout,
@@ -595,8 +598,45 @@ class StandardSampleMaterialDecryptor:
     def display_keys(self) -> list[str]:
         return list(self._display)
 
+    def mp4_sample_ecb_key(self, stream: Any) -> bytes | None:
+        """Resolve a 16-byte AES-128-ECB key for a direct/muxed MP4 stream."""
+        with self._lock:
+            if self._closed:
+                raise CdmError(f"{self._label} decryptor is closed")
+            candidates: list[str] = []
+            for attr in ("url", "original_url"):
+                val = str(getattr(stream, attr, "") or "").strip()
+                if val:
+                    candidates.append(val)
+            extra = getattr(stream, "extra", None)
+            if isinstance(extra, Mapping):
+                src = extra.get("_unidl_muxed_source")
+                if isinstance(src, Mapping):
+                    for k in ("url", "original_url"):
+                        val = str(src.get(k) or "").strip()
+                        if val:
+                            candidates.append(val)
+            for seg in getattr(stream, "segments", None) or ():
+                for attr in ("key_uri", "url"):
+                    val = str(getattr(seg, attr, "") or "").strip()
+                    if val:
+                        candidates.append(val)
+            for uri in candidates:
+                if uri in self._by_uri:
+                    return self._by_uri[uri][0]
+            stream_kid = clean_hex32(getattr(stream, "key_id", None))
+            if stream_kid and stream_kid in self._by_kid:
+                return self._by_kid[stream_kid][0]
+            if len(self._by_uri) == 1:
+                return next(iter(self._by_uri.values()))[0]
+            if len(self._by_kid) == 1:
+                return next(iter(self._by_kid.values()))[0]
+            return None
+
     def handles_stream(self, stream: Any, keys: Iterable[Any] = ()) -> bool:
         """Return True when *stream* should be decrypted via per-segment standard material postprocessing."""
+        if self.sample_postprocess_mode == "mp4_sample_ecb":
+            return self.mp4_sample_ecb_key(stream) is not None
         if self.sample_postprocess_mode not in {"sample_cbc_whole", "sample_material"}:
             return False
         for seg in getattr(stream, "segments", None) or ():
@@ -705,6 +745,7 @@ def build_decryptor_from_materials(
     display_keys: list[str] = []
     sample_rows: list[dict[str, Any]] = []
     has_sample_cbc_whole = False
+    has_mp4_sample_ecb = False
     has_uri_keyed_cbcs = False
     allow_local_vault = False
 
@@ -728,13 +769,17 @@ def build_decryptor_from_materials(
             sample_rows.append(row)
             if cipher == "sample_cbc_whole":
                 has_sample_cbc_whole = True
+            elif cipher == "mp4_sample_ecb":
+                has_mp4_sample_ecb = True
 
     cbcs_keys = list(dict.fromkeys(cbcs_keys))
     display_keys = list(dict.fromkeys(display_keys))
 
     decryptor: StandardSampleMaterialDecryptor | None = None
     if sample_rows:
-        if has_sample_cbc_whole:
+        if has_mp4_sample_ecb:
+            mode = "mp4_sample_ecb"
+        elif has_sample_cbc_whole:
             mode = "sample_cbc_whole"
         elif has_uri_keyed_cbcs:
             mode = "sample_material"

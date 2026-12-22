@@ -58,7 +58,7 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
             title = tr("remote_unidl.acct.bind_modal_title", default="Bind Discord Account")
             help_text = tr(
                 "remote_unidl.acct.bind_modal_help",
-                default="Your browser will open app.unidlapp.com to bind Discord and return automatically.",
+                default="Your browser will open app.unidl.net to bind Discord and return automatically.",
             )
         elif self._action == "claim":
             title = tr("remote_unidl.acct.claim_modal_title", default="Claim Trial API Key")

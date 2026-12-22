@@ -24,8 +24,12 @@ from .cloud_connect import (
 from .remote_service_protocol import validated_setting_specs
 
 DEFAULT_REMOTE_UNIDL_ENDPOINT = DEFAULT_CLOUD_SERVER_URL
-DEFAULT_REMOTE_UNIDL_SERVICES_ENDPOINT = "https://svc.unidlapp.com"
-DEFAULT_REMOTE_UNIDL_PORTAL = "https://app.unidlapp.com"
+DEFAULT_REMOTE_UNIDL_SERVICES_ENDPOINT = "https://svc.unidl.net"
+DEFAULT_REMOTE_UNIDL_PORTAL = "https://app.unidl.net"
+_LEGACY_OFFICIAL_ENDPOINTS: dict[str, str] = {
+    "https://api.unidlapp.com": DEFAULT_REMOTE_UNIDL_ENDPOINT,
+    "https://svc.unidlapp.com": DEFAULT_REMOTE_UNIDL_SERVICES_ENDPOINT,
+}
 REMOTE_UNIDL_VAULT_NAME = "remote_unidl"
 REMOTE_UNIDL_CDM_PREFIX = "unidl:"
 
@@ -160,9 +164,10 @@ def _quota_fields(account: Mapping[str, Any]) -> dict[str, int]:
 def _safe_https_endpoint(raw: object) -> str:
     text = str(raw or DEFAULT_REMOTE_UNIDL_ENDPOINT).strip()
     try:
-        return normalize_cloud_server_url(text, require_https=True)
+        normalized = normalize_cloud_server_url(text, require_https=True)
     except (ValueError, CloudConnectError):
         return ""
+    return _LEGACY_OFFICIAL_ENDPOINTS.get(normalized.lower(), normalized)
 
 
 def _parse_discovered_devices(raw_items: object) -> list[dict[str, Any]]:

@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.9.9] - 2026-12-22
+
+### Security and reliability
+
+- Improved certificate, proxy, redirect, vault, CDM, and key-verification handling.
+- Added safer browser callbacks and clearer diagnostics for remote operations.
+
+### Playback and downloads
+
+- Improved MP4 sample decryption, muxed media handling, JSON manifest parsing, and download progress.
+- Preserved track and metadata behavior across playback and export flows.
+
+### Interface and services
+
+- Improved Remote UniDL account screens, scheduling controls, and user-facing status messages.
+
 ## [2.9.8] - 2026-12-21
 
 ### Playback and metadata

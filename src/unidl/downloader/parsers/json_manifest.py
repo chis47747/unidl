@@ -1410,6 +1410,10 @@ def _extra(title_meta: dict[str, Any], item: dict[str, Any], *, dvr_sequence: di
         "audio_atmos",
         "video_layout",
         "muxed_audio",
+        "muxed_audio_codec",
+        "muxed_audio_channels",
+        "muxed_audio_bitrate",
+        "audio_language",
         "hls_instream_id",
         "hls_caption_source",
         "closed_caption_ids",
@@ -1423,6 +1427,14 @@ def _extra(title_meta: dict[str, Any], item: dict[str, Any], *, dvr_sequence: di
     ):
         if item.get(key) is not None:
             extra[key] = item[key]
+    if isinstance(item.get("headers"), dict) and item["headers"]:
+        cleaned_hdrs = {
+            str(hk): str(hv)
+            for hk, hv in item["headers"].items()
+            if str(hk or "").strip() and hv is not None
+        }
+        if cleaned_hdrs:
+            extra["_unidl_source_headers"] = cleaned_hdrs
     return extra
 
 

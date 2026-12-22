@@ -11,7 +11,7 @@ from ..downloader.key_probe import KeyProbe, Verdict, key_token, stream_token
 from ..downloader.postprocess import RawKey
 from .cdm import CdmError
 from .i18n import tr
-from .vault import playready_kid_alias, split_pair
+from .vault import playready_kid_alias, split_pair, vault_service_id
 
 
 @dataclass
@@ -195,7 +195,7 @@ def verify_selected_keys(engine, playback, tracks, settings, *, service=None, ca
             rejected = {pair[1]}
             local, remote, local_names, remote_names, *_ = engine.vault_targets(settings)
             candidates = engine.vaults.key_candidates(
-                pair[0], service.ID if service is not None else playback.title.service, use_local=local, use_remote=remote,
+                pair[0], vault_service_id(service, playback.title.service), use_local=local, use_remote=remote,
                 local_names=local_names, remote_names=remote_names,
                 skip_remote={source.name} if source.remote else set(),
             )

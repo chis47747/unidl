@@ -120,12 +120,40 @@ def service_names(service: str | None) -> tuple[str, ...]:
     raw = str(service or "").strip()
     if not raw:
         return ()
-    return tuple(dict.fromkeys((raw, *SERVICE_ID_ALIASES.get(raw.lower(), ()))))
+    canon = canonical_service(raw)
+    aliases = list(SERVICE_ID_ALIASES.get(canon.lower(), ()))
+    if canon and not canon.lower().startswith("remote_"):
+        aliases.append(f"remote_{canon.lower()}")
+    return tuple(dict.fromkeys((canon, raw, *aliases)))
 
 
 def canonical_service(service: str | None) -> str:
     raw = str(service or "").strip()
+    if raw.lower().startswith("remote_") and len(raw) > 7:
+        raw = raw[7:]
     return _LEGACY_SERVICE_IDS.get(raw.lower(), raw)
+
+
+def vault_service_id(service: object, fallback: str = "") -> str:
+    """Resolve the canonical platform ID for vault storage and remote CDM tagging.
+
+    Remote service proxies carry ``REMOTE_SERVICE_ID`` (e.g. ``"netflix"``) while
+    their registered ``ID`` is ``"remote_netflix"``. Local/remote vaults and
+    remote CDMs share the canonical platform namespace rather than splitting
+    keys into ``remote_*`` partitions.
+    """
+    if service is None:
+        raw = fallback
+    elif isinstance(service, str):
+        raw = service
+    else:
+        raw = str(
+            getattr(service, "REMOTE_SERVICE_ID", "")
+            or getattr(service, "_EXPORT_SOURCE_ID", "")
+            or getattr(service, "ID", "")
+            or fallback
+        )
+    return canonical_service(raw) or canonical_service(fallback)
 
 
 def hex_ids(value: object) -> list[str]:

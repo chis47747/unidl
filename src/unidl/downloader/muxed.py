@@ -126,7 +126,10 @@ def split_muxed_stream(stream: StreamInfo) -> list[StreamInfo]:
 def check_source(stream: StreamInfo) -> None:
     # A sample-encrypted source may carry different audio/video KIDs. Do not
     # pretend that the video-only decryptor guarantees a clear audio output.
-    if stream.encrypted and str(stream.encryption_scheme or "").upper().replace("_", "-") not in {"AES-128"}:
+    if stream.encrypted and str(stream.encryption_scheme or "").upper().replace("_", "-") not in {
+        "AES-128",
+        "MP4-SAMPLE-ECB",
+    }:
         raise ValueError(
             "Muxed A/V separation currently requires clear or HLS AES-128 VOD; sample-encrypted sources are not supported."
         )

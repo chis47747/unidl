@@ -47,7 +47,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from .drm import PLAYREADY, WIDEVINE, CdmError
-from .network import NetworkSession
+from .network import NetworkSession, request_with_aia_fallback
 from .redact import MASK, redact
 
 _HEX = re.compile(r"[^0-9a-fA-F]")
@@ -778,8 +778,14 @@ class RemoteCdm:
         response = None
         for _hop in range(3):
             try:
-                response = self.http.request(
-                    method, current_url, timeout=self.config.timeout, **req_kwargs
+                response = request_with_aia_fallback(
+                    self.http,
+                    method,
+                    current_url,
+                    retry_delays=(0.2, 0.5),
+                    pre_response_only=(is_keyxtractor or method.upper() not in {"GET", "HEAD"}),
+                    timeout=self.config.timeout,
+                    **req_kwargs,
                 )
             except requests.RequestException as exc:
                 if is_keyxtractor:

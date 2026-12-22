@@ -2798,6 +2798,41 @@ def _download_selected_stream(
             _log_line(args, f"Decrypted: {current_path}")
         elif (
             getattr(getattr(args, "hls_decryptor", None), "sample_postprocess_mode", "")
+            == "mp4_sample_ecb"
+            and (
+                not callable(getattr(args.hls_decryptor, "handles_stream", None))
+                or args.hls_decryptor.handles_stream(stream, keys)
+            )
+            and not args.no_decrypt
+        ):
+            from .mp4_sample_ecb import decrypt_mp4_sample_ecb_file
+
+            ecb_key = args.hls_decryptor.mp4_sample_ecb_key(stream)
+            if ecb_key is None:
+                raise RuntimeError("MP4-SAMPLE-ECB stream has no authorized 16-byte decryption key.")
+            previous_path = current_path
+            with status.spinning("Downloaded ✓", "Decrypting {spinner}"):
+                current_path = decrypt_mp4_sample_ecb_file(
+                    current_path,
+                    ecb_key,
+                    output_path=bounded_path(
+                        current_path.with_suffix(f".dec{current_path.suffix}"),
+                        max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT,
+                    ),
+                )
+            _cleanup_replaced_intermediate(previous_path, current_path, args, colors)
+            if current_path not in cleanup_paths:
+                cleanup_paths.append(current_path)
+            status.update("Downloaded ✓", "Decrypted ✓")
+            _log_line(args, f"Decrypted: {current_path}")
+        elif (
+            _normalized_scheme(getattr(stream, "encryption_scheme", None)) == "MP4_SAMPLE_ECB"
+            and getattr(stream, "encrypted", False)
+            and not args.no_decrypt
+        ):
+            raise RuntimeError("MP4-SAMPLE-ECB stream requires a decryption key from prepare_drm.")
+        elif (
+            getattr(getattr(args, "hls_decryptor", None), "sample_postprocess_mode", "")
             in {"sample_cbc_whole", "sample_material"}
             and (
                 not callable(getattr(args.hls_decryptor, "handles_stream", None))
@@ -3855,6 +3890,8 @@ def _stream_hls_crypto_can_decrypt(stream, hls_crypto: HlsCrypto | None) -> bool
 
 def _stream_needs_external_decryption(stream, hls_crypto: HlsCrypto | None) -> bool:
     if hls_crypto is not None and _normalized_scheme(hls_crypto.method) in {"FAIRPLAY", "CUSTOM_REMOTE_DRM"}:
+        return False
+    if _normalized_scheme(getattr(stream, "encryption_scheme", None)) == "MP4_SAMPLE_ECB":
         return False
     if not getattr(stream, "encrypted", False):
         return False

@@ -79,7 +79,7 @@ from .playback import Playback, inspectable_key_rows, normalize_live_record_limi
 from .redact import redact
 from .secureio import atomic_write_bytes, atomic_write_text, locked_path, private_directory, private_file, safe_filename
 from .settings import Settings, license_action, normalize_drop_video_pattern
-from .vault import KeyVault, normalize_hex, split_pair
+from .vault import KeyVault, normalize_hex, split_pair, vault_service_id
 
 LineSink = Callable[[str], None]
 FrameSink = Callable[[list[str]], None]
@@ -1975,7 +1975,7 @@ class Engine:
             tracking["backfill"] = False
         found = self.vaults.get_keys(
             kids,
-            service.ID,
+            vault_service_id(service, playback.title.service),
             use_local=use_local,
             use_remote=use_remote,
             local_names=read_local,
@@ -2125,7 +2125,11 @@ class Engine:
                 and getattr(sources.get(value), "backfill_local", True)
             }
             if remote_pairs and allow_local_vault:
-                self.vaults._backfill(service.ID, remote_pairs, local_names=write_local)
+                self.vaults._backfill(
+                    vault_service_id(service, playback.title.service),
+                    remote_pairs,
+                    local_names=write_local,
+                )
             # A lookup may copy inward, never outward. Remote write policy is
             # still only for freshly licensed keys, not a vault-to-vault sync.
             pairs = [value for value in pairs if sources.get(value) == "cdm"]
@@ -2157,7 +2161,7 @@ class Engine:
                     if m_kid and m_iv:
                         key_ivs[m_kid] = m_iv
         reports = self.vaults.add_pairs_report(
-            service.ID,
+            vault_service_id(service, playback.title.service),
             pairs,
             use_local=allow_local_vault,
             # None selects all targets; only () disables remote writes.
@@ -2265,7 +2269,7 @@ class Engine:
                 else None
             )
             stored = self.vaults.add_pairs(
-                service.ID,
+                vault_service_id(service, playback.title.service),
                 pairs,
                 use_local=True,
                 # Live rotation keys are acquired data, so writes follow the
@@ -2316,7 +2320,7 @@ class Engine:
             ):
                 cached = self.vaults.get_keys(
                     [wanted],
-                    service.ID,
+                    vault_service_id(service, playback.title.service),
                     use_local=use_local,
                     use_remote=use_remote,
                     local_names=read_local,
@@ -4016,6 +4020,24 @@ class Engine:
             return value.strip().casefold() not in {"", "0", "false", "no", "off"}
         return bool(value)
 
+    @staticmethod
+    def _output_service_id(playback: Playback, service=None) -> str:
+        """Resolve the per-service output folder namespace for delivery.
+
+        Remote services keep their registered ID (e.g. ``remote_ruutu``) so
+        finished media, attachments, NFOs, commands, and UI previews stay in
+        one folder instead of splitting between local and remote directories.
+        Synthetic portable-import fallbacks keep their recorded source ID.
+        """
+        if service is not None:
+            export_source = str(getattr(service, "_EXPORT_SOURCE_ID", "") or "").strip()
+            if export_source:
+                return export_source
+            service_id = str(getattr(service, "ID", "") or "").strip()
+            if service_id:
+                return service_id
+        return str(getattr(playback.title, "service", "") or "").strip()
+
     # --------------------------------------------------------------- download
     def save_dir(
         self,
@@ -4059,7 +4081,7 @@ class Engine:
         if not attachments:
             return ()
         target_dir = private_directory(
-            self.save_dir(settings, service, title=playback.title)
+            self.save_dir(settings, service or playback.title.service, title=playback.title)
             / f"{safe_filename(playback.save_name)}.attachments"
         )
         written: list[Path] = []
@@ -4453,7 +4475,7 @@ class Engine:
             save_name=playback.save_name,
             output_dir=self.save_dir(
                 settings,
-                playback.title.service,
+                self._output_service_id(playback, service),
                 title=playback.title,
             ),
             keys=tuple(playback.keys),
@@ -4666,7 +4688,7 @@ class Engine:
             save_dir=str(
                 self.save_dir(
                     settings,
-                    playback.title.service,
+                    self._output_service_id(playback, service),
                     title=playback.title,
                 )
             ),
@@ -5282,7 +5304,8 @@ class Engine:
         """
         run_started_at = time.monotonic()
         effective_source = source or str(getattr(self, "_transfer_source", "manual") or "manual")
-        where = self.save_dir(settings, playback.title.service, title=playback.title)
+        output_service = self._output_service_id(playback, service)
+        where = self.save_dir(settings, output_service, title=playback.title)
         from .disk_guard import DEFAULT_DISK_WARN_GB, inspect_disk_space
 
         read_warn = getattr(settings, "inherited", settings.get)
@@ -5532,7 +5555,7 @@ class Engine:
             )
 
             rec_status = "done" if download_result.ok else ("cancelled" if download_result.cancelled else "failed")
-            svc_id = str(getattr(playback.title, "service", "") or getattr(service, "ID", "") or "")
+            svc_id = output_service
             svc_name = str(getattr(service, "NAME", "") or svc_id)
             TransferHistoryStore(transfer_history_path(self.config.paths.home)).add_record(
                 TransferRecord(
@@ -5615,7 +5638,7 @@ class Engine:
                     hook_meta = build_hook_metadata(
                         status="ok" if download_result.ok else "failed",
                         exit_code=exit_code,
-                        service=playback.title.service,
+                        service=output_service,
                         title=playback.title,
                         save_name=playback.save_name,
                         output_dir=where,

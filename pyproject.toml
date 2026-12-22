@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "unidl"
-version = "2.9.8"
+version = "2.9.9"
 description = "Integrated TUI for browsing streaming services and downloading selected media."
 readme = "README.md"
 license = "MIT"
@@ -37,6 +37,8 @@ dependencies = [
     "httpx[http2,socks]>=0.27",
     # Browser-compatible HTTP transport for service APIs.
     "curl-cffi>=0.17",
+    # Native OkHttp/mobile TLS impersonation for mobile-API remote services.
+    "rnet>=2.4.2,<3",
     # The native download core performs AES/CENC operations directly.
     "cryptography>=42",
     "PyYAML>=6.0",

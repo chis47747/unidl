@@ -33,7 +33,7 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from .i18n import tr
-from .network import NetworkSession
+from .network import NetworkSession, request_with_aia_fallback, retry_transient_http_call
 from .redact import MASK, redact
 from .secureio import private_directory
 from .vault import (
@@ -177,11 +177,14 @@ class ApiVault:
     def get_keys(self, kids: Iterable[str], service: str | None = None) -> dict[str, str]:
         found: dict[str, str] = {}
         tag = (service or "").lower()
-        for kid in kids:
-            kid_hex = normalize_hex(kid)
-            if not kid_hex or kid_hex in found:
+        # Remote UniDL server resolves PlayReady endianness variants server-side,
+        # so sending only the canonical KID halves HTTP lookup traffic.
+        server_handles_variants = self.managed_by == "remote_unidl"
+        for kid_hex in dict.fromkeys(k for k in (normalize_hex(raw) for raw in kids) if k):
+            if kid_hex in found:
                 continue
-            for query_kid in _kid_variants(kid_hex):
+            candidates = (kid_hex,) if server_handles_variants else _kid_variants(kid_hex)
+            for query_kid in candidates:
                 data = self._call("get", f"{self.uri}/{tag}/{query_kid}")
                 key = normalize_hex(data.get("content_key"))
                 if key and not is_null_key(key):
@@ -193,6 +196,7 @@ class ApiVault:
         tag = (service or "").lower()
         key_ivs = meta.get("key_ivs") if isinstance(meta.get("key_ivs"), Mapping) else {}
         drm_scheme = str(meta.get("drm_scheme") or "").strip().lower()
+        source = str(meta.get("source") or "").strip().lower()
         added = 0
         for entry in pairs:
             parsed = split_pair(entry)
@@ -204,8 +208,10 @@ class ApiVault:
                 body["key_iv"] = str(key_ivs[kid])
             if drm_scheme:
                 body["drm_scheme"] = drm_scheme
+            if source:
+                body["source"] = source
             data = self._call("post", f"{self.uri}/{tag}/{kid}", json=body)
-            if data.get("added") or data.get("updated"):
+            if data.get("added") or data.get("updated") or data.get("staged") or data.get("promoted"):
                 added += 1
         return added
 
@@ -238,8 +244,15 @@ class ApiVault:
         }
 
     def _call(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
-        response = self.session.request(
-            method, url, timeout=self.timeout, allow_redirects=False, **kwargs
+        response = request_with_aia_fallback(
+            self.session,
+            method,
+            url,
+            retry_delays=(0.4, 0.8),
+            pre_response_only=(method.upper() not in {"GET", "HEAD"}),
+            timeout=self.timeout,
+            allow_redirects=False,
+            **kwargs,
         )
         if 300 <= response.status_code < 400:
             raise VaultError(
@@ -521,8 +534,12 @@ class HttpVault(_ServiceScopedVault):
     # -------------------------------------------------------------- plumbing
     def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.api_mode == "query":
-            response = self.session.get(
+            response = request_with_aia_fallback(
+                self.session,
+                "GET",
                 self.url,
+                retry_delays=(0.4, 0.8),
+                pre_response_only=True,
                 params={
                     **{k: v for k, v in params.items() if v is not None},
                     "username": self.username,
@@ -531,14 +548,16 @@ class HttpVault(_ServiceScopedVault):
                 timeout=self.timeout,
             )
         else:
-            response = self.session.post(
-                self.url,
-                json={
-                    "method": method,
-                    "params": {**params, "session_id": self.session_id},
-                    "token": self.password,
-                },
-                timeout=self.timeout,
+            body = {
+                "method": method,
+                "params": {**params, "session_id": self.session_id},
+                "token": self.password,
+            }
+            response = retry_transient_http_call(
+                self.session,
+                lambda: self.session.post(self.url, json=body, timeout=self.timeout),
+                retry_delays=(0.4, 0.8),
+                pre_response_only=True,
             )
         if response.status_code == 404:
             return {}  # nothing there is not an error
@@ -694,7 +713,12 @@ class DecryptLabsVault(_ServiceScopedVault):
             payload["kid"] = list(kids)
         if pssh:
             payload["pssh"] = list(pssh)
-        response = self.session.post(self.url, json=payload, timeout=self.timeout, allow_redirects=False)
+        response = retry_transient_http_call(
+            self.session,
+            lambda: self.session.post(self.url, json=payload, timeout=self.timeout, allow_redirects=False),
+            retry_delays=(0.4, 0.8),
+            pre_response_only=True,
+        )
         if 300 <= response.status_code < 400:
             raise VaultError(f"{self.name}: returned a redirect ({response.status_code})")
         if response.status_code == 404:

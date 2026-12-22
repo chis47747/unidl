@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .browser_callback import DEFAULT_CAPTURE_TIMEOUT, BrowserCallbackSpec
 from .partner import PartnerAuthorization, PartnerAuthorizationError
 from .qr import QrPresentation, add_activation_code
 
@@ -172,6 +173,7 @@ class TextAsk(ManualLines, Ask):
     password: bool = False
     lines: list[str | tuple[str, str]] = field(default_factory=list)
     qr: QrPresentation | None = None
+    browser_callback: BrowserCallbackSpec | None = None
 
 
 @dataclass
@@ -432,6 +434,7 @@ class FlowContext:
         lines: Sequence[str | tuple[str, str]] | None = None,
         scope: str = SCOPE_FLOW,
         qr: QrPresentation | None = None,
+        browser_callback: BrowserCallbackSpec | None = None,
     ) -> TextAsk:
         """Ask for one value, optionally after something has to be done elsewhere.
 
@@ -450,6 +453,63 @@ class FlowContext:
             qr=add_activation_code(qr, lines or []) if qr else None,
             lines=list(lines or []),
             scope=scope,
+            browser_callback=browser_callback,
+        )
+
+    def browser_callback(
+        self,
+        title: str,
+        *,
+        authorize_url: str,
+        redirect_uris: str | Sequence[str],
+        state: str = "",
+        required_params: Sequence[str] = ("code", "id_token", "access_token"),
+        lines: Sequence[str | tuple[str, str]] | None = None,
+        placeholder: str = "",
+        qr: QrPresentation | None = None,
+        auto_open: bool = True,
+        watch_browsers: bool = True,
+        watch_clipboard: bool = True,
+        timeout: float = DEFAULT_CAPTURE_TIMEOUT,
+        scope: str = SCOPE_FLOW,
+    ) -> TextAsk:
+        """Standardized browser-login ask with cross-platform auto-callback capture.
+
+        Opens ``authorize_url`` in the desktop browser (when available), watches
+        running browsers, history DBs, Firefox live sessions, and clipboard changes
+        for a matching redirect URL, and keeps the masked paste box immediately
+        usable as a fallback on every platform and over SSH.
+        """
+        redirects = (
+            (redirect_uris,)
+            if isinstance(redirect_uris, str)
+            else tuple(str(uri) for uri in redirect_uris if str(uri or "").strip())
+        )
+        spec = BrowserCallbackSpec(
+            authorize_url=authorize_url,
+            redirect_uris=redirects,
+            state=state,
+            required_params=tuple(required_params),
+            auto_open=auto_open,
+            watch_browsers=watch_browsers,
+            watch_clipboard=watch_clipboard,
+            timeout=timeout,
+        )
+        merged_lines: list[str | tuple[str, str]] = list(lines or [])
+        has_link = any(
+            isinstance(item, tuple) and len(item) == 2 and str(item[1]) == authorize_url
+            for item in merged_lines
+        )
+        if authorize_url and not has_link:
+            merged_lines.insert(0, ("Open", authorize_url))
+        return self.text(
+            title,
+            placeholder=placeholder or (f"{redirects[0]}?..." if redirects else ""),
+            password=True,
+            lines=merged_lines,
+            qr=qr,
+            scope=scope,
+            browser_callback=spec,
         )
 
     def form(
