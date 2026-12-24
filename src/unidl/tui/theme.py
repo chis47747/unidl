@@ -1497,12 +1497,46 @@ JobDetailsScreen {
 #job-modal-nav Button:disabled {
     color: $muted;
 }
+DownloadScreen.active-ask #ident-line,
+DownloadScreen.active-ask #service-ident-row {
+    height: 1;
+    padding: 0 2;
+}
+DownloadScreen.active-ask #service-ident-row #ident-line {
+    padding: 0;
+}
+DownloadScreen.active-ask #queue-summary-row {
+    height: 1;
+    padding: 0 2;
+}
+DownloadScreen.active-ask #delivery-head-row,
+DownloadScreen.active-ask #delivery-elapsed,
+DownloadScreen.active-ask #delivery-frame,
+DownloadScreen.active-ask #status-line {
+    display: none;
+}
 DownloadScreen.active-ask #queue-list {
-    max-height: 4;
+    max-height: 2;
+}
+.short DownloadScreen.active-ask #queue-list {
+    max-height: 1;
+}
+DownloadScreen.active-ask #body {
+    padding: 0 2 0 2;
 }
 DownloadScreen.active-ask MultiPickWidget .ask-hint {
     height: 1;
     padding: 0 1;
+}
+DownloadScreen.active-ask MultiPickWidget #multi-hint {
+    height: auto;
+    max-height: 2;
+    padding: 0 1;
+}
+DownloadScreen.active-ask .filter-box {
+    height: 1;
+    padding: 0 1;
+    margin: 0;
 }
 .short #job-modal {
     height: 90%;
@@ -1521,7 +1555,7 @@ DownloadScreen #ask-area {
    the picker use the flexible remainder and scroll internally on small windows. */
 DownloadScreen #ask-area.active-ask {
     height: 1fr;
-    min-height: 5;
+    min-height: 0;
     max-height: 100%;
 }
 
@@ -2418,6 +2452,83 @@ TextWidget {
 }
 #log-pane.delivery.collapsed .log-tail {
     display: none;
+}
+/* While a queued batch title is waiting for track selection, keep the normal
+   log drawer compact so the SelectionList never gets crushed or overlapped on
+   medium or short terminals; ^l still expands/collapses it normally. */
+DownloadScreen.active-ask #log-pane.delivery {
+    height: auto;
+    max-height: 5;
+    padding: 0 1;
+}
+DownloadScreen.active-ask #log-pane.delivery .log-tail,
+DownloadScreen.active-ask #log-pane.delivery RichLog {
+    height: auto;
+    max-height: 3;
+}
+.short DownloadScreen.active-ask #log-pane.delivery,
+.short FlowScreen.active-ask #log-pane {
+    height: auto;
+    max-height: 4;
+    padding: 0 1;
+}
+.short DownloadScreen.active-ask #log-pane.delivery .log-tail,
+.short DownloadScreen.active-ask #log-pane.delivery RichLog,
+.short FlowScreen.active-ask #log-pane .log-tail,
+.short FlowScreen.active-ask #log-pane RichLog {
+    height: auto;
+    max-height: 2;
+}
+DownloadScreen.active-ask #log-pane.delivery.tall,
+.short DownloadScreen.active-ask #log-pane.delivery.tall,
+.short FlowScreen.active-ask #log-pane.tall {
+    height: 1fr;
+    max-height: 100h;
+    padding: 1 1 0 1;
+}
+DownloadScreen.active-ask #log-pane.delivery.tall .log-tail,
+DownloadScreen.active-ask #log-pane.delivery.tall RichLog,
+.short DownloadScreen.active-ask #log-pane.delivery.tall .log-tail,
+.short DownloadScreen.active-ask #log-pane.delivery.tall RichLog,
+.short FlowScreen.active-ask #log-pane.tall .log-tail,
+.short FlowScreen.active-ask #log-pane.tall RichLog {
+    height: 1fr;
+    max-height: 100h;
+}
+DownloadScreen.active-ask #log-pane.delivery.collapsed,
+.short DownloadScreen.active-ask #log-pane.delivery.collapsed,
+.short FlowScreen.active-ask #log-pane.collapsed {
+    height: 2;
+    max-height: 2;
+    padding: 0 1;
+}
+DownloadScreen.active-ask #log-pane.delivery.collapsed .log-tail,
+.short DownloadScreen.active-ask #log-pane.delivery.collapsed .log-tail,
+.short FlowScreen.active-ask #log-pane.collapsed .log-tail {
+    display: none;
+}
+.short FlowScreen.active-ask #ident-line,
+.short FlowScreen.active-ask #service-ident-row {
+    height: 1;
+    padding: 0 2;
+}
+.short FlowScreen.active-ask #service-ident-row #ident-line {
+    padding: 0;
+}
+.short FlowScreen.active-ask #status-line {
+    display: none;
+}
+.short FlowScreen.active-ask MultiPickWidget .ask-hint {
+    height: 1;
+    padding: 0 1;
+}
+.short FlowScreen.active-ask MultiPickWidget #multi-hint {
+    height: auto;
+    max-height: 2;
+    padding: 0 1;
+}
+.short FlowScreen.active-ask .filter-box {
+    margin: 0;
 }
 #log-header {
     height: 1;
@@ -3450,13 +3561,13 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     color: $muted;
     text-wrap: wrap;
 }
-#remote-unidl-gate-actions {
+.remote-unidl-gate-buttons {
     width: 100%;
     height: 1;
     margin: 1 0 0 0;
     scrollbar-size-horizontal: 0;
 }
-#remote-unidl-gate-actions Button {
+.remote-unidl-gate-buttons Button {
     width: auto;
     min-width: 6;
     height: 1;
@@ -3467,13 +3578,13 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
     background: $highlight;
     color: $fg2;
 }
-#remote-unidl-gate-actions Button.-primary {
+.remote-unidl-gate-buttons Button.-primary {
     background: $accent;
     color: $base;
     text-style: bold;
 }
-#remote-unidl-gate-actions Button.-primary:focus,
-#remote-unidl-gate-actions Button.-primary:hover {
+.remote-unidl-gate-buttons Button.-primary:focus,
+.remote-unidl-gate-buttons Button.-primary:hover {
     background: $accent;
     color: $base;
     text-style: bold underline;
@@ -3913,10 +4024,10 @@ SettingsGroupScreen #body, ServicesManagerScreen #body {
 }
 .short #remote-unidl-gate-advanced,
 .short #remote-unidl-gate-help, .short #remote-unidl-gate-title,
-.short #remote-unidl-gate-endpoint, .short #remote-unidl-gate-actions {
+.short #remote-unidl-gate-endpoint, .short .remote-unidl-gate-buttons {
     margin: 0;
 }
-.short #remote-unidl-gate-actions Button {
+.short .remote-unidl-gate-buttons Button {
     padding: 0 1;
     min-width: 6;
 }
@@ -4425,7 +4536,7 @@ JumpToBottom:hover {
 .rtl #proxy-manager-actions,
 .rtl #schedule-manager-actions,
 .rtl #remote-unidl-actions,
-.rtl #remote-unidl-gate-actions {
+.rtl .remote-unidl-gate-buttons {
     align: right middle;
 }
 .rtl #modal-card Input,

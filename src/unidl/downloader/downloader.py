@@ -2512,9 +2512,28 @@ def _cached_part_is_complete(path: Path, size: int, segment: SegmentInfo | None 
     return True
 
 
+_NON_BBTS_MEDIA_SUFFIXES = (
+    ".ts",
+    ".m2ts",
+    ".mts",
+    ".m4s",
+    ".mp4",
+    ".m4v",
+    ".m4a",
+    ".aac",
+    ".vtt",
+    ".srt",
+)
+
+
 def _segment_uses_bbts(segment: SegmentInfo) -> bool:
+    path = urlparse(segment.url).path.lower()
+    if path.endswith(".bbts"):
+        return True
+    if path.endswith(_NON_BBTS_MEDIA_SUFFIXES):
+        return False
     scheme = (segment.encryption_scheme or "").upper().replace("-", "_")
-    return scheme == "BBTS" or urlparse(segment.url).path.lower().endswith(".bbts")
+    return scheme == "BBTS"
 
 
 _MP4_TOP_LEVEL_BOXES = {
@@ -3283,7 +3302,18 @@ def _download_part(
     if _is_declared_hls_gap_segment(segment):
         return _write_empty_part(out, progress_bytes=progress_bytes, part_id=str(out))
     if _can_stream_part(segment, hls_crypto):
-        return _stream_part_to_file(segment, out, headers=headers, retries=retries, limiter=limiter, request_timeout=request_timeout, prefer_curl=prefer_curl, progress_bytes=progress_bytes, host_limiter=host_limiter, claimed=claimed)
+        return _stream_part_to_file(
+            segment,
+            out,
+            headers=headers,
+            retries=retries,
+            limiter=limiter,
+            request_timeout=request_timeout,
+            prefer_curl=prefer_curl,
+            progress_bytes=progress_bytes,
+            host_limiter=host_limiter,
+            claimed=claimed,
+        )
     try:
         data = _fetch_bytes(segment, headers=headers, retries=retries, limiter=limiter, hls_crypto=hls_crypto, request_timeout=request_timeout, prefer_curl=prefer_curl, host_limiter=host_limiter)
     except DownloadError as exc:
@@ -3384,10 +3414,10 @@ def _stream_part_to_file(
                 permit = None
             raise
 
+    # A query-only response from one CDN says nothing about the next URL.
     plain_query_fallback = False
     partial_seeded = 0
-    # The query-range compatibility fallback has its own attempt; a rejected
-    # validator gets at most one additional full restart after the normal retries.
+    # Reserve a separate attempt for this segment's plain GET.
     attempt_count = max(1, retries) + int(segment.allow_range_status_200)
     restart_after_version_change = False
     for attempt in range(attempt_count + 1):
@@ -3480,6 +3510,15 @@ def _stream_part_to_file(
                         url=segment.url,
                     )
                 if received_size > expected_range_size:
+                    offset = segment.byte_range[0]
+                    if offset and received_size >= offset + expected_range_size:
+                        # A full object and a padded query slice are indistinguishable.
+                        # Never cache a speculative prefix for a nonzero window.
+                        raise DownloadError(
+                            f"Ambiguous query range for segment {_segment_label(segment)}: "
+                            f"got {received_size} bytes, expected {expected_range_size}.",
+                            url=segment.url,
+                        )
                     with tmp_out.open("r+b") as file:
                         file.truncate(expected_range_size)
                 size = expected_range_size
@@ -3505,8 +3544,6 @@ def _stream_part_to_file(
             return total_size
         except (HTTPError, URLError, TimeoutError, OSError, http.client.HTTPException, HttpClientError, DownloadError) as exc:
             last_error = exc
-            if permit:
-                permit.failure(_is_adaptive_retryable_error(exc), error=exc)
             abort_expired_vod_transfer(exc)
             invalid_query_bbts = (
                 segment.allow_range_status_200
@@ -3515,11 +3552,29 @@ def _stream_part_to_file(
                 and tmp_out.exists()
                 and not bbts_part_is_complete(tmp_out)
             )
+            try:
+                tmp_size = tmp_out.stat().st_size if tmp_out.exists() else 0
+            except OSError:
+                tmp_size = 0
+            truncated_query_range = (
+                segment.allow_range_status_200
+                and not plain_query_fallback
+                and existing_size == 0
+                and expected_range_size is not None
+                and 0 < tmp_size < expected_range_size
+                and isinstance(exc, DownloadError)
+                and "incomplete segment" in _error_text(exc).lower()
+            )
             if (
                 segment.allow_range_status_200
                 and not plain_query_fallback
-                and (_is_range_not_satisfiable_error(exc) or invalid_query_bbts)
+                and (
+                    _is_query_range_fallback_error(exc, truncated_range_response=truncated_query_range)
+                    or invalid_query_bbts
+                )
             ):
+                if permit:
+                    permit.failure(False, error=exc)
                 plain_query_fallback = True
                 if progress_bytes:
                     progress_bytes.discard_part(part_id)
@@ -3528,6 +3583,8 @@ def _stream_part_to_file(
                 except OSError:
                     pass
                 continue
+            if permit:
+                permit.failure(_is_adaptive_retryable_error(exc), error=exc)
             if (
                 existing_size > 0
                 and (_is_range_not_honored_error(exc) or _is_range_not_satisfiable_error(exc))
@@ -3676,6 +3733,26 @@ def _is_range_not_honored_error(exc: BaseException | None) -> bool:
         return False
     text = _error_text(exc).lower()
     return "range request was not honored" in text or "range was not honored" in text
+
+
+def _is_query_range_fallback_error(
+    exc: BaseException | None,
+    *,
+    truncated_range_response: bool = False,
+) -> bool:
+    if exc is None:
+        return False
+    if truncated_range_response or _is_range_not_satisfiable_error(exc) or _is_range_not_honored_error(exc):
+        return True
+    text = _error_text(exc).lower()
+    return any(
+        token in text
+        for token in (
+            "content-range does not match",
+            "invalid or missing content-range",
+            "content-length disagrees with content-range",
+        )
+    )
 
 
 def _segment_request_headers(segment: SegmentInfo, base_headers: dict[str, str], resume_offset: int = 0) -> dict[str, str]:

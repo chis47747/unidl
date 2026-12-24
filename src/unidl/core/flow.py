@@ -471,6 +471,7 @@ class FlowContext:
         watch_browsers: bool = True,
         watch_clipboard: bool = True,
         timeout: float = DEFAULT_CAPTURE_TIMEOUT,
+        extra_poll: Callable[[], str | None] | None = None,
         scope: str = SCOPE_FLOW,
     ) -> TextAsk:
         """Standardized browser-login ask with cross-platform auto-callback capture.
@@ -494,6 +495,7 @@ class FlowContext:
             watch_browsers=watch_browsers,
             watch_clipboard=watch_clipboard,
             timeout=timeout,
+            extra_poll=extra_poll,
         )
         merged_lines: list[str | tuple[str, str]] = list(lines or [])
         has_link = any(

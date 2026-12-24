@@ -4809,7 +4809,8 @@ class _LivePipeMuxSession:
         self._ensure_live_pipe_finalize_output(temp_hevc_path, "ffmpeg produced an empty HEVC elementary stream")
         args = [
             mkvmerge,
-            "-q",
+            "--ui-language",
+            "en_US",
             "-o",
             str(temp_mkv_path),
             "--default-duration",
@@ -4825,12 +4826,32 @@ class _LivePipeMuxSession:
         self._run_live_pipe_finalize_process(args, timeout=timeout, stage=stage)
 
     def _run_live_pipe_finalize_process(self, args: list[str], timeout: int, stage: str) -> None:
+        from .postprocess import (
+            _combine_process_output,
+            _is_mkvmerge_executable,
+            _mkvmerge_output_path,
+            _snapshot_file_signature,
+            mkvmerge_warning_exit_is_safe,
+        )
+
+        previous_signature = (
+            _snapshot_file_signature(_mkvmerge_output_path(args))
+            if args and _is_mkvmerge_executable(args[0])
+            else None
+        )
         try:
             result = managed_run(args, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"{stage} timed out") from exc
         if result.returncode != 0:
-            detail = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+            detail = _combine_process_output(result.stdout, result.stderr).strip()
+            if mkvmerge_warning_exit_is_safe(
+                args,
+                result.returncode,
+                detail,
+                previous_signature=previous_signature,
+            ):
+                return
             message = f"{stage} exited with status {result.returncode}"
             if detail:
                 message += f": {detail}"
@@ -11121,7 +11142,18 @@ def _apply_detected_stream_key_ids(
     stream.encrypted = True
     if not stream.encryption_scheme:
         stream.encryption_scheme = "CENC" if not _stream_uses_webm_container(stream) else "ENC"
-    for segment in getattr(stream, "segments", []) or []:
+    segments = getattr(stream, "segments", []) or []
+    has_per_segment_bbts = (
+        (stream.encryption_scheme or "").upper() == "BBTS"
+        and any(
+            (segment.encryption_scheme or "").upper() == "BBTS"
+            or urlparse(getattr(segment, "url", "")).path.lower().endswith(".bbts")
+            for segment in segments
+        )
+    )
+    for segment in segments:
+        if has_per_segment_bbts and not segment.encrypted and not segment.encryption_scheme:
+            continue
         segment.encrypted = True
         if preserve_segment_kids or not replace:
             segment.key_id = segment.key_id or existing[0]

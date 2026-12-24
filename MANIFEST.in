@@ -3,6 +3,7 @@
 include LICENSE README.md README.zh-CN.md CHANGELOG.md pyproject.toml requirements.txt requirements-dev.txt
 include src/unidl/unidl.yaml
 recursive-include docs *.md *.yaml
+include assets/unidl-logo.svg
 recursive-include rust *.toml *.rs *.lock
 include rust/unidl_crypto/.cargo/config.toml
 prune rust/unidl_crypto/target

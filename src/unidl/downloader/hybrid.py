@@ -102,13 +102,33 @@ def _tools(*, need_hdr10plus: bool = False) -> dict[str, str]:
 
 
 def _run(argv: list[str], label: str) -> str:
+    from .postprocess import (
+        _combine_process_output,
+        _is_mkvmerge_executable,
+        _mkvmerge_output_path,
+        _snapshot_file_signature,
+        mkvmerge_warning_exit_is_safe,
+    )
+
     runtime = current_download_runtime()
     if runtime:
         runtime.checkpoint()
+    previous_signature = (
+        _snapshot_file_signature(_mkvmerge_output_path(argv))
+        if argv and _is_mkvmerge_executable(argv[0])
+        else None
+    )
     result = managed_run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
     if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[-800:]
-        raise RuntimeError(f"{label} failed: {detail or result.returncode}")
+        combined = _combine_process_output(result.stdout, result.stderr)
+        if not mkvmerge_warning_exit_is_safe(
+            argv,
+            result.returncode,
+            combined,
+            previous_signature=previous_signature,
+        ):
+            detail = combined.strip()[-800:]
+            raise RuntimeError(f"{label} failed: {detail or result.returncode}")
     if runtime:
         runtime.checkpoint()
     return result.stdout
@@ -362,7 +382,19 @@ def _hybrid_one(
         _ensure(rpu)
         _run([tools["dovi_tool"], "inject-rpu", "-i", str(hdr_hevc), "--rpu-in", str(rpu), "-o", str(injected)], "DV RPU injection")
         _ensure(injected)
-        _run([tools["mkvmerge"], "-o", str(output), "--default-duration", f"0:{float(fps):.6f}fps", str(injected)], "hybrid video remux")
+        _run(
+            [
+                tools["mkvmerge"],
+                "--ui-language",
+                "en_US",
+                "-o",
+                str(output),
+                "--default-duration",
+                f"0:{float(fps):.6f}fps",
+                str(injected),
+            ],
+            "hybrid video remux",
+        )
         _ensure(output)
         result = copy(hdr)
         result.path = output
@@ -482,6 +514,8 @@ def generate_dv_from_hdr10p(
         _run(
             [
                 tools["mkvmerge"],
+                "--ui-language",
+                "en_US",
                 "-o",
                 str(output),
                 "--default-duration",

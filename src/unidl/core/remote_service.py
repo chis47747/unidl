@@ -250,17 +250,68 @@ def verify_remote_service_access(
     return None
 
 
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
 def _token_digest(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def _safe_remote_token_dirname(service_id: str, remote_service_id: str = "") -> str:
+    """Return the canonical cross-platform folder name under ``paths.tokens`` (``remote_<service>``)."""
+    raw = str(service_id or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_-]+", "_", raw).strip("._-")
+    if not slug:
+        fallback = re.sub(
+            r"[^a-z0-9_-]+", "_", str(remote_service_id or "").strip().lower()
+        ).strip("._-")
+        slug = f"remote_{fallback or 'service'}"
+    elif not slug.startswith("remote_"):
+        slug = f"remote_{slug}"
+    if slug.split(".", 1)[0] in _WINDOWS_RESERVED_STEMS:
+        slug = f"remote_{slug}"
+    return slug[:96]
+
+
+def _safe_token_profile_dirname(profile: str) -> str:
+    """Return a cross-platform, case-collision-safe folder name for a non-default profile."""
+    raw = str(profile or "").strip()
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).strip("._ ")[:32]
+    stem = cleaned.lower().split(".", 1)[0] if cleaned else ""
+    needs_hash = (
+        not cleaned
+        or stem in _WINDOWS_RESERVED_STEMS
+        or cleaned != raw
+        or cleaned.lower() != raw
+    )
+    if not cleaned or stem in _WINDOWS_RESERVED_STEMS:
+        cleaned = f"profile_{cleaned}" if cleaned else "profile"
+    if needs_hash:
+        return f"{cleaned[:24]}~{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    return cleaned
 
 
 def _ursp_token_filename(key: str) -> str:
     """Keep readable legacy names; never lose information by truncation or substitution."""
     key = str(key or "").strip()
-    stem = re.sub(r"[^a-zA-Z0-9._-]", "_", key)[:64].strip(".")
+    stem = re.sub(r"[^a-zA-Z0-9._-]", "_", key)[:64].strip(". ")
     if not stem:
         raise UrspSandboxError("storage_op token key is invalid")
-    if stem != key or stem.lower().endswith(".json.json"):
+    base_stem = stem[:-5] if stem.lower().endswith(".json") else stem
+    if (
+        stem != key
+        or stem.lower().endswith(".json.json")
+        or base_stem.lower().split(".", 1)[0] in _WINDOWS_RESERVED_STEMS
+    ):
         return f"{stem[:32]}~{_token_digest(key)}.json"
     return stem if stem.lower().endswith(".json") else f"{stem}.json"
 
@@ -367,6 +418,36 @@ def _migrate_ursp_token_dir(legacy_dir: Path, target_dir: Path) -> None:
             pass
 
 
+def _migrate_orphaned_official_ursp_dirs(ursp_root: Path, svc_slug: str, target_dir: Path) -> None:
+    """Adopt official service sessions stranded under older domain/key ``_ursp/<slug>_<hash>`` dirs.
+
+    Newest JSON mtime is migrated first so the most recent session always keeps the canonical
+    filename while any older conflicting copy is safely archived as ``.bak`` (and cleaned up on
+    logout without resurrection).
+    """
+    pattern = re.compile(rf"^{re.escape(svc_slug)}_[0-9a-f]{{8}}$")
+    candidates: list[tuple[float, Path]] = []
+    try:
+        entries = list(ursp_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir() or not pattern.fullmatch(entry.name):
+            continue
+        newest = 0.0
+        try:
+            for item in entry.iterdir():
+                if item.is_symlink() or not item.is_file() or not item.name.lower().endswith(".json"):
+                    continue
+                newest = max(newest, item.stat().st_mtime)
+        except OSError:
+            continue
+        candidates.append((newest, entry))
+    candidates.sort(key=lambda pair: (-pair[0], pair[1].name))
+    for _mtime, legacy_dir in candidates:
+        _migrate_ursp_token_dir(legacy_dir, target_dir)
+
+
 def _ursp_headers(token: str) -> dict[str, str]:
     client_ver = current_client_version()
     headers = {
@@ -398,7 +479,7 @@ def fetch_server_services(
 ) -> tuple[str, list[RemoteServiceDescriptor]]:
     """Fetch ``GET {endpoint}/v1/services`` from any URSP v1 server."""
     base = _check_server_url(server.endpoint, allow_http=server.allow_http)
-    http = session or NetworkSession()
+    http = NetworkSession() if session is None else session
     if session is None:
         http.trust_env = False
     try:
@@ -416,6 +497,10 @@ def fetch_server_services(
             f"Could not reach remote service server {server.name}: {exc}",
             code="offline",
         ) from exc
+    finally:
+        # Non-streaming requests have already read the response body.
+        if session is None:
+            http.close()
 
     if 300 <= resp.status_code < 400:
         raise UrspProtocolError(
@@ -1687,25 +1772,59 @@ class RemoteServiceProxy(Service):
         return self.COOKIE_SERVICE_ID or self.SETTINGS_ID or self.ID
 
     def _token_store_for_ursp(self) -> TokenStore:
-        """Never mix remote sessions with native credentials, even for official services."""
+        """Store remote sessions under ``<paths.tokens>/remote_<service>/`` on all platforms.
+
+        Default-profile sessions live directly in ``<paths.tokens>/<self.ID>/`` (for example,
+        ``<paths.tokens>/remote_nowtv/``), beside native folders (``<paths.tokens>/nowtv/``)
+        without ever mixing remote credentials with local sessions. Named profiles stay isolated
+        under ``<paths.tokens>/<self.ID>/profiles/<profile>/``.
+
+        Legacy ``<paths.tokens>/_ursp/<slug>_<hash>/`` and ``<paths.tokens>/_ursp/<hash>/``
+        directories are migrated automatically once and pruned when empty.
+        """
         server = self.REMOTE_SERVER_SPEC
         assert server is not None
-        source = server.effective_cache_key if server.is_official else server.state_id(self.REMOTE_SERVICE_ID)
-        identity = (source, self.REMOTE_SERVICE_ID, self.ctx.cookie_profile() or "")
-        legacy_scope = hashlib.sha256("\0".join(identity).encode()).hexdigest()[:32]
-        svc_slug = (
-            re.sub(r"[^a-z0-9_-]+", "_", (self.REMOTE_SERVICE_ID or self.ID).lower()).strip("_")[:32]
-            or "service"
+        profile = str(self.ctx.cookie_profile() or "").strip()
+        remote_dir_name = _safe_remote_token_dirname(self.ID, self.REMOTE_SERVICE_ID)
+        profile_dir_name = _safe_token_profile_dirname(profile) if profile else ""
+        scope_key = (
+            f"{remote_dir_name}/profiles/{profile_dir_name}" if profile_dir_name else remote_dir_name
         )
-        readable_scope = f"{svc_slug}_{legacy_scope[:8]}"
-        if self._token_store_override is None or self._token_scope != readable_scope:
-            ursp_root = self.ctx.config.paths.tokens / "_ursp"
-            target_dir = ursp_root / readable_scope
-            legacy_dir = ursp_root / legacy_scope
+        if self._token_store_override is None or self._token_scope != scope_key:
+            tokens_root = self.ctx.config.paths.tokens
+            target_dir = (
+                tokens_root / remote_dir_name / "profiles" / profile_dir_name
+                if profile_dir_name
+                else tokens_root / remote_dir_name
+            )
+            ursp_root = tokens_root / "_ursp"
+            source = (
+                server.effective_cache_key
+                if server.is_official
+                else server.state_id(self.REMOTE_SERVICE_ID)
+            )
+            identity = (source, self.REMOTE_SERVICE_ID, profile)
+            legacy_scope = hashlib.sha256("\0".join(identity).encode()).hexdigest()[:32]
+            svc_slug = (
+                re.sub(r"[^a-z0-9_-]+", "_", (self.REMOTE_SERVICE_ID or self.ID).lower()).strip("_")[:32]
+                or "service"
+            )
+            legacy_dirs = (
+                ursp_root / f"{svc_slug}_{legacy_scope[:8]}",
+                ursp_root / legacy_scope,
+            )
             with _TOKEN_LOCK:
-                _migrate_ursp_token_dir(legacy_dir, target_dir)
+                for legacy_dir in legacy_dirs:
+                    _migrate_ursp_token_dir(legacy_dir, target_dir)
+                if server.is_official and not profile and ursp_root.is_dir() and not ursp_root.is_symlink():
+                    _migrate_orphaned_official_ursp_dirs(ursp_root, svc_slug, target_dir)
+                if ursp_root.is_dir() and not ursp_root.is_symlink():
+                    try:
+                        ursp_root.rmdir()
+                    except OSError:
+                        pass
                 self._token_store_override = TokenStore(target_dir)
-                self._token_scope = readable_scope
+                self._token_scope = scope_key
         return self._token_store_override
 
     def auth_status(self) -> AuthStatus:
@@ -1819,10 +1938,8 @@ class RemoteServiceProxy(Service):
         self._playback_variants.clear()
         self._flow_running = True
         finished = False
-        ctx.log(
-            f"Remote service ({self.REMOTE_SOURCE_NAME} · {self.REMOTE_VERSION}) — "
-            "provider network runs locally"
-        )
+        label = f"Remote {self.NAME} service" if self.NAME else "Remote service"
+        ctx.log(f"{label} · {self.REMOTE_VERSION}")
         try:
             env = client.start_action(
                 action=action,
@@ -2061,25 +2178,21 @@ class RemoteServiceProxy(Service):
         raw_lines = self._parse_ask_lines(ask_doc)
         qr = self._parse_ask_qr(ask_doc)
         base_interval = self._bounded_poll_number(ask_doc.get("interval_seconds"), 3.0, 0.5, 300.0)
-        raw_timeout = ask_doc.get("timeout_seconds") or ask_doc.get("expires_in")
-        poll_timeout = (
-            max(base_interval + 10.0, self._bounded_poll_number(raw_timeout, 900.0, 0.0, 1800.0))
-            if raw_timeout
-            else max(900.0, base_interval + 10.0)
-        )
-        initial_key = self._poll_presentation_key(ask_doc)
 
+        def _timeout(doc: Mapping[str, Any]) -> float:
+            raw = doc.get("timeout_seconds")
+            if raw is None:
+                raw = doc.get("expires_in")
+            return self._bounded_poll_number(raw, 900.0, 0.0, 1800.0)
+
+        initial_key = self._poll_presentation_key(ask_doc)
         cur_step_id = step_id
-        current_interval = base_interval
-        next_poll_at = 0.0
         first = True
 
         def _poll_step() -> Any:
-            nonlocal cur_step_id, current_interval, next_poll_at, first
+            nonlocal cur_step_id, first
             if first:
                 first = False
-                return None
-            if current_interval > base_interval and time.monotonic() + 0.05 < next_poll_at:
                 return None
             try:
                 next_env = client.step(
@@ -2112,26 +2225,28 @@ class RemoteServiceProxy(Service):
                     for line in next_env.get("notices") or ():
                         ctx.log(str(line))
                     cur_step_id = str(next_env.get("step_id") or "")
-                    current_interval = self._bounded_poll_number(
-                        next_ask.get("interval_seconds"), base_interval, 0.5, 300.0
+                    # Keep the card mounted, but honor both faster and slower ticks.
+                    card.interval = self._bounded_poll_number(
+                        next_ask.get("interval_seconds"), card.interval, 0.5, 300.0
                     )
-                    next_poll_at = (
-                        time.monotonic() + current_interval if current_interval > base_interval else 0.0
-                    )
+                    # Repeated offers for the same code must not extend its lifetime.
+                    card.timeout = min(card.timeout, time.monotonic() - started + _timeout(next_ask))
                     return None
             return ("env", next_env)
 
+        started = time.monotonic()
+        card = ctx.wait_for(
+            title,
+            raw_lines,
+            poll=_poll_step,
+            interval=base_interval,
+            timeout=_timeout(ask_doc),
+            hint=hint,
+            qr=qr,
+            scope=scope,
+        )
         try:
-            outcome = yield ctx.wait_for(
-                title,
-                raw_lines,
-                poll=_poll_step,
-                interval=base_interval,
-                timeout=poll_timeout,
-                hint=hint,
-                qr=qr,
-                scope=scope,
-            )
+            outcome = yield card
         except Back:
             return client.step(step_id=cur_step_id, event="back", data={})
 

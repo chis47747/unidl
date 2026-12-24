@@ -752,7 +752,7 @@ class RemoteAccountClient:
                 payload={"all_sessions": bool(all_sessions)},
             )
         except RemoteAccountError as exc:
-            if not exc.expired:
+            if all_sessions or not exc.expired:
                 raise
 
 

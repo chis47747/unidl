@@ -891,8 +891,9 @@ class DownloadScreen(AskHost):
         # for hidden widgets. Progress text is cheap and must repaint even when
         # the number of rows stays the same but the percentage changes.
         was_visible = panel.display
-        panel.display = True
-        panel.update(body, layout=layout or not was_visible)
+        want_visible = getattr(self, "_current_ask", None) is None
+        panel.display = want_visible
+        panel.update(body, layout=layout or (want_visible and not was_visible))
 
     def _sync_pause_clock(self) -> None:
         """Freeze the elapsed clock while a transfer or batch is paused."""
@@ -921,6 +922,11 @@ class DownloadScreen(AskHost):
         if not found:
             return
         widget = found.first(Static)
+        if getattr(self, "_current_ask", None) is not None:
+            if widget.display:
+                widget.display = False
+            self._shown_elapsed = ""
+            return
         started_at = getattr(self, "_download_started_at", None)
         if started_at is None:
             if widget.display:
@@ -1309,6 +1315,29 @@ class DownloadScreen(AskHost):
         self._sync_terminal_progress()
         self.refresh_keys()
 
+    def _on_ask_state_changed(self) -> None:
+        self._sync_active_ask_chrome()
+
+    def _sync_active_ask_chrome(self) -> None:
+        """Yield stale delivery header, elapsed clock, and progress frame to an active prompt."""
+        asking = getattr(self, "_current_ask", None) is not None
+        head_row = self.query("#delivery-head-row")
+        if head_row:
+            head_row.first().display = not asking
+        if asking:
+            elapsed = self.query("#delivery-elapsed")
+            if elapsed:
+                elapsed.first().display = False
+            self._shown_elapsed = ""
+            frame = self.query("#delivery-frame")
+            if frame:
+                frame.first().display = False
+            return
+        self._render_elapsed()
+        frame = self.query("#delivery-frame")
+        if frame and self._frame_rows > 0:
+            frame.first().display = True
+
     def _sync_delivery_context_visibility(self) -> None:
         """An active ask owns the space, including after resize/probe refreshes."""
         asking = self._current_ask is not None
@@ -1329,6 +1358,7 @@ class DownloadScreen(AskHost):
             found = self.query(selector)
             if found:
                 found.first().display = wanted and not asking
+        self._sync_active_ask_chrome()
         self._refresh_done_actions()
 
     def _render_done_header(self) -> tuple[list[Any], int, int] | None:

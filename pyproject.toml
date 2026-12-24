@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "unidl"
-version = "2.9.9"
+version = "3.0.0"
 description = "Integrated TUI for browsing streaming services and downloading selected media."
 readme = "README.md"
 license = "MIT"
@@ -96,10 +96,13 @@ include = [
     "unidl.services.tvnz", "unidl.services.u", "unidl.services.vrtmax", "unidl.services.zdf",
 ]
 
+[tool.setuptools.data-files]
+"share/unidl/assets" = ["assets/unidl-logo.svg"]
+
 [tool.setuptools.package-data]
 "*" = ["README.md"]
 "unidl" = ["locales/*.json", "unidl.yaml"]
-"unidl.services.channel5" = ["*.p12"]
+"unidl.services.channel5" = ["cassie.p12"]
 
 [tool.ruff]
 line-length = 120

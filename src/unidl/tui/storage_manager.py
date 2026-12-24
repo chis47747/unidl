@@ -10,6 +10,7 @@ state paths can be opened without turning inspection into a path migration.
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -177,6 +178,12 @@ _ADVANCED_ROWS = (
     StorageRow("temp", "Temporary files", "advanced", "Segment and resume scratch space."),
     StorageRow("logs", "Logs", "advanced", "Debug and session logs."),
     StorageRow("tokens", "Account sessions", "advanced", "Tokens, device identities and login sessions."),
+    StorageRow(
+        "remote_tokens",
+        "Remote service tokens",
+        "advanced",
+        "Remote service login tokens and device sessions stored under remote_<service> folders.",
+    ),
     StorageRow("cookies", "Browser cookies", "advanced", "Service-scoped browser cookie files."),
     StorageRow("helpers", "External helpers", "advanced", "Machine-local helper modules, binaries and assets."),
     StorageRow("cdm", "Local CDMs", "advanced", "Widevine, PlayReady and other DRM device files."),
@@ -685,6 +692,8 @@ class StorageManagerScreen(Screen[None]):
                 tr("storage.disk.scanning", default="Scanning…"),
                 tr("storage.disk.action", default="Enter to clean"),
             )
+        if row.key == "remote_tokens":
+            return f"{self._advanced_path(row)}{os.sep}remote_<service>", tr("storage.read_only")
         return str(self._advanced_path(row)), tr("storage.read_only")
 
     def _active_temp_paths(self) -> list[Path]:
@@ -697,6 +706,8 @@ class StorageManagerScreen(Screen[None]):
     def _advanced_path(self, row: StorageRow) -> Path:
         if row.key == "services":
             return service_catalog.source_root()
+        if row.key == "remote_tokens":
+            return Path(self.app.config.paths.tokens).expanduser().absolute()
         return Path(getattr(self.app.config.paths, row.key)).expanduser().absolute()
 
     def _open_advanced(self, row: StorageRow) -> None:

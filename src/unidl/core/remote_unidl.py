@@ -1001,8 +1001,8 @@ def upsert_key_profile(
             if target.id == cfg.active_key_id:
                 cfg.vault_auto_submit = now_write
         elif not now_write:
+            # Losing a permission is not consent to re-enable a previous opt-out.
             target.auto_submit = False
-            target.auto_submit_explicit = False
             if target.id == cfg.active_key_id:
                 cfg.vault_auto_submit = False
         elif not had_write and not target.auto_submit_explicit:

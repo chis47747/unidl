@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 _PUBLIC_INPUTS = (
     "src/unidl", "docs", "pyproject.toml", "MANIFEST.in", "LICENSE", "_release_build.py", "setup.py",
+    "assets/unidl-logo.svg",
     "README.md", "README.zh-CN.md", "CHANGELOG.md", "requirements.txt",
     "requirements-dev.txt",
     "rust/unidl_crypto/.cargo/config.toml", "rust/unidl_crypto/Cargo.toml",
@@ -39,6 +40,9 @@ def _forbidden(path: PurePosixPath) -> bool:
         or name in {"conftest.py", "test.py", "tests.py"}
         or name.startswith(("test_", ".env")) or name.endswith("_test.py")
         or path.suffix.lower() in _PRIVATE_EXTENSIONS
+        or (path.suffix.lower() == ".p12" and path.as_posix() not in {
+            "src/unidl/services/channel5/cassie.p12", "unidl/services/channel5/cassie.p12",
+        })
     )
 
 
@@ -49,7 +53,12 @@ def _audit_artifact(path: Path, allowed: set[str]) -> None:
         for name in files:
             parts = PurePosixPath(name).parts
             metadata = bool(parts and parts[0].endswith(".dist-info"))
-            if _forbidden(PurePosixPath(name)) or (not metadata and f"src/{name}" not in allowed):
+            source = f"src/{name}"
+            if parts and parts[0].endswith(".data") and parts[1:] == (
+                "data", "share", "unidl", "assets", "unidl-logo.svg",
+            ):
+                source = "assets/unidl-logo.svg"
+            if _forbidden(PurePosixPath(name)) or (not metadata and source not in allowed):
                 raise ValueError(f"unexpected input in wheel: {name}")
         return
     with tarfile.open(path, "r:gz") as archive:

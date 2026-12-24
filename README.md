@@ -3,7 +3,7 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 <p align="center">
-  <img src="assets/unidl-logo.svg" alt="UniDL" width="420">
+  <img src="https://raw.githubusercontent.com/chis47747/unidl/main/assets/unidl-logo.svg" alt="UniDL" width="420">
 </p>
 
 <p align="center">

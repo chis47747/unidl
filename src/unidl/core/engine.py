@@ -1250,7 +1250,17 @@ class Engine:
                 continue
             stream.encrypted = True
             stream.encryption_scheme = stream.encryption_scheme or "CENC"
+            has_per_segment_bbts = (
+                (stream.encryption_scheme or "").upper() == "BBTS"
+                and any(
+                    (segment.encryption_scheme or "").upper() == "BBTS"
+                    or urlsplit(segment.url).path.lower().endswith(".bbts")
+                    for segment in stream.segments
+                )
+            )
             for segment in stream.segments:
+                if has_per_segment_bbts and not segment.encrypted and not segment.encryption_scheme:
+                    continue
                 segment.encrypted = True
                 segment.encryption_scheme = segment.encryption_scheme or stream.encryption_scheme
 

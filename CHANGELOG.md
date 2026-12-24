@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.0.0] - 2026-12-24
+
+### Remote services and accounts
+
+- Stored remote service login sessions in cross-platform `tokens/remote_<service>/` directories with automatic migration from legacy `_ursp` folders and read-only path visibility in Storage Manager.
+- Guarded Remote UniDL account refreshes, key management, password and two-factor actions, and sign-out flows against stale background responses, while keeping valid local sessions intact when global sign-out fails.
+- Wrapped Remote UniDL gate buttons cleanly across two rows, closed temporary HTTP probe sessions promptly, tightened device-code polling intervals and timeouts, and allowed per-request diagnostic trace opt-out.
+
+### Browser sign-in and callbacks
+
+- Added optional in-app polling hooks and improved custom URL-scheme matching for automatic browser callback capture.
+
+### Playback and downloads
+
+- Improved per-segment BBTS detection so unencrypted segments in mixed manifests stay untouched, and tightened query-range validation and plain-GET fallback handling.
+- Standardized `mkvmerge` CLI output to English and accepted non-fatal warning exits when muxing finishes cleanly with a valid non-empty output file, recording warning summaries in diagnostics.
+
+### Interface and packaging
+
+- Freed vertical space for queued batch track pickers by hiding stale delivery headers, elapsed timers, and progress frames during active prompts, and compacted the log drawer on small terminals.
+- Updated interface translations, pointed `README.md` project artwork to the public repository, and enforced exact asset packaging rules for the bundled logo and Channel 5 certificate.
+
 ## [2.9.9] - 2026-12-22
 
 ### Security and reliability

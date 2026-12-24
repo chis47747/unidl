@@ -11,8 +11,9 @@ import tempfile
 import zlib
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .cenc_fragment import (
     MMAP_DECRYPT_THRESHOLD,
@@ -38,6 +39,61 @@ from .utils import (
 
 DecryptEventCallback = Callable[[str], None]
 _DEFAULT_DECRYPT_CENC_FRAGMENT = decrypt_cenc_fragment
+
+
+@dataclass(frozen=True, slots=True)
+class _MkvmergeWarningPolicy:
+    """The output created by a mkvmerge invocation whose warnings are safe.
+
+    mkvmerge uses exit status 1 for warnings and status 2 for errors.  Keep
+    this policy in a context variable so the common external-tool runner can
+    accept a completed warning run without changing its call signature.  The
+    latter matters for the small test doubles and service hooks that wrap the
+    runner.
+    """
+
+    output: Path
+    previous_signature: tuple[int, int] | None
+    quiet: bool = False
+
+
+_MKVMERGE_WARNING_POLICY: ContextVar[_MkvmergeWarningPolicy | None] = ContextVar(
+    "unidl_mkvmerge_warning_policy", default=None
+)
+_MKVMERGE_ERROR_PREFIXES = (
+    "error:", "错误:", "错误：", "錯誤:", "錯誤：", "エラー:", "エラー：",
+    "fehler:", "erreur:", "ошибка:", "오류:", "errore:", "erro:", "błąd:",
+)
+_MKVMERGE_WARNING_PREFIXES = (
+    "warning:", "警告:", "警告：", "warnung:", "avertissement:", "advertencia:",
+    "предупреждение:", "경고:", "avviso:", "aviso:", "ostrzeżenie:",
+)
+_MKVMERGE_COMPLETION_PREFIXES = (
+    "multiplexing took ", "混流耗时", "混流耗時", "多重化にかかった時間",
+    "das multiplexen dauerte", "le multiplexage a pris", "el multiplexado tardó",
+    "мультиплексирование заняло", "멀티플렉싱",
+)
+_MKVMERGE_FATAL_WARNING_MARKERS = (
+    "will be skipped",
+    "was skipped",
+    "skipping track",
+    "cannot be appended",
+    "could not be appended",
+    "truncated",
+    "corrupt",
+    "aborted",
+    "aborting",
+    "out of memory",
+    "no space left",
+    "disk full",
+    "i/o error",
+    "write error",
+    "read error",
+    "将被跳过",
+    "已损坏",
+    "截断",
+)
+_EBML_HEADER_MAGIC = b"\x1a\x45\xdf\xa3"
 
 
 class _MP4MetadataBuffer:
@@ -1064,7 +1120,7 @@ def mux_files(
             executable = shutil.which("mkvmerge")
             if not executable:
                 raise RuntimeError("mkvmerge not found.")
-            args = [executable, "--output", str(output)]
+            args = [executable, "--ui-language", "en_US", "--output", str(output)]
             if chapter_path is not None:
                 args.extend(["--chapters", str(chapter_path)])
             audio_layout, chosen_audio, _mapped = (
@@ -1303,10 +1359,20 @@ def _mux_mp4box(inputs, output, chapters, default_audio, default_subtitle) -> Pa
 
 def _run_mkvmerge_mux(args: list[str]) -> None:
     # A syntactically valid tag can still be rejected by this mkvmerge
-    # version's IANA registry (e.g. an unknown variant/script). Only recover
-    # from its explicit language-validation error, not a media/mux failure.
+    # version's IANA registry (e.g. an unknown variant/script). The common
+    # runner also accepts mkvmerge's status-1 warning when muxing actually
+    # completed and produced a non-empty output; genuine errors reach this
+    # retry loop.
     command = list(args)
+    output = _mkvmerge_output_path(command)
+    quiet = _mkvmerge_is_quiet(command)
     for _attempt in range(command.count("--language") + 1):
+        policy = (
+            _MkvmergeWarningPolicy(output, _snapshot_file_signature(output), quiet=quiet)
+            if output is not None
+            else None
+        )
+        policy_token = _MKVMERGE_WARNING_POLICY.set(policy)
         try:
             _run_external(command, "muxing")
             return
@@ -1327,6 +1393,157 @@ def _run_mkvmerge_mux(args: list[str]) -> None:
                     changed = True
             if not changed:
                 raise
+        finally:
+            _MKVMERGE_WARNING_POLICY.reset(policy_token)
+
+
+def _is_mkvmerge_executable(executable: str) -> bool:
+    return PureWindowsPath(str(executable)).name.lower().removesuffix(".exe") == "mkvmerge"
+
+
+def _mkvmerge_output_path(args: list[str]) -> Path | None:
+    for index, option in enumerate(args):
+        if option in {"--output", "-o"} and index + 1 < len(args):
+            value = args[index + 1]
+            if value:
+                return Path(value)
+        elif option.startswith("--output="):
+            value = option.split("=", 1)[1]
+            if value:
+                return Path(value)
+        elif option.startswith("-o="):
+            value = option.split("=", 1)[1]
+            if value:
+                return Path(value)
+    return None
+
+
+def _mkvmerge_is_quiet(args: list[str]) -> bool:
+    return any(option in {"-q", "--quiet"} for option in args)
+
+
+def _snapshot_file_signature(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _combine_process_output(stdout: bytes | str | None, stderr: bytes | str | None) -> str:
+    parts: list[str] = []
+    for stream in (stderr, stdout):
+        if not stream:
+            continue
+        decoded = (
+            stream.decode("utf-8", errors="replace")
+            if isinstance(stream, (bytes, bytearray))
+            else str(stream)
+        )
+        if decoded.strip():
+            parts.append(decoded)
+    return "\n".join(parts)
+
+
+def _is_ebml_header(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) == _EBML_HEADER_MAGIC
+    except OSError:
+        return False
+
+
+def _sanitize_mkvmerge_warning(line: str) -> str:
+    return re.sub(r"'[^']*'", "'<path>'", line).strip()[:220]
+
+
+def _record_mkvmerge_warnings(warning_lines: list[str]) -> None:
+    from ..core.diagnostics import current_recorder
+
+    recorder = current_recorder()
+    if recorder is None or not warning_lines:
+        return
+    sanitized = [_sanitize_mkvmerge_warning(line) for line in warning_lines[:5]]
+    summary = " | ".join(sanitized)
+    recorder.record_event(
+        "mux.warning",
+        tool="mkvmerge",
+        warning_count=len(warning_lines),
+        warnings=sanitized,
+        mirror_text=f"mkvmerge completed with {len(warning_lines)} warning(s): {summary}",
+    )
+
+
+def _mkvmerge_warning_lines_if_safe(text: str, *, quiet: bool = False) -> list[str] | None:
+    """Return non-fatal mkvmerge warning lines when a status-1 run completed cleanly.
+
+    Check line prefixes rather than arbitrary substrings so movie/file names
+    like ``Trial and Error`` or ``Mission Failed`` cannot cause false failures,
+    and require mkvmerge's completion line (unless ``-q``/``--quiet`` was used)
+    so a process killed mid-mux with exit status 1 is never treated as success.
+    """
+    lines = [
+        line.strip()
+        for line in re.split(r"[\r\n]+", text or "")
+        if line.strip()
+    ]
+    if not lines:
+        return None
+    warning_lines: list[str] = []
+    completed = quiet
+    for line in lines:
+        lowered = line.casefold()
+        if lowered.startswith(_MKVMERGE_ERROR_PREFIXES):
+            return None
+        if lowered.startswith(_MKVMERGE_WARNING_PREFIXES):
+            warning_lines.append(line)
+        if not completed and lowered.startswith(_MKVMERGE_COMPLETION_PREFIXES):
+            completed = True
+    if not warning_lines or not completed:
+        return None
+    for line in warning_lines:
+        _, _, body = line.partition(":")
+        # Strip single-quoted filenames/track names before inspecting warning text.
+        scrubbed = re.sub(r"'[^']*'", " ", body).casefold()
+        if any(marker in scrubbed for marker in _MKVMERGE_FATAL_WARNING_MARKERS):
+            return None
+    return warning_lines
+
+
+def _mkvmerge_warning_is_nonfatal(text: str, *, quiet: bool = False) -> bool:
+    return _mkvmerge_warning_lines_if_safe(text, quiet=quiet) is not None
+
+
+def mkvmerge_warning_exit_is_safe(
+    args: list[str],
+    returncode: int,
+    text: str,
+    *,
+    output: Path | None = None,
+    previous_signature: tuple[int, int] | None = None,
+    quiet: bool | None = None,
+) -> bool:
+    """Return whether a mkvmerge exit-1 result represents a completed, safe mux."""
+    if returncode != 1 or not args or not _is_mkvmerge_executable(args[0]):
+        return False
+    target = output if output is not None else _mkvmerge_output_path(args)
+    if target is None:
+        return False
+    is_quiet = _mkvmerge_is_quiet(args) if quiet is None else quiet
+    warnings = _mkvmerge_warning_lines_if_safe(text, quiet=is_quiet)
+    if not warnings:
+        return False
+    signature = _snapshot_file_signature(target)
+    if signature is None or signature[1] <= 0:
+        return False
+    if previous_signature is not None and signature == previous_signature:
+        return False
+    if is_quiet and not _is_ebml_header(target):
+        return False
+    _record_mkvmerge_warnings(warnings)
+    return True
 
 
 def _probe_mux_tracks(item: MuxInput, muxer: str, executable: str) -> list[dict]:
@@ -2886,10 +3103,19 @@ def _run_ffmpeg_progress(
 def _run_external(args: list[str], action: str, *, reject_demux_errors: bool = False, cwd=None) -> None:
     with mux_tool_step(args[0], action):
         result = managed_run(args, capture_output=True, **({"cwd": cwd} if cwd is not None else {}))
-        raw = result.stderr or result.stdout
-        text = raw.decode("utf-8", errors="replace") if raw else ""
+        text = _combine_process_output(result.stdout, result.stderr)
         fatal_demux = reject_demux_errors and "error during demuxing" in text.casefold()
         if result.returncode == 0 and not fatal_demux:
+            return
+        warning_policy = _MKVMERGE_WARNING_POLICY.get()
+        if warning_policy is not None and mkvmerge_warning_exit_is_safe(
+            args,
+            result.returncode,
+            text,
+            output=warning_policy.output,
+            previous_signature=warning_policy.previous_signature,
+            quiet=warning_policy.quiet,
+        ):
             return
         details = _command_details(text)
         suffix = f": {details}" if details else ""

@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,7 +25,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from ...downloader.http_client import HttpClientError, redirect_headers, same_origin
-from ..diagnostics import current_recorder, should_trace_url
+from ..diagnostics import activate, current_recorder, should_trace_url
 from ..network import (
     NetworkSession,
     _build_base_ssl_context,
@@ -996,6 +996,7 @@ class ProviderTransport:
         use_cookies = _setting_bool(effect.get("use_cookies"), False)
         cookie_profile = str(effect.get("cookie_profile") or "").strip()
         follow_redirects = _setting_bool(effect.get("follow_redirects"), True)
+        debug_trace = _setting_bool(effect.get("debug_trace"), True)
         timeout = max(1.0, min(60.0, float(effect.get("timeout") or 30.0)))
         cleanup_remaining = current_cleanup_remaining()
         if cleanup_remaining is not None:
@@ -1037,8 +1038,9 @@ class ProviderTransport:
             else None
         )
 
+        trace_ctx = nullcontext() if debug_trace else activate(None)
         try:
-            with self._provider_response(
+            with trace_ctx, self._provider_response(
                 method, raw_url, headers=req_headers, params=req_params, body=raw_body or None,
                 timeout=timeout, use_cookies=use_cookies, cookie_profile=cookie_profile,
                 max_hops=5 if follow_redirects else 0, extra_ssl_ctx=extra_ssl_ctx,

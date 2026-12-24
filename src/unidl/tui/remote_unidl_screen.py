@@ -463,6 +463,7 @@ class RemoteUniDLScreen(Screen[None]):
         self._manage_account = False
         self._account_snapshot: RemoteAccountSnapshot | None = None
         self._account_loading = False
+        self._account_request_generation = 0
         self._account_error = ""
 
     def _cfg(self) -> RemoteUniDLConfig:
@@ -546,7 +547,17 @@ class RemoteUniDLScreen(Screen[None]):
                         id="remote-unidl-gate-endpoint-input",
                     )
             yield Static("", id="remote-unidl-gate-status")
-            with HorizontalScroll(id="remote-unidl-gate-actions"):
+            with HorizontalScroll(id="remote-unidl-gate-actions", classes="remote-unidl-gate-buttons"):
+                yield Button(tr("remote_unidl.tab.keys"), id="remote-unidl-saved")
+                yield Button(
+                    tr("remote_unidl.gate.activate"),
+                    id="remote-unidl-activate",
+                )
+                yield Button(
+                    tr("remote_unidl.keys.custom_endpoint_btn"),
+                    id="remote-unidl-gate-adv-btn",
+                )
+            with HorizontalScroll(id="remote-unidl-portal-actions", classes="remote-unidl-gate-buttons"):
                 yield Button(
                     tr(
                         "remote_unidl.gate.signin_discord",
@@ -556,18 +567,9 @@ class RemoteUniDLScreen(Screen[None]):
                     id="remote-unidl-gate-signin",
                 )
                 yield Button(
-                    tr("remote_unidl.gate.activate"),
-                    id="remote-unidl-activate",
-                )
-                yield Button(
                     tr("remote_unidl.tab.account", default="Account"),
                     id="remote-unidl-gate-account",
                 )
-                yield Button(
-                    tr("remote_unidl.keys.custom_endpoint_btn"),
-                    id="remote-unidl-gate-adv-btn",
-                )
-                yield Button(tr("remote_unidl.tab.keys"), id="remote-unidl-saved")
                 yield Button(tr("remote_unidl.portal"), id="remote-unidl-gate-portal")
                 yield Button(
                     phrase("Back"),
@@ -920,7 +922,7 @@ class RemoteUniDLScreen(Screen[None]):
         else:
             self._set_gate_status(f"[$bad]{visual_markup(message)}[/]")
 
-    @work(exclusive=True, description="Verify Remote UniDL account")
+    @work(exclusive=True, group="remote-api-probe", description="Verify Remote UniDL account")
     async def _verify(
         self, generation: int, endpoint: str, token: str, label: str,
         key_id: str | None, reconnect: bool,
@@ -2590,10 +2592,16 @@ class RemoteUniDLScreen(Screen[None]):
         return True
 
     # --------------------------------------------------------- Official Account API flows
-    def _account_client(self) -> RemoteAccountClient:
-        stored = self._stored_account()
-        portal = stored.portal_url if stored and stored.portal_url else DEFAULT_REMOTE_UNIDL_PORTAL
-        return RemoteAccountClient(portal)
+    def _account_is_current(self, stored: StoredAccountSession) -> bool:
+        current = self._stored_account()
+        return bool(
+            current and current.account_token == stored.account_token
+            and current.portal_url == stored.portal_url
+        )
+
+    def _invalidate_account_refresh(self) -> None:
+        self._account_request_generation += 1
+        self._account_loading = False
 
     def _ensure_account_loaded(self) -> None:
         if self._stored_account() is not None and self._account_snapshot is None and not self._account_loading:
@@ -2641,6 +2649,7 @@ class RemoteUniDLScreen(Screen[None]):
         except OSError as exc:
             self.notify(str(exc), severity="error", timeout=6)
             return
+        self._invalidate_account_refresh()
         self._account_snapshot = result.account
         self._account_error = ""
         self.notify(
@@ -2677,55 +2686,53 @@ class RemoteUniDLScreen(Screen[None]):
         self._tab = "account"
         self._sync_view()
 
-    @work(exclusive=True, description="Fetch official Remote UniDL account")
+    @work(exclusive=True, group="portal-refresh", description="Fetch official Remote UniDL account")
     async def _refresh_portal_account(self, *, force: bool = False) -> None:
         stored = self._stored_account()
         if stored is None:
+            self._invalidate_account_refresh()
             self._account_snapshot = None
             return
         if self._account_loading and not force:
             return
+        self._account_request_generation += 1
+        generation = self._account_request_generation
         self._account_loading = True
         self._account_error = ""
-        if self.is_mounted and not self._gate_visible() and self._tab == "account":
-            self._rebuild_unlocked()
-        client = self._account_client()
+        error = None
         try:
+            if self.is_mounted and not self._gate_visible() and self._tab == "account":
+                self._rebuild_unlocked()
+            client = RemoteAccountClient(stored.portal_url)
             snap = await asyncio.to_thread(client.get_me, stored.account_token)
         except RemoteAccountError as exc:
-            self._account_loading = False
-            if self.is_mounted:
-                self._handle_account_error(exc)
-            return
+            error = exc
         except Exception:
-            self._account_loading = False
-            if self.is_mounted:
-                self._handle_account_error(
-                    RemoteAccountError(tr("remote_unidl.state.unavailable"))
-                )
+            error = RemoteAccountError(tr("remote_unidl.state.unavailable"))
+        finally:
+            if generation == self._account_request_generation:
+                self._account_loading = False
+
+        if generation != self._account_request_generation or not self.is_mounted:
             return
-        self._account_loading = False
-        # The account can be changed while the request is in flight. Never let
-        # a late response for the old bearer token overwrite the new account's
-        # snapshot or persist old metadata back to its cache file.
-        current = self._stored_account()
-        if current is None or current.account_token != stored.account_token:
+        # Check failures as well: a late 401 must not sign out a newer account.
+        if not self._account_is_current(stored):
             self._account_snapshot = None
             self._account_error = ""
-            if self.is_mounted and not self._gate_visible():
-                self._rebuild_unlocked()
-                self._sync_action_bar_and_keybar()
+        elif error is not None:
+            self._handle_account_error(error)
             return
-        self._account_snapshot = snap
-        try:
-            self._account_store().save(
-                stored.account_token,
-                portal_url=snap.portal_url or stored.portal_url,
-                snapshot=snap,
-            )
-        except OSError:
-            pass
-        if self.is_mounted and not self._gate_visible():
+        else:
+            self._account_snapshot = snap
+            try:
+                self._account_store().save(
+                    stored.account_token,
+                    portal_url=snap.portal_url or stored.portal_url,
+                    snapshot=snap,
+                )
+            except OSError:
+                pass
+        if not self._gate_visible() and self._tab == "account":
             self._rebuild_unlocked()
             self._sync_action_bar_and_keybar()
 
@@ -2743,17 +2750,22 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             api_key, snap = await asyncio.to_thread(
                 client.claim_trial_key, stored.account_token, label="tui-trial"
             )
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             if exc.code == "turnstile_required":
                 self._open_browser_auth("claim")
                 return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
         self.notify(
             tr("remote_unidl.acct.trial_claimed_notify", default="Trial API key claimed! Activating..."),
@@ -2789,14 +2801,19 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             api_key, key_item, snap = await asyncio.to_thread(
                 client.create_key, stored.account_token, label=label
             )
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
         if self.is_mounted and not self._gate_visible():
             self._rebuild_unlocked()
@@ -2821,7 +2838,7 @@ class RemoteUniDLScreen(Screen[None]):
             return
 
         def on_reveal_done(should_activate: bool | None) -> None:
-            if should_activate:
+            if should_activate and self._account_is_current(stored):
                 self._manage_account = False
                 self._start_activation(
                     api_key,
@@ -2871,12 +2888,17 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             snap = await asyncio.to_thread(client.revoke_key, stored.account_token, item.id)
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
 
         # Mark any matching locally saved official key profile as expired so local UI stays accurate.
@@ -2918,14 +2940,19 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             msg, snap = await asyncio.to_thread(
                 client.redeem_invite, stored.account_token, invite_code
             )
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
         try:
             self._account_store().save(
@@ -2969,7 +2996,7 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             new_token, msg, snap = await asyncio.to_thread(
                 client.change_password,
@@ -2979,8 +3006,13 @@ class RemoteUniDLScreen(Screen[None]):
                 confirm_password=confirm_password,
             )
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
         try:
             self._account_store().save(
@@ -3012,13 +3044,15 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             secret, uri = await asyncio.to_thread(client.mfa_setup, stored.account_token)
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
-        if self.is_mounted:
+        if self.is_mounted and self._account_is_current(stored):
             self.app.push_screen(
                 EnableMfaModal(secret=secret, otpauth_uri=uri),
                 self._apply_enable_mfa,
@@ -3033,14 +3067,19 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             new_token, msg, snap = await asyncio.to_thread(
                 client.mfa_enable, stored.account_token, totp_code
             )
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
         try:
             self._account_store().save(
@@ -3065,7 +3104,7 @@ class RemoteUniDLScreen(Screen[None]):
         stored = self._stored_account()
         if stored is None:
             return
-        client = self._account_client()
+        client = RemoteAccountClient(stored.portal_url)
         try:
             new_token, msg, snap = await asyncio.to_thread(
                 client.mfa_disable,
@@ -3074,8 +3113,13 @@ class RemoteUniDLScreen(Screen[None]):
                 totp_code=totp_code,
             )
         except RemoteAccountError as exc:
+            if not self._account_is_current(stored):
+                return
             self._handle_account_error(exc)
             return
+        if not self._account_is_current(stored):
+            return
+        self._invalidate_account_refresh()
         self._account_snapshot = snap
         try:
             self._account_store().save(
@@ -3122,25 +3166,43 @@ class RemoteUniDLScreen(Screen[None]):
     @work(exclusive=True, description="Sign out Remote UniDL account")
     async def _run_account_logout(self, *, all_sessions: bool) -> None:
         stored = self._stored_account()
-        if stored is not None:
-            client = self._account_client()
-            try:
-                await asyncio.to_thread(
-                    client.logout, stored.account_token, all_sessions=all_sessions
-                )
-            except RemoteAccountError:
-                pass
-        self._account_store().clear()
+        if stored is None:
+            return
+        self._invalidate_account_refresh()
+        remote_error = None
+        try:
+            client = RemoteAccountClient(stored.portal_url)
+            await asyncio.to_thread(client.logout, stored.account_token, all_sessions=all_sessions)
+        except RemoteAccountError as exc:
+            remote_error = exc
+        if not self._account_is_current(stored):
+            return
+        if all_sessions and remote_error is not None and not remote_error.expired:
+            # Keep the valid local session so the user can retry global sign-out.
+            self.notify(tr("remote_unidl.acct.logout_all_failed"), severity="error", timeout=6)
+            return
+        try:
+            self._account_store().clear()
+        except OSError as exc:
+            self.notify(str(exc), severity="error", timeout=6)
+            return
         self._account_snapshot = None
         self._account_error = ""
         if self._managing_account_only():
             self._manage_account = False
-        self.notify(
-            tr(
-                "remote_unidl.acct.logged_out_notify",
-                default="Signed out of Remote UniDL account.",
-            ),
-            timeout=4,
-        )
+        if remote_error is not None:
+            self.notify(
+                tr("remote_unidl.acct.local_logout_only"),
+                severity="warning",
+                timeout=6,
+            )
+        else:
+            self.notify(
+                tr(
+                    "remote_unidl.acct.logged_out_notify",
+                    default="Signed out of Remote UniDL account.",
+                ),
+                timeout=4,
+            )
         if self.is_mounted:
             self._sync_view()

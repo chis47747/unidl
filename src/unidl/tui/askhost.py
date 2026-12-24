@@ -385,6 +385,9 @@ class AskHost(Screen):
     def _on_host_resize(self) -> None:
         """Subclass hook called once after :meth:`on_resize`."""
 
+    def _on_ask_state_changed(self) -> None:
+        """Subclass hook called whenever an ask is mounted or cleared."""
+
     def on_mount(self) -> None:
         self.refresh_after_settings()
         self._render_waiting()
@@ -1476,6 +1479,7 @@ class AskHost(Screen):
         target.set_class(card and not tall_card, "centre")
         target.set_class(tall_card, "centre-top")
         target.mount(widget)
+        self._on_ask_state_changed()
         self._render_waiting()
         widget.focus_first()
         self.refresh_keys()
@@ -1497,6 +1501,7 @@ class AskHost(Screen):
             self._current_ask.remove()
             self._current_ask = None
         self._ask_scope = None
+        self._on_ask_state_changed()
         self._render_waiting()
         self.refresh_keys()
 

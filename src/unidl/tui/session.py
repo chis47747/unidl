@@ -2443,8 +2443,7 @@ class SessionController:
         for line in ask.as_text():
             self.post_log(line)
 
-        deadline = time.monotonic() + max(float(ask.timeout), 5.0)
-        interval = max(float(ask.interval), 0.5)
+        started = time.monotonic()
         try:
             while True:
                 if box.get("quit") or self.aborted:
@@ -2452,7 +2451,7 @@ class SessionController:
                 if box.get("value") is not None or event.is_set():
                     # the widget answered, which for this ask only ever means Back
                     raise Back()
-                left = int(deadline - time.monotonic())
+                left = math.ceil(started + float(ask.timeout) - time.monotonic())
                 if left <= 0:
                     self.post_log("that code expired before it was confirmed", "warning")
                     raise Back()
@@ -2465,9 +2464,9 @@ class SessionController:
                 if result is not None:
                     self.post_status("")
                     return result
-                # Waits on the event rather than sleeping, so backing out is acted
-                # on immediately instead of after the rest of the interval.
-                event.wait(interval)
+                # The same card may negotiate a new cadence or a shorter lifetime.
+                remaining = started + float(ask.timeout) - time.monotonic()
+                event.wait(max(0.0, min(remaining, max(float(ask.interval), 0.5))))
         finally:
             self.awaiting_answer = False
             self.post_status("")

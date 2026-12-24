@@ -122,6 +122,7 @@ class BrowserCallbackSpec:
     watch_browsers: bool = True
     watch_clipboard: bool = True
     timeout: float = DEFAULT_CAPTURE_TIMEOUT
+    extra_poll: Callable[[], str | None] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any] | None) -> BrowserCallbackSpec | None:
@@ -251,7 +252,8 @@ def matches_callback_url(candidate: str, spec: BrowserCallbackSpec) -> str | Non
         return None
 
     targets = {_normalized_target(uri) for uri in spec.redirect_uris}
-    if "://" in raw:
+    lowered = raw.lower()
+    if "://" in raw or any(lowered.startswith(f"{scheme}:") for scheme, _, _ in targets):
         return _parse_and_validate_candidate(raw, targets, spec)
 
     # Windows Chromium/Edge UIA address bar frequently hides the leading ``https://``.
@@ -965,10 +967,25 @@ class BrowserCallbackWatcher:
                             return match
         return None
 
+    def _poll_extra(self) -> BrowserCallbackMatch | None:
+        callback = getattr(self.spec, "extra_poll", None)
+        if not callable(callback):
+            return None
+        try:
+            candidate = callback()
+        except Exception:
+            return None
+        if not candidate:
+            return None
+        return self._accept(str(candidate), "App callback", allow_baseline=True)
+
     def poll(self) -> BrowserCallbackMatch | None:
         """Run one non-blocking detection sweep across all enabled layers."""
         if self._closed or self.expired:
             return None
+        match = self._poll_extra()
+        if match is not None:
+            return match
         match = self._poll_clipboard()
         if match is not None:
             return match
