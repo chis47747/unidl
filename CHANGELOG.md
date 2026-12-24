@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.0.1] - 2026-12-24
+
+### Muxing and external tools
+
+- Probed `mkvmerge --ui-language` with `en_US` and `en` before muxing and cached the supported option per binary instead of assuming every build includes translation files.
+- Added automatic fallback retries without `--ui-language` when an `mkvmerge` binary rejects the flag with exit status 2 during standard muxing, Dolby Vision hybrid remuxing, or live-pipe finalization.
+- Preserved non-fatal `mkvmerge` warning-exit checks and refreshed output signature verification when retrying without `--ui-language`.
+
 ## [3.0.0] - 2026-12-24
 
 ### Remote services and accounts

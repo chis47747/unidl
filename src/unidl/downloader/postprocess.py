@@ -94,6 +94,19 @@ _MKVMERGE_FATAL_WARNING_MARKERS = (
     "截断",
 )
 _EBML_HEADER_MAGIC = b"\x1a\x45\xdf\xa3"
+_MKVMERGE_UI_LANGUAGE_CACHE: dict[tuple[str, tuple[int, int] | None], tuple[str, ...]] = {}
+_MKVMERGE_UI_LANGUAGE_ERROR_MARKERS = (
+    "no translation available for",
+    "--ui-language",
+    "没有适用于",
+    "沒有適用於",
+    "keine übersetzung",
+    "aucune traduction",
+    "no hay traducción",
+    "нет перевода",
+    "翻訳がありません",
+    "번역이 없",
+)
 
 
 class _MP4MetadataBuffer:
@@ -1120,7 +1133,7 @@ def mux_files(
             executable = shutil.which("mkvmerge")
             if not executable:
                 raise RuntimeError("mkvmerge not found.")
-            args = [executable, "--ui-language", "en_US", "--output", str(output)]
+            args = [executable, *mkvmerge_ui_language_args(executable), "--output", str(output)]
             if chapter_path is not None:
                 args.extend(["--chapters", str(chapter_path)])
             audio_layout, chosen_audio, _mapped = (
@@ -1366,7 +1379,7 @@ def _run_mkvmerge_mux(args: list[str]) -> None:
     command = list(args)
     output = _mkvmerge_output_path(command)
     quiet = _mkvmerge_is_quiet(command)
-    for _attempt in range(command.count("--language") + 1):
+    for _attempt in range(command.count("--language") + 2):
         policy = (
             _MkvmergeWarningPolicy(output, _snapshot_file_signature(output), quiet=quiet)
             if output is not None
@@ -1377,9 +1390,17 @@ def _run_mkvmerge_mux(args: list[str]) -> None:
             _run_external(command, "muxing")
             return
         except RuntimeError as exc:
+            error_text = str(exc)
+            if is_mkvmerge_ui_language_error(error_text, command):
+                stripped = strip_mkvmerge_ui_language_args(command)
+                if stripped != command:
+                    if command:
+                        _cache_disable_mkvmerge_ui_language(command[0])
+                    command = stripped
+                    continue
             match = re.search(
                 r"is not a valid IETF BCP 47/RFC 5646 language tag in '--language ([0-9]+):([^']+)'",
-                str(exc),
+                error_text,
             )
             if not match or match[2] == "und":
                 raise
@@ -1399,6 +1420,90 @@ def _run_mkvmerge_mux(args: list[str]) -> None:
 
 def _is_mkvmerge_executable(executable: str) -> bool:
     return PureWindowsPath(str(executable)).name.lower().removesuffix(".exe") == "mkvmerge"
+
+
+def _mkvmerge_ui_language_value(args: Iterable[str] | None) -> str | None:
+    if not args:
+        return None
+    items = list(args)
+    for index, option in enumerate(items):
+        if option == "--ui-language" and index + 1 < len(items):
+            return items[index + 1] or None
+        if option.startswith("--ui-language="):
+            return option.split("=", 1)[1] or None
+    return None
+
+
+def is_mkvmerge_ui_language_error(text: str, args: Iterable[str] | None = None) -> bool:
+    lowered = str(text or "").casefold()
+    if any(marker in lowered for marker in _MKVMERGE_UI_LANGUAGE_ERROR_MARKERS):
+        return True
+    requested = _mkvmerge_ui_language_value(args)
+    if requested and re.search(
+        rf"(?<![a-z0-9_]){re.escape(requested.casefold())}(?![a-z0-9_])",
+        lowered,
+    ):
+        return True
+    return False
+
+
+def strip_mkvmerge_ui_language_args(args: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    index = 0
+    while index < len(args):
+        option = args[index]
+        if option == "--ui-language":
+            index += 2
+            continue
+        if option.startswith("--ui-language="):
+            index += 1
+            continue
+        cleaned.append(option)
+        index += 1
+    return cleaned
+
+
+def _mkvmerge_ui_language_cache_key(executable: str) -> tuple[str, tuple[int, int] | None]:
+    resolved = str(executable or "")
+    sig = _snapshot_file_signature(Path(resolved)) if resolved else None
+    return (resolved, sig)
+
+
+def _cache_disable_mkvmerge_ui_language(executable: str) -> None:
+    if executable:
+        _MKVMERGE_UI_LANGUAGE_CACHE[_mkvmerge_ui_language_cache_key(executable)] = ()
+
+
+def mkvmerge_ui_language_args(executable: str) -> list[str]:
+    """Return a verified English ``--ui-language`` flag for this mkvmerge binary, or ``[]``.
+
+    POSIX builds of MKVToolNix typically accept ``en_US`` while Windows builds
+    may accept ``en`` and portable builds without ``locale/`` reject both with
+    exit status 2. Probing ``--ui-language <code> --version`` verifies the exact
+    flag at runtime instead of relying on ``--ui-language list`` formatting.
+    """
+    if not executable or not _is_mkvmerge_executable(executable):
+        return []
+    key = _mkvmerge_ui_language_cache_key(executable)
+    cached = _MKVMERGE_UI_LANGUAGE_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
+    chosen: tuple[str, ...] = ()
+    for preferred in ("en_US", "en"):
+        try:
+            result = managed_run(
+                [executable, "--ui-language", preferred, "--version"],
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception:
+            chosen = ()
+            break
+        if result.returncode == 0:
+            chosen = ("--ui-language", preferred)
+            break
+    _MKVMERGE_UI_LANGUAGE_CACHE[key] = chosen
+    return list(chosen)
 
 
 def _mkvmerge_output_path(args: list[str]) -> Path | None:

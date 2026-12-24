@@ -103,26 +103,42 @@ def _tools(*, need_hdr10plus: bool = False) -> dict[str, str]:
 
 def _run(argv: list[str], label: str) -> str:
     from .postprocess import (
+        _cache_disable_mkvmerge_ui_language,
         _combine_process_output,
         _is_mkvmerge_executable,
         _mkvmerge_output_path,
         _snapshot_file_signature,
+        is_mkvmerge_ui_language_error,
         mkvmerge_warning_exit_is_safe,
+        strip_mkvmerge_ui_language_args,
     )
 
     runtime = current_download_runtime()
     if runtime:
         runtime.checkpoint()
-    previous_signature = (
-        _snapshot_file_signature(_mkvmerge_output_path(argv))
-        if argv and _is_mkvmerge_executable(argv[0])
-        else None
-    )
-    result = managed_run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+    command = list(argv)
+    is_mkvmerge = bool(command and _is_mkvmerge_executable(command[0]))
+    previous_signature = _snapshot_file_signature(_mkvmerge_output_path(command)) if is_mkvmerge else None
+    result = managed_run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
     if result.returncode:
         combined = _combine_process_output(result.stdout, result.stderr)
-        if not mkvmerge_warning_exit_is_safe(
-            argv,
+        if is_mkvmerge and result.returncode == 2 and is_mkvmerge_ui_language_error(combined, command):
+            stripped = strip_mkvmerge_ui_language_args(command)
+            if stripped != command:
+                _cache_disable_mkvmerge_ui_language(command[0])
+                command = stripped
+                previous_signature = _snapshot_file_signature(_mkvmerge_output_path(command))
+                result = managed_run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    stdin=subprocess.DEVNULL,
+                )
+                combined = _combine_process_output(result.stdout, result.stderr) if result.returncode else ""
+        if result.returncode and not mkvmerge_warning_exit_is_safe(
+            command,
             result.returncode,
             combined,
             previous_signature=previous_signature,
@@ -382,11 +398,12 @@ def _hybrid_one(
         _ensure(rpu)
         _run([tools["dovi_tool"], "inject-rpu", "-i", str(hdr_hevc), "--rpu-in", str(rpu), "-o", str(injected)], "DV RPU injection")
         _ensure(injected)
+        from .postprocess import mkvmerge_ui_language_args
+
         _run(
             [
                 tools["mkvmerge"],
-                "--ui-language",
-                "en_US",
+                *mkvmerge_ui_language_args(tools["mkvmerge"]),
                 "-o",
                 str(output),
                 "--default-duration",
@@ -511,11 +528,12 @@ def generate_dv_from_hdr10p(
             "Dolby Vision RPU injection",
         )
         _ensure(injected)
+        from .postprocess import mkvmerge_ui_language_args
+
         _run(
             [
                 tools["mkvmerge"],
-                "--ui-language",
-                "en_US",
+                *mkvmerge_ui_language_args(tools["mkvmerge"]),
                 "-o",
                 str(output),
                 "--default-duration",

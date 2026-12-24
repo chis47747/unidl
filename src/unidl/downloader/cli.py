@@ -4807,10 +4807,11 @@ class _LivePipeMuxSession:
             stage="HEVC Annex-B extraction",
         )
         self._ensure_live_pipe_finalize_output(temp_hevc_path, "ffmpeg produced an empty HEVC elementary stream")
+        from .postprocess import mkvmerge_ui_language_args
+
         args = [
             mkvmerge,
-            "--ui-language",
-            "en_US",
+            *mkvmerge_ui_language_args(mkvmerge),
             "-o",
             str(temp_mkv_path),
             "--default-duration",
@@ -4827,26 +4828,40 @@ class _LivePipeMuxSession:
 
     def _run_live_pipe_finalize_process(self, args: list[str], timeout: int, stage: str) -> None:
         from .postprocess import (
+            _cache_disable_mkvmerge_ui_language,
             _combine_process_output,
             _is_mkvmerge_executable,
             _mkvmerge_output_path,
             _snapshot_file_signature,
+            is_mkvmerge_ui_language_error,
             mkvmerge_warning_exit_is_safe,
+            strip_mkvmerge_ui_language_args,
         )
 
-        previous_signature = (
-            _snapshot_file_signature(_mkvmerge_output_path(args))
-            if args and _is_mkvmerge_executable(args[0])
-            else None
-        )
+        command = list(args)
+        is_mkvmerge = bool(command and _is_mkvmerge_executable(command[0]))
+        previous_signature = _snapshot_file_signature(_mkvmerge_output_path(command)) if is_mkvmerge else None
         try:
-            result = managed_run(args, capture_output=True, timeout=timeout)
+            result = managed_run(command, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"{stage} timed out") from exc
         if result.returncode != 0:
             detail = _combine_process_output(result.stdout, result.stderr).strip()
+            if is_mkvmerge and result.returncode == 2 and is_mkvmerge_ui_language_error(detail, command):
+                stripped = strip_mkvmerge_ui_language_args(command)
+                if stripped != command:
+                    _cache_disable_mkvmerge_ui_language(command[0])
+                    command = stripped
+                    previous_signature = _snapshot_file_signature(_mkvmerge_output_path(command))
+                    try:
+                        result = managed_run(command, capture_output=True, timeout=timeout)
+                    except subprocess.TimeoutExpired as exc:
+                        raise RuntimeError(f"{stage} timed out") from exc
+                    if result.returncode == 0:
+                        return
+                    detail = _combine_process_output(result.stdout, result.stderr).strip()
             if mkvmerge_warning_exit_is_safe(
-                args,
+                command,
                 result.returncode,
                 detail,
                 previous_signature=previous_signature,
