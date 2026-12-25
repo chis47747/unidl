@@ -974,6 +974,12 @@ class AvailabilityScreen(Screen):
         if self._found or self._error:
             self._render_rows()
 
+    def refresh_remote_services_ui(self, *, rebuild: bool = False) -> None:
+        """Re-map offer targets when remote service catalogs finish loading."""
+        del rebuild
+        if self.is_attached and (self._found or self._error):
+            self._render_rows()
+
     def _status(self, text: str, generation: int | None = None) -> None:
         if not self.is_attached or (generation is not None and generation != self._generation):
             return
@@ -1040,7 +1046,9 @@ class AvailabilityScreen(Screen):
             self._status(tr("justwatch.fetch_failed"))
             return
 
-        index = jw.service_index(self.app.services)
+        services = _available_services(self.app)
+        services_by_id = {svc.ID: svc for svc in services if getattr(svc, "ID", "")}
+        index = jw.service_index(services)
         carried = 0
         openable = 0
 
@@ -1066,7 +1074,17 @@ class AvailabilityScreen(Screen):
                     if service_id:
                         openable += 1
                     self._rows.append((offer, service_id))
-                    option_list.add_option(Option(self._offer_row_for_width(offer, service_id, option_list)))
+                    target_label = _service_target_label(service_id, services_by_id.get(service_id or ""))
+                    option_list.add_option(
+                        Option(
+                            self._offer_row_for_width(
+                                offer,
+                                service_id,
+                                option_list,
+                                target_label=target_label,
+                            )
+                        )
+                    )
 
         if not self._found:
             option_list.add_option(Option(f"  [$dim]{tr('justwatch.nothing_back')}[/]", disabled=True))
@@ -1111,7 +1129,12 @@ class AvailabilityScreen(Screen):
     DETAIL_WIDTH = 32
 
     def _offer_row_for_width(
-        self, offer: jw.Offer, service_id: str | None, option_list: OptionList
+        self,
+        offer: jw.Offer,
+        service_id: str | None,
+        option_list: OptionList,
+        *,
+        target_label: str = "",
     ) -> str:
         avail = int(option_list.content_region.width or 0)
         if avail <= 0:
@@ -1119,11 +1142,18 @@ class AvailabilityScreen(Screen):
             rail = self.query("#poster-rail")
             rail_w = 36 if (rail and rail.first(PosterPreviewWidget).display) else 0
             avail = max(48, total - rail_w - 6)
-        # Indent (8) + gaps (4) + target column (~14) = 26 cells fixed overhead.
-        budget = max(24, avail - 26)
+        # Indent (8) + gaps (4) + target column.
+        label_w = max(14, min(28, cell_width(target_label or service_id or "")))
+        budget = max(24, avail - (12 + label_w))
         prov_w = min(self.PROVIDER_WIDTH, max(14, int(budget * 0.48)))
         det_w = min(self.DETAIL_WIDTH, max(10, budget - prov_w))
-        return self._offer_row(offer, service_id, provider_width=prov_w, detail_width=det_w)
+        return self._offer_row(
+            offer,
+            service_id,
+            provider_width=prov_w,
+            detail_width=det_w,
+            target_label=target_label,
+        )
 
     @classmethod
     def _offer_row(
@@ -1133,6 +1163,7 @@ class AvailabilityScreen(Screen):
         *,
         provider_width: int | None = None,
         detail_width: int | None = None,
+        target_label: str = "",
     ) -> str:
         bits = [offer.quality] if offer.quality else []
         seasons = offer.season_summary()
@@ -1145,7 +1176,7 @@ class AvailabilityScreen(Screen):
         provider = _fit(offer.provider, provider_width or cls.PROVIDER_WIDTH)
         detail = _fit("  ·  ".join(bits), detail_width or cls.DETAIL_WIDTH)
         if service_id:
-            target = f"[$ok]{_safe(service_id)}[/]"
+            target = f"[$ok]{_safe(target_label or service_id)}[/]"
         elif offer.physical:
             target = f"[$gutter]{tr('justwatch.disc')}[/]"
         else:
@@ -1182,10 +1213,31 @@ class AvailabilityScreen(Screen):
             )
             self.notify(message, severity="warning", timeout=5)
             return
-        service = next((s for s in self.app.services if s.ID == service_id), None)
+        service = next((s for s in _available_services(self.app) if s.ID == service_id), None)
         if service is None:
             self.notify(tr("justwatch.not_installed", service=service_id), severity="error", timeout=5)
             return
+
+        # Keep the availability screen intact if an active session or remote
+        # client-version gate will immediately refuse the launch.
+        if any(getattr(scr, "controller", None) is not None for scr in getattr(self.app, "screen_stack", ())):
+            self.app.open_service(service)
+            return
+        if getattr(service, "IS_REMOTE", False):
+            version_checker = getattr(service, "min_client_version_error", None)
+            if callable(version_checker) and version_checker():
+                self.app.open_service(service)
+                return
+
+        direct_url = ""
+        if offer.url and getattr(service, "SUPPORTS_URL", False):
+            matcher = getattr(service, "matches_url", None)
+            if callable(matcher):
+                try:
+                    if matcher(offer.url):
+                        direct_url = offer.url
+                except (TypeError, ValueError):
+                    direct_url = ""
 
         # Out of the lookup and into the service, with the title already typed:
         # the availability screens have done their job at this point, and coming
@@ -1194,6 +1246,8 @@ class AvailabilityScreen(Screen):
             self.app.pop_screen()
         if service.SUPPORTS_SEARCH:
             self.app.open_service(service, search=self.title_ref.name)
+        elif direct_url:
+            self.app.open_service(service, target=direct_url)
         else:
             self.app.notify(
                 tr("justwatch.no_search", name=service.NAME), timeout=6
@@ -1260,14 +1314,27 @@ class AvailabilityScreen(Screen):
     def action_schedule(self) -> None:
         idx = self.query_one("#offer-list", OptionList).highlighted
         row = self._rows[idx] if (idx is not None and 0 <= idx < len(self._rows)) else None
-        service_id = row[1] if row is not None else ""
         offer = row[0] if row is not None else None
+        local_services = list(getattr(self.app, "services", ()) or ())
+        local_index = jw.service_index(local_services)
+        service_id = (
+            (
+                None
+                if offer.physical
+                else jw.resolve_service(offer.technical_name, offer.provider, local_index)
+            )
+            if offer is not None
+            else ""
+        )
         platform_urls: dict[str, str] = {}
         for item in self._rows:
             if item is None:
                 continue
-            row_offer, row_sid = item[0], item[1]
-            if row_sid and row_offer.url and row_sid not in platform_urls:
+            row_offer = item[0]
+            if row_offer.physical or not row_offer.url:
+                continue
+            row_sid = jw.resolve_service(row_offer.technical_name, row_offer.provider, local_index)
+            if row_sid and row_sid not in platform_urls:
                 platform_urls[row_sid] = row_offer.url
         direct_url = offer.url if (offer and offer.url) else platform_urls.get(service_id or "", "")
         source_meta: dict[str, str] = {
@@ -1299,6 +1366,26 @@ class AvailabilityScreen(Screen):
 
     def go_back(self) -> bool:
         return False
+
+
+def _available_services(app) -> list:
+    """Return local + remote services in the app's configured conflict priority."""
+    combined = getattr(app, "all_services", None)
+    if combined is not None:
+        return list(combined)
+    local = list(getattr(app, "services", ()) or ())
+    remote = list(getattr(app, "remote_services", ()) or ())
+    return [*local, *remote]
+
+
+def _service_target_label(service_id: str | None, service=None) -> str:
+    if not service_id:
+        return ""
+    if service is not None and getattr(service, "IS_REMOTE", False):
+        base = str(getattr(service, "REMOTE_SERVICE_ID", "") or service_id)
+        badge = tr("home.remote.badge", default="Remote")
+        return f"{base} ({badge})"
+    return service_id
 
 
 def _is_home(screen) -> bool:

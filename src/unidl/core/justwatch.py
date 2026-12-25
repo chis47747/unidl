@@ -292,6 +292,7 @@ PROVIDER_MAP = {
     "wuaki": "rakuten",
     "vudu": "vudu",
     "vudufree": "vudu",
+    "fandango": "vudu",
     "itunes": "appletv",
     "apple": "appletv",
     "appletvplus": "appletv",
@@ -308,12 +309,34 @@ PROVIDER_MAP = {
     "movistarott": "movistar",
     "nowonline": "clarotv",
     "clarovideo": "clarovideo",
-    "tvingkorea": "tvingw",
+    "tvingkorea": "tving",
     "entertaintv": "magentatv",
     "magentatvplus": "magentatv",
     "animedigitalnetwork": "adn",
     "youtubefree": "youtube",
     "youtubetv": "ytv",
+    "skyticket": "nowtv",
+    "shahidvip": "shahid",
+    "my5": "channel5",
+    "rtve": "rtveplay",
+    "npostart": "npo",
+    "kpn": "kpntv",
+    "sfrplay": "sfrt",
+    "shoutfactorytv": "shouttv",
+    "uktvplay": "u",
+    "iqiyi": "iqiyi",
+    "foxone": "fox",
+    "aetv": "lifetime",
+    "history": "lifetime",
+    "tlc": "discoverygo",
+    "hgtv": "discoverygo",
+    "foodnetwork": "discoverygo",
+    "animalplanet": "discoverygo",
+    "own": "discoverygo",
+    "sciencechannel": "discoverygo",
+    "tbs": "tnt",
+    "trutv": "tnt",
+    "tv5unis": "tv5plus",
     # Some catalogues list partner brands under a host service. Keep those
     # aliases explicit so their names cannot fall through to an unrelated
     # provider with a similar display name.
@@ -324,6 +347,57 @@ PROVIDER_MAP = {
     "justwatchtv": "",  # JustWatch's own FAST channels
     "maxdomestore": "",  # a German transactional store, unrelated to HBO Max
     "skystore": "",  # transactional; our Sky services are the subscription apps
+}
+
+#: Equivalence aliases indexed for canonical local/remote service IDs so remote
+#: service proxies (which ship without local ``ALIASES`` and may use a distinct
+#: canonical ID like ``hbomax`` vs local ``max``) match the same JustWatch
+#: providers while preserving the caller's ``local_first`` / ``remote_first``
+#: priority order.
+_CANONICAL_ALIASES: dict[str, tuple[str, ...]] = {
+    "abciview": ("iview",),
+    "abema": ("abematv",),
+    "acorntv": ("acorn",),
+    "amazon": ("primevideo", "amazonvideo"),
+    "amc": ("amcplus",),
+    "appletv": ("appletvplus", "itunes"),
+    "bbc": ("bbciplayer", "iplayer"),
+    "bbciplayer": ("bbc", "iplayer"),
+    "canalplus": ("mycanal", "canal"),
+    "cbc": ("cbcgem", "gem"),
+    "cbcgem": ("cbc", "gem"),
+    "channel4": ("all4",),
+    "channel5": ("my5",),
+    "crave": ("cravetv",),
+    "cw": ("cwtv", "thecw"),
+    "discoverygo": ("tlc", "hgtv", "foodnetwork", "animalplanet", "own", "sciencechannel"),
+    "disney": ("disneyplus",),
+    "dmm": ("dmmtv",),
+    "espn": ("espnplus",),
+    "fox": ("foxone",),
+    "hbomax": ("max",),
+    "iq": ("iqiyi", "iqiyiinternational"),
+    "iqiyi": ("iq",),
+    "itv": ("itvx",),
+    "kpntv": ("kpn",),
+    "lifetime": ("aetv", "history"),
+    "max": ("hbomax",),
+    "movistar": ("movistarplus", "movistarott"),
+    "nowtv": ("now", "wow", "wowtv", "skyticket"),
+    "npo": ("npostart",),
+    "paramountplus": ("paramount",),
+    "rakuten": ("rakutentv", "wuaki"),
+    "roku": ("therokuchannel", "rokuchannel"),
+    "rtveplay": ("rtve",),
+    "sfrt": ("sfrplay",),
+    "shahid": ("shahidvip",),
+    "shouttv": ("shoutfactorytv",),
+    "tnt": ("tbs", "trutv"),
+    "tv5plus": ("tv5unis",),
+    "tving": ("tvingw",),
+    "tvingw": ("tving",),
+    "u": ("uktvplay",),
+    "vudu": ("fandango", "fandangoathome"),
 }
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
@@ -337,17 +411,28 @@ def service_index(services: Iterable[Any]) -> dict[str, str]:
     """Every name a service could be recognised by -> its id.
 
     Built from the registry rather than written out, so a service added later is
-    matchable without touching this file. A service's id, its aliases and its
-    display name all point at it, because an availability answer names a provider
-    the way a person would and not the way this codebase spells it.
+    matchable without touching this file. A service's id, its remote canonical
+    id (for ``RemoteServiceProxy``), its aliases and its display name all point
+    at it, because an availability answer names a provider the way a person
+    would and not the way this codebase spells it.
     """
     index: dict[str, str] = {}
     for service in services:
         service_id = getattr(service, "ID", "")
         if not service_id:
             continue
-        keys = {service_id, *getattr(service, "ALIASES", ())}
-        keys.add(getattr(service, "NAME", ""))
+        remote_id = str(getattr(service, "REMOTE_SERVICE_ID", "") or "").strip()
+        keys: list[str] = [service_id]
+        if remote_id:
+            keys.append(remote_id)
+        keys.extend(str(alias) for alias in getattr(service, "ALIASES", ()) if alias)
+        name = getattr(service, "NAME", "")
+        if name:
+            keys.append(str(name))
+        for canonical in (service_id, remote_id):
+            norm_canonical = _normalize(canonical)
+            if norm_canonical:
+                keys.extend(_CANONICAL_ALIASES.get(norm_canonical, ()))
         for key in keys:
             normalized = _normalize(key)
             if normalized:

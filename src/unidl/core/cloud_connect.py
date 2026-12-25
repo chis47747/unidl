@@ -47,6 +47,8 @@ class CloudServerStatus:
     custom_drm_endpoint: str = ""
     drm_systems: tuple[dict[str, Any], ...] = ()
     drm_systems_present: bool = False
+    tier: str = ""
+    vault_manual_submit: bool | None = None
 
     @property
     def host_label(self) -> str:
@@ -225,6 +227,18 @@ def probe_cloud_server(
             if isinstance(item, dict) and str(item.get("system") or "").strip():
                 drm_systems.append(dict(item))
 
+    raw_tier = str(payload.get("tier") or "").strip().lower()
+    raw_manual = payload.get("vault_manual_submit")
+    vault_manual_submit: bool | None
+    if isinstance(raw_manual, bool):
+        vault_manual_submit = raw_manual
+    elif isinstance(raw_manual, str) and raw_manual.strip().lower() in {"true", "1", "yes"}:
+        vault_manual_submit = True
+    elif isinstance(raw_manual, str) and raw_manual.strip().lower() in {"false", "0", "no"}:
+        vault_manual_submit = False
+    else:
+        vault_manual_submit = None
+
     return CloudServerStatus(
         base_url=base,
         key_prefix=str(payload.get("key_prefix") or "").strip(),
@@ -239,6 +253,8 @@ def probe_cloud_server(
         custom_drm_endpoint=custom_drm_endpoint,
         drm_systems=tuple(drm_systems),
         drm_systems_present="drm_systems" in payload and isinstance(raw_drm_systems, list),
+        tier=raw_tier,
+        vault_manual_submit=vault_manual_submit,
     )
 
 

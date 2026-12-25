@@ -53,7 +53,7 @@ from ..core.helpers import HelperResolver
 from ..core.i18n import tr
 from ..core.service import Capabilities, Service, registry
 from ..core.settings import SettingsStore, global_settings
-from ..core.vault import KeyVault
+from ..core.vault import KeyVault, vault_service_id
 from .bidi import (
     EXPLICIT_BIDI_ENTER,
     EXPLICIT_BIDI_EXIT,
@@ -2892,7 +2892,7 @@ class UnidlApp(App):
             return
         current = self.screen
         service = getattr(current, "service", None)
-        service_id = str(getattr(service, "ID", "") or "")
+        service_id = vault_service_id(service) if service is not None else ""
         initial = str(getattr(current, "key_candidate", "") or "")
 
         def _after(result: AddKeysResult | None) -> None:

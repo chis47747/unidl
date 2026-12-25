@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
 
 from rich.text import Text
 from textual import work
@@ -23,13 +25,17 @@ from textual.widgets.option_list import Option
 
 from ..core import vaults
 from ..core.i18n import phrase, tr
+from ..core.remote_account import RemoteAccountStore
+from ..core.remote_unidl import REMOTE_UNIDL_VAULT_NAME, build_manual_vault_spec
 from ..core.terminal_cells import cell_width, crop
 from ..core.vault import (
     KeyConflict,
     KeyConflictError,
     KeyWriteResult,
     PairParseError,
+    canonical_service,
     parse_pairs,
+    vault_service_id,
 )
 from .bidi import visual_markup, visual_text
 from .chrome import CloseMark, refresh_locale_widgets
@@ -49,6 +55,10 @@ def _safe_error(value: object) -> str:
 
 def _masked_key(value: str) -> str:
     return f"{value[:6]}…{value[-6:]}" if len(value) > 12 else tr("vault.stored_key")
+
+
+def _vault_display_name(name: str) -> str:
+    return "Remote UniDL" if name.casefold() == REMOTE_UNIDL_VAULT_NAME else name
 
 
 @dataclass(frozen=True)
@@ -76,14 +86,15 @@ class AddKeysResult:
     def summary(self) -> str:
         parts: list[str] = []
         for report in self.reports:
+            label = _vault_display_name(report.name)
             if report.error:
                 parts.append(
-                    tr("vault.summary.failed", name=report.name, error=_safe_error(report.error))
+                    tr("vault.summary.failed", name=label, error=_safe_error(report.error))
                 )
             elif report.skipped:
-                parts.append(tr("vault.summary.skipped", name=report.name, skipped=report.skipped))
+                parts.append(tr("vault.summary.skipped", name=label, skipped=report.skipped))
             else:
-                result = tr("vault.summary.added", name=report.name, added=report.added)
+                result = tr("vault.summary.added", name=label, added=report.added)
                 if report.existing:
                     result += tr("vault.summary.existing", count=report.existing)
                 if report.replaced:
@@ -109,6 +120,7 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
         self.initial = initial
         self._vaults: vaults.Vaults | None = None
         self._descriptors: list[vaults.VaultDescriptor] = []
+        self._remote_unidl_spec: dict[str, Any] | None = None
         self._write_targets: tuple[str, ...] = ()
         self._confirm_signature: tuple[str, str, str, tuple[str, ...]] | None = None
         self._discard_armed = False
@@ -125,22 +137,55 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
         )
 
     def compose(self) -> ComposeResult:
-        services = sorted(self.app.services, key=lambda service: service.NAME.lower())
-        self._service_rows = [
-            (
-                service.ID,
-                service.NAME,
-                " ".join(
-                    [service.ID, service.NAME, service.tag(), *service.ALIASES]
-                ).casefold(),
+        service_rows: list[tuple[str, str, str]] = []
+        seen_ids: set[str] = set()
+        for service in self.app.services:
+            sid = str(service.ID or "").strip()
+            if not sid:
+                continue
+            key = canonical_service(sid).casefold()
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            service_rows.append(
+                (
+                    sid,
+                    service.NAME,
+                    " ".join(
+                        [sid, service.NAME, service.tag(), *service.ALIASES]
+                    ).casefold(),
+                )
             )
-            for service in services
-        ]
+        for remote_service in getattr(self.app, "remote_services", ()):
+            sid = vault_service_id(remote_service)
+            if not sid:
+                continue
+            key = sid.casefold()
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            aliases = getattr(remote_service, "ALIASES", ()) or ()
+            tag = remote_service.tag() if callable(getattr(remote_service, "tag", None)) else ""
+            service_rows.append(
+                (
+                    sid,
+                    remote_service.NAME,
+                    " ".join([sid, remote_service.ID, remote_service.NAME, tag, *aliases]).casefold(),
+                )
+            )
+        service_rows.sort(key=lambda row: row[1].lower())
+        self._service_rows = service_rows
         self._service_rows.append(
             ("unknown", tr("vault.unknown_service"), "unknown manual not listed")
         )
         known = {service_id for service_id, _name, _search in self._service_rows}
-        self._selected_service = self.service_id if self.service_id in known else ""
+        canonical_initial = canonical_service(self.service_id)
+        if self.service_id in known:
+            self._selected_service = self.service_id
+        elif canonical_initial in known:
+            self._selected_service = canonical_initial
+        else:
+            self._selected_service = ""
 
         with Vertical(id="vault-add-card"):
             with Horizontal(classes="modal-head"):
@@ -184,6 +229,42 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
                 yield Button(tr("vault.review_add"), variant="primary", id="vault-save")
                 yield Button(phrase("Cancel"), id="vault-cancel")
 
+    def _resolve_remote_unidl_manual_spec(self) -> dict[str, Any] | None:
+        cfg = self.app.config.remote_unidl_config()
+        tier_hint = ""
+        if cfg.vault_manual_submit is None and not cfg.account_tier:
+            try:
+                stored = RemoteAccountStore(self.app.config.paths.tokens).load()
+                if stored is not None and stored.tier:
+                    tier_hint = stored.tier
+            except Exception:  # noqa: BLE001 - unreadable account cache falls back cleanly
+                tier_hint = ""
+        return build_manual_vault_spec(cfg, account_tier_hint=tier_hint)
+
+    def _wants_remote_unidl(self, targets: tuple[str, ...] | None = None) -> bool:
+        names = self._write_targets if targets is None else targets
+        return self._remote_unidl_spec is not None and any(
+            name.casefold() == REMOTE_UNIDL_VAULT_NAME for name in names
+        )
+
+    def _build_remote_unidl_vault(self) -> vaults.ApiVault | None:
+        spec = self._remote_unidl_spec
+        if spec is None:
+            return None
+        return vaults.ApiVault(
+            uri=str(spec.get("uri") or ""),
+            token=str(spec.get("token") or ""),
+            name=REMOTE_UNIDL_VAULT_NAME,
+            no_push=False,
+            timeout=float(spec.get("timeout") or 15.0),
+            enabled=True,
+            no_pull=bool(spec.get("no_pull", False)),
+            always_active=True,
+            priority=str(spec.get("priority") or "after_local"),
+            backfill_local=bool(spec.get("backfill_local", True)),
+            managed_by="remote_unidl",
+        )
+
     def on_mount(self) -> None:
         self._size_classes()
         self._vaults = self.app.vaults
@@ -204,14 +285,41 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
             for descriptor in configured_descriptors
             if not descriptor.remote or remote_manual_enabled
         ]
+        remote_cfg = self.app.config.remote_unidl_config()
+        self._remote_unidl_spec = self._resolve_remote_unidl_manual_spec()
+        if self._remote_unidl_spec is not None and not any(
+            descriptor.name.casefold() == REMOTE_UNIDL_VAULT_NAME
+            for descriptor in self._descriptors
+        ):
+            host = (
+                urlparse(str(self._remote_unidl_spec.get("uri") or "")).netloc
+                or "api.unidl.net"
+            )
+            self._descriptors.append(
+                vaults.VaultDescriptor(
+                    name=REMOTE_UNIDL_VAULT_NAME,
+                    remote=True,
+                    writable=True,
+                    detail=f"API · {host}",
+                    searchable=False,
+                    enabled=True,
+                    timeout=float(self._remote_unidl_spec.get("timeout") or 15.0),
+                )
+            )
         configured = vaults.parse_targets(
             self.app.globals.get("vault_write_targets", "")
         )
-        wanted = (
-            {descriptor.name.casefold() for descriptor in self._descriptors}
-            if configured is None
-            else {name.casefold() for name in configured}
-        )
+        if configured is None:
+            wanted = {
+                descriptor.name.casefold()
+                for descriptor in self._descriptors
+                if (
+                    descriptor.name.casefold() != REMOTE_UNIDL_VAULT_NAME
+                    or remote_cfg.vault_auto_submit
+                )
+            }
+        else:
+            wanted = {name.casefold() for name in configured}
         self._write_targets = tuple(
             descriptor.name
             for descriptor in self._descriptors
@@ -473,7 +581,7 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
             return
         kinds = {descriptor.name: descriptor.remote for descriptor in self._descriptors}
         labels = [
-            f"{name} ({tr('vault.dest.remote') if kinds.get(name) else tr('vault.dest.local')})"
+            f"{_vault_display_name(name)} ({tr('vault.dest.remote') if kinds.get(name) else tr('vault.dest.local')})"
             for name in self._write_targets
         ]
         state.update(visual_markup(", ".join(labels)))
@@ -514,6 +622,7 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
             use_remote=remote_enabled,
             local_names=self._write_targets,
             remote_names=self._write_targets,
+            include_managed=False,
         )
 
     # ----------------------------------------------------------------- submit
@@ -542,7 +651,7 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
             self.query_one("#vault-pairs", TextArea).focus()
             return
         backends = self._selected_backends()
-        if not backends:
+        if not backends and not self._wants_remote_unidl():
             self._problem(tr("vault.need_destination"))
             self.query_one("#vault-destination-choose", Button).focus()
             return
@@ -726,6 +835,37 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
                         origin="tui",
                     )
                 )
+            if self._wants_remote_unidl(targets):
+                remote_unidl = self._build_remote_unidl_vault()
+                if remote_unidl is not None:
+                    try:
+                        count = remote_unidl.add_pairs(
+                            service,
+                            pairs,
+                            title=title or None,
+                            source="manual",
+                            origin="tui",
+                        )
+                    except Exception as exc:  # noqa: BLE001 - destinations are independent
+                        reports.append(
+                            vaults.VaultWriteResult(
+                                REMOTE_UNIDL_VAULT_NAME,
+                                remote=True,
+                                error=str(exc),
+                            )
+                        )
+                    else:
+                        reports.append(
+                            vaults.VaultWriteResult(
+                                REMOTE_UNIDL_VAULT_NAME,
+                                remote=True,
+                                added=count,
+                            )
+                        )
+                    finally:
+                        close_session = getattr(remote_unidl.session, "close", None)
+                        if callable(close_session):
+                            close_session()
             result = AddKeysResult(service, tuple(reports))
         except Exception as exc:  # noqa: BLE001 - the screen must survive a vault failure
             self.app.call_from_thread(self._failed, exc)

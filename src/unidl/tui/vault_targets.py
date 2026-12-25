@@ -15,6 +15,7 @@ from textual.widgets.option_list import Option
 
 from ..core import vaults
 from ..core.i18n import phrase, tr
+from ..core.remote_unidl import REMOTE_UNIDL_VAULT_NAME
 from .bidi import visual_markup
 from .chrome import CloseMark, fit_modal_card
 
@@ -142,8 +143,13 @@ class VaultTargetScreen(ModalScreen[VaultTargetResult | None]):
         if not descriptor.enabled:
             flags.append(tr("targets.flag.disabled"))
         suffix = f"  [$gutter]{' · '.join(flags)}[/]" if flags else ""
+        display_name = (
+            "Remote UniDL"
+            if descriptor.name.casefold() == REMOTE_UNIDL_VAULT_NAME
+            else descriptor.name
+        )
         return (
-            f"[$foreground]{visual_markup(descriptor.name)}[/]  "
+            f"[$foreground]{visual_markup(display_name)}[/]  "
             f"[$muted]{visual_markup(descriptor.detail)}[/]"
             f"{suffix}"
         )
@@ -235,7 +241,18 @@ class VaultTargetScreen(ModalScreen[VaultTargetResult | None]):
             # instead of overwriting "All" (None) with an explicit empty tuple.
             self.dismiss(VaultTargetResult(self.current))
             return
-        if self._all is not None and self._all.value:
+        enabled_boxes = [
+            box
+            for box, descriptor in zip(self._boxes, self.descriptors, strict=True)
+            if descriptor.enabled
+        ]
+        if (
+            self._all is not None
+            and self._all.value
+            and bool(enabled_boxes)
+            and all(box.value for box in enabled_boxes)
+            and not self._has_excluded_disabled
+        ):
             self.dismiss(VaultTargetResult(None))
             return
         initial_keys = (

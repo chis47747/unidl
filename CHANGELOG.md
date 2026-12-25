@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.0.2] - 2026-12-25
+
+### Key vault
+
+- Added support for pushing keys directly to Remote UniDL Vault from the Add Keys screen on eligible accounts, even when automatic background submission is turned off.
+- Included remote services in the Add Keys service list and prefilled the real service name when you open Add Keys from a remote service screen.
+- Showed Remote UniDL under its proper name in the destination picker and fixed the "All" toggle so disabled vaults no longer interfere with explicit selections.
+
+### JustWatch lookup
+
+- Matched JustWatch listings against both local and remote services using your priority preference, labeled remote matches in the results, and refreshed the list automatically once remote catalogs finish syncing.
+- Expanded JustWatch provider aliases so more streaming services match properly across differing local and remote service IDs.
+- Allowed URL-only services to open directly from their JustWatch offer link when search is unsupported, kept scheduled downloads on local services, and skipped disc listings.
+
+### Downloads and playback
+
+- Supported inline HLS/DASH manifests and refreshed keys when renewing an expired remote VOD source, and stopped child playlist loading from rewriting full CDN URLs.
+- Sped up CBCS fMP4 decryption by caching parsed keys, copying clear segments directly, and validating just a 60-frame video sample with FFmpeg instead of decoding the entire file.
+
 ## [3.0.1] - 2026-12-24
 
 ### Muxing and external tools

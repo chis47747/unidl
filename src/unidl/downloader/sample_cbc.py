@@ -12,6 +12,7 @@ provided in process memory:
 from __future__ import annotations
 
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable, Iterable
 from itertools import pairwise
@@ -49,6 +50,7 @@ from .postprocess import (
 MaterialProvider = Callable[[Any], tuple[bytes, bytes]]
 _CAPTION_HANDLER_TYPES = frozenset({b"clcp", b"sbtl", b"text"})
 _CAPTION_SAMPLE_ENTRIES = frozenset({b"c608", b"c708"})
+_VIDEO_VALIDATION_MAX_FRAMES = 60
 
 
 def decrypt_whole_blocks_cbc(sample: bytes, key: bytes, iv: bytes) -> bytes:
@@ -148,11 +150,36 @@ def _split_init_sections(parts: list[Path], segment_list: list) -> list[tuple[in
 
 
 def _validate_video_decode(path: Path) -> None:
-    """Require ffmpeg to decode decrypted video frames cleanly before publishing."""
-    if not shutil.which("ffmpeg"):
+    """Require ffmpeg to sample-decode decrypted video frames cleanly before publishing."""
+    executable = shutil.which("ffmpeg")
+    if not executable:
         return
-    command = ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-map", "0:v:0", "-f", "null", "-"]
-    completed = managed_run(command, capture_output=True, text=True, timeout=300)
+    command = [
+        executable,
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        str(path),
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        str(_VIDEO_VALIDATION_MAX_FRAMES),
+        "-f",
+        "null",
+        "-",
+    ]
+    completed = managed_run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()[-1200:]
         raise ValueError(
@@ -246,16 +273,20 @@ def _write_decrypted_section(
     stream_type: str,
     decrypter: str,
     material_provider: MaterialProvider,
-) -> tuple[int, int, int, int, bool, bool]:
+) -> tuple[int, int, int, int, bool, bool, Path | None]:
     sample_count = 0
     changed_count = 0
     cbcs_part_count = 0
     clear_part_count = 0
     used_cbcs_fragment = False
     has_captions = False
+    is_video = str(stream_type or "audio").lower() != "audio"
     init_metadata: CencInitMetadata | None = None
     init_raw: bytes | None = None
+    clear_init_bytes: bytes | None = None
+    probe_path: Path | None = None
     default_iv_sizes: dict[int, int] = {}
+    parsed_keys_cache: dict[bytes, list] = {}
     frag_decrypter = "rust" if use_rust_decrypter(decrypter) else "python"
 
     with target_path.open("wb") as target:
@@ -263,8 +294,8 @@ def _write_decrypted_section(
             zip(section_parts, section_segments, strict=True)
         ):
             index = start_index + local_index
-            raw = part.read_bytes()
             if getattr(segment, "index", None) == -1:
+                raw = part.read_bytes()
                 init_raw = raw
                 init_metadata = parse_cenc_init_metadata(raw)
                 default_iv_sizes = {
@@ -275,37 +306,58 @@ def _write_decrypted_section(
                     has_captions = True
                 clear_init = work_dir / f"{index:08d}.init.mp4"
                 normalize_decrypted_mp4_init(part, clear_init)
+                if is_video and probe_path is None:
+                    clear_init_bytes = clear_init.read_bytes()
                 _copy_file_to_output(clear_init, target)
                 continue
 
             if not getattr(segment, "encrypted", True):
-                target.write(raw)
+                _copy_file_to_output(part, target)
                 clear_part_count += 1
                 continue
 
             key, iv = material_provider(segment)
             if _uses_cbcs_fragment_decrypt(stream_type, init_metadata):
+                parsed_keys = parsed_keys_cache.get(key)
+                if parsed_keys is None:
+                    parsed_keys = parse_keys([key.hex()])
+                    parsed_keys_cache[key] = parsed_keys
                 decrypted = decrypt_cenc_fragment_bytes(
                     part,
-                    keys=parse_keys([key.hex()]),
+                    keys=parsed_keys,
                     init_metadata=init_metadata,
                     default_constant_iv=iv,
                     decrypter=frag_decrypter,
                 )
-                if decrypted is None and init_raw is not None and init_metadata is not None and b"cbcs" in init_metadata.schemes:
+                if (
+                    decrypted is None
+                    and init_raw is not None
+                    and init_metadata is not None
+                    and b"cbcs" in init_metadata.schemes
+                ):
                     from .cbcs_media.cbcs import decrypt_fragment as cbcs_decrypt_fragment
 
-                    decrypted = bytearray(cbcs_decrypt_fragment(init_raw, raw, key).segment)
+                    decrypted = bytearray(cbcs_decrypt_fragment(init_raw, part.read_bytes(), key).segment)
                 if decrypted is None:
                     raise ValueError(
                         f"Standard ISO CENC/CBCS decryption failed for fMP4 media part {index}"
                     )
+                if (
+                    is_video
+                    and probe_path is None
+                    and clear_part_count == 0
+                    and clear_init_bytes is not None
+                ):
+                    candidate_probe = work_dir / f"validate_probe_{index:08d}.mp4"
+                    candidate_probe.write_bytes(clear_init_bytes + bytes(decrypted))
+                    probe_path = candidate_probe
+                    clear_init_bytes = None
                 target.write(decrypted)
                 used_cbcs_fragment = True
                 cbcs_part_count += 1
                 continue
 
-            data = bytearray(raw)
+            data = bytearray(part.read_bytes())
             ranges = list(_sample_ranges(data, default_iv_sizes))
             if not ranges:
                 raise ValueError(f"fMP4 media part {index} contains no samples")
@@ -327,6 +379,7 @@ def _write_decrypted_section(
         clear_part_count,
         used_cbcs_fragment,
         has_captions,
+        probe_path,
     )
 
 
@@ -358,6 +411,7 @@ def decrypt_sample_cbc_fmp4_parts(
     clear_part_count = 0
     used_cbcs_fragment = False
     has_captions = False
+    video_probe_path: Path | None = None
     completed = False
     is_video = str(stream_type or "audio").lower() != "audio"
     sections = _split_init_sections(parts, segment_list)
@@ -372,6 +426,7 @@ def decrypt_sample_cbc_fmp4_parts(
                 clear_part_count,
                 used_cbcs_fragment,
                 has_captions,
+                video_probe_path,
             ) = _write_decrypted_section(
                 temporary,
                 start_index=start_index,
@@ -393,6 +448,7 @@ def decrypt_sample_cbc_fmp4_parts(
                     sec_clear,
                     sec_used_cbcs,
                     sec_captions,
+                    sec_probe_path,
                 ) = _write_decrypted_section(
                     section_path,
                     start_index=start_index,
@@ -409,6 +465,8 @@ def decrypt_sample_cbc_fmp4_parts(
                 clear_part_count += sec_clear
                 used_cbcs_fragment |= sec_used_cbcs
                 has_captions |= sec_captions
+                if video_probe_path is None and sec_probe_path is not None:
+                    video_probe_path = sec_probe_path
                 section_outputs.append(section_path)
             if sample_count > 0 or cbcs_part_count > 0 or clear_part_count > 0:
                 restamped = restamp_fragmented_mp4_sequence(
@@ -426,7 +484,7 @@ def decrypt_sample_cbc_fmp4_parts(
             raise ValueError("Whole-sample AES-CBC did not process any media samples")
         _validate_decryption_output(temporary)
         if used_cbcs_fragment and is_video:
-            _validate_video_decode(temporary)
+            _validate_video_decode(video_probe_path or temporary)
         temporary.replace(output)
         completed = True
         if used_cbcs_fragment and sample_count == 0:

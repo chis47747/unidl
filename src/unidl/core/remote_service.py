@@ -2615,6 +2615,7 @@ class RemoteServiceProxy(Service):
             raw_urls = [raw_urls]
         urls = tuple(self._media_url(url) for url in raw_urls if url)
         json_source = result.get("json_manifest")
+        inline_manifest = result.get("inline_manifest")
         source = None
         base_url = None
         if json_source is not None:
@@ -2628,18 +2629,37 @@ class RemoteServiceProxy(Service):
                 raise UrspProtocolError("Renewed JSON source needs a network base URL")
             base_url = self._media_url(base_reference)
             source = DeliverySource.from_json(json_source)
+        elif isinstance(inline_manifest, str) and inline_manifest.strip():
+            base_reference = (
+                result.get("manifest_base_url")
+                or (urls[0] if urls else None)
+                or playback.manifest_base_url
+                or playback.manifest_url
+            )
+            if not base_reference:
+                raise UrspProtocolError("Renewed inline manifest needs a network base URL")
+            base_url = self._media_url(base_reference)
+            text = inline_manifest
+            source = (
+                DeliverySource.from_hls(text.rstrip() + "\n")
+                if text.lstrip().startswith("#EXTM3U")
+                else DeliverySource.from_dash(text)
+            )
         if not urls and source is None:
             return None
         asset_id = str(result.get("asset_id") or result.get("vod_asset_id") or "")
         if isinstance(request, VodSourceExpired) and (not asset_id or asset_id != request.asset_id):
             raise UrspProtocolError("Renewal did not confirm the original asset")
         headers = result.get("headers")
+        raw_keys = result.get("keys")
+        keys = tuple(str(k) for k in raw_keys if k) if isinstance(raw_keys, (list, tuple)) else ()
         if client := getattr(self, "_active_client", None):
             client._clear_probe_cache()
         return PlaybackSourceRenewal(
             manifest_urls=urls, asset_id=asset_id,
             source=source, base_url=base_url,
             headers={str(k): str(v) for k, v in headers.items()} if isinstance(headers, Mapping) else None,
+            keys=keys,
         )
 
     def reauthorize_live(self, playback, request, log):

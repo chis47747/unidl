@@ -174,6 +174,7 @@ from .utils import (
     format_frame_rate,
     format_size,
     format_time,
+    is_url,
     looks_like_h266,
     normalize_mux_language,
     pretty_codec,
@@ -10845,7 +10846,7 @@ def _hydrate_stream(stream, headers: dict[str, str], no_probe: bool, base_url: s
         headers=headers,
         probe_direct=not no_probe,
         fetch_child_playlists=True,
-        base_url=base_url,
+        base_url=None if is_url(stream.url) else base_url,
         **({"hls_variables": parent_vars} if parent_vars else {}),
     )
     if not detail_streams:

@@ -131,6 +131,21 @@ def _bool(value: object, default: bool) -> bool:
     return bool(value)
 
 
+def _opt_bool(value: object) -> bool | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"1", "true", "yes", "on", "enabled"}:
+            return True
+        if low in {"0", "false", "no", "off", "disabled"}:
+            return False
+        return None
+    return bool(value)
+
+
 def _float(value: object, default: float, *, low: float = 1.0, high: float = 300.0) -> float:
     if value in (None, ""):
         return default
@@ -224,6 +239,7 @@ def _clean_id_list(raw_items: object) -> list[str]:
 
 
 _VAULT_WRITE_SCOPES = frozenset({"admin", "vault:submit", "vault:trusted"})
+_MANUAL_VAULT_TIERS = frozenset({"standard", "vip", "admin"})
 
 
 def _scopes_allow_vault_write(scopes: Iterable[str] | None) -> bool:
@@ -256,6 +272,8 @@ class RemoteUniDLKeyProfile:
     verification: str = "saved"
     verified_at: int = 0
     key_prefix: str = ""
+    account_tier: str = ""
+    vault_manual_submit: bool | None = None
     scopes: list[str] = field(default_factory=list)
     daily_used: int = 0
     daily_limit: int = 0
@@ -384,6 +402,8 @@ class RemoteUniDLConfig:
 
     # Cached account metadata from last /v1/ping (mirrors active key)
     key_prefix: str = ""
+    account_tier: str = ""
+    vault_manual_submit: bool | None = None
     scopes: list[str] = field(default_factory=list)
     daily_used: int = 0
     daily_limit: int = 0
@@ -413,6 +433,10 @@ class RemoteUniDLConfig:
     @property
     def can_vault_write(self) -> bool:
         return _scopes_allow_vault_write(self.scopes)
+
+    @property
+    def can_manual_vault_write(self) -> bool:
+        return allows_manual_vault_write(self)
 
     @property
     def active_key_label(self) -> str:
@@ -545,6 +569,8 @@ def sync_active_fields(cfg: RemoteUniDLConfig, *, select: str | None = None) -> 
         cfg.activated = False
         cfg.api_key = ""
         cfg.key_prefix = ""
+        cfg.account_tier = ""
+        cfg.vault_manual_submit = None
         cfg.scopes = []
         cfg.daily_used = 0
         cfg.daily_limit = 0
@@ -562,6 +588,8 @@ def sync_active_fields(cfg: RemoteUniDLConfig, *, select: str | None = None) -> 
     cfg.activated = bool(cfg.endpoint) and not cfg.disconnected and active.verification not in {"expired", "denied"}
     cfg.api_key = active.api_key.strip() if cfg.activated else ""
     cfg.key_prefix = active.key_prefix
+    cfg.account_tier = str(active.account_tier or "").strip().lower()
+    cfg.vault_manual_submit = active.vault_manual_submit
     cfg.scopes = list(active.scopes)
     cfg.daily_used = int(active.daily_used)
     cfg.daily_limit = int(active.daily_limit)
@@ -650,6 +678,8 @@ def _parse_key_profiles(raw_keys: object) -> list[RemoteUniDLKeyProfile]:
                 api_key=api_key,
                 enabled=_bool(item.get("enabled"), True),
                 key_prefix=str(item.get("key_prefix") or "").strip(),
+                account_tier=str(item.get("account_tier") or item.get("tier") or "").strip().lower(),
+                vault_manual_submit=_opt_bool(item.get("vault_manual_submit")),
                 scopes=scopes,
                 **_quota_fields(item),
                 discovered_devices=_parse_discovered_devices(item.get("discovered_devices")),
@@ -711,6 +741,8 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
     svc_cookie_read = _clean_id_list(services_sec.get("cookie_read_allowed"))
     account_sec = section.get("account") if isinstance(section.get("account"), Mapping) else {}
     scopes = _clean_id_list(account_sec.get("scopes"))
+    account_tier = str(account_sec.get("tier") or account_sec.get("account_tier") or "").strip().lower()
+    vault_manual_submit = _opt_bool(account_sec.get("vault_manual_submit"))
 
     key_settings = (
         section.get("key_settings") if isinstance(section.get("key_settings"), Mapping) else {}
@@ -740,6 +772,8 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
                 auto_submit=legacy_submit,
                 auto_submit_explicit=legacy_has_explicit,
                 key_prefix=str(account_sec.get("key_prefix") or "").strip(),
+                account_tier=account_tier,
+                vault_manual_submit=vault_manual_submit,
                 scopes=scopes,
                 **_quota_fields(account_sec),
                 discovered_devices=discovered,
@@ -791,6 +825,8 @@ def load_remote_unidl(raw_root: Mapping[str, Any] | None) -> RemoteUniDLConfig:
         disabled_services=svc_disabled,
         cookie_read_allowed=svc_cookie_read,
         key_prefix=str(account_sec.get("key_prefix") or "").strip(),
+        account_tier=account_tier,
+        vault_manual_submit=vault_manual_submit,
         scopes=scopes,
         **_quota_fields(account_sec),
     )
@@ -802,7 +838,9 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
     if not cfg.keys and cfg.api_key.strip():
         cfg.keys.append(RemoteUniDLKeyProfile(
             id="default", label="Default", endpoint=cfg.endpoint, api_key=cfg.api_key,
-            enabled=cfg.activated, key_prefix=cfg.key_prefix, scopes=list(cfg.scopes),
+            enabled=cfg.activated, key_prefix=cfg.key_prefix,
+            account_tier=cfg.account_tier, vault_manual_submit=cfg.vault_manual_submit,
+            scopes=list(cfg.scopes),
             auto_submit=cfg.vault_auto_submit,
             auto_submit_explicit=bool(not cfg.vault_auto_submit and _scopes_allow_vault_write(cfg.scopes)),
             daily_used=cfg.daily_used, daily_limit=cfg.daily_limit, daily_remaining=cfg.daily_remaining,
@@ -824,6 +862,12 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
             "verification": p.verification,
             "verified_at": p.verified_at,
             "key_prefix": p.key_prefix if p.key_prefix and p.api_key not in p.key_prefix else "",
+            **({"account_tier": p.account_tier} if p.account_tier else {}),
+            **(
+                {"vault_manual_submit": bool(p.vault_manual_submit)}
+                if p.vault_manual_submit is not None
+                else {}
+            ),
             "scopes": list(p.scopes),
             "daily_used": int(p.daily_used),
             "daily_limit": int(p.daily_limit),
@@ -891,6 +935,12 @@ def serialize_remote_unidl(cfg: RemoteUniDLConfig) -> dict[str, Any]:
         },
         "account": {
             "key_prefix": cfg.key_prefix if cfg.api_key and cfg.api_key not in cfg.key_prefix else "",
+            **({"tier": cfg.account_tier} if cfg.account_tier else {}),
+            **(
+                {"vault_manual_submit": bool(cfg.vault_manual_submit)}
+                if cfg.vault_manual_submit is not None
+                else {}
+            ),
             "scopes": list(cfg.scopes),
             "daily_used": int(cfg.daily_used),
             "daily_limit": int(cfg.daily_limit),
@@ -958,6 +1008,8 @@ def upsert_key_profile(
             auto_submit=default_submit,
             auto_submit_explicit=False,
             key_prefix=status.key_prefix,
+            account_tier=str(status.tier or "").strip().lower(),
+            vault_manual_submit=status.vault_manual_submit,
             scopes=list(status.scopes),
             daily_used=int(status.daily_used),
             daily_limit=int(status.daily_limit),
@@ -1013,6 +1065,16 @@ def upsert_key_profile(
         target.api_key = token
         target.enabled = bool(enabled)
         target.key_prefix = status.key_prefix
+        if changed:
+            target.account_tier = str(status.tier or "").strip().lower()
+            target.vault_manual_submit = status.vault_manual_submit
+        else:
+            if status.tier:
+                target.account_tier = str(status.tier).strip().lower()
+            if status.vault_manual_submit is not None:
+                target.vault_manual_submit = status.vault_manual_submit
+            elif not now_write:
+                target.vault_manual_submit = False
         target.scopes = list(status.scopes)
         target.daily_used = int(status.daily_used)
         target.daily_limit = int(status.daily_limit)
@@ -1119,6 +1181,8 @@ def clear_activation(cfg: RemoteUniDLConfig) -> RemoteUniDLConfig:
     cfg.api_key = ""
     cfg.activated = False
     cfg.key_prefix = ""
+    cfg.account_tier = ""
+    cfg.vault_manual_submit = None
     cfg.scopes = []
     cfg.daily_used = 0
     cfg.daily_limit = 0
@@ -1195,6 +1259,62 @@ def build_runtime_cdm_entries(cfg: RemoteUniDLConfig) -> list[dict[str, Any]]:
             }
         )
     return entries
+
+
+def allows_manual_vault_write(
+    cfg: RemoteUniDLConfig,
+    *,
+    account_tier_hint: str = "",
+) -> bool:
+    """Whether the active Remote UniDL account may manually upload keys via Add Keys."""
+    if not cfg.is_active or not cfg.vault_enabled or not cfg.can_vault_write:
+        return False
+    if cfg.vault_manual_submit is not None:
+        return bool(cfg.vault_manual_submit)
+    tier = str(cfg.account_tier or "").strip().lower()
+    if tier:
+        return tier in _MANUAL_VAULT_TIERS
+    hint = str(account_tier_hint or "").strip().lower()
+    if hint:
+        return hint in _MANUAL_VAULT_TIERS
+    # Pre-upgrade YAML without cached tier or OAuth hint: allow showing the option for
+    # writable keys while the server still strictly enforces the account tier.
+    return True
+
+
+def build_manual_vault_spec(
+    cfg: RemoteUniDLConfig,
+    *,
+    account_tier_hint: str = "",
+) -> dict[str, Any] | None:
+    """Synthesize an explicit-push Remote UniDL vault spec for manual uploads.
+
+    Unlike :func:`build_runtime_vault_spec`, manual upload is an explicit user action
+    in Add Keys and therefore permits pushing even when ``vault_auto_submit`` is off,
+    as long as Remote UniDL Vault is enabled and the account tier/scopes allow it.
+    """
+    active = active_key_profile(cfg)
+    effective_hint = "" if (active is not None and active.is_custom_endpoint) else account_tier_hint
+    if not allows_manual_vault_write(cfg, account_tier_hint=effective_hint):
+        return None
+    try:
+        base = normalize_cloud_server_url(cfg.endpoint, require_https=True).rstrip("/")
+    except Exception:
+        return None
+    return {
+        "name": REMOTE_UNIDL_VAULT_NAME,
+        "type": "api",
+        "uri": f"{base}/vault",
+        "token": cfg.api_key.strip(),
+        "no_push": False,
+        "no_pull": not cfg.vault_auto_lookup,
+        "backfill_local": bool(cfg.vault_backfill_local),
+        "priority": cfg.vault_priority,
+        "timeout": cfg.vault_timeout,
+        "enabled": True,
+        "always_active": True,
+        "managed_by": "remote_unidl",
+    }
 
 
 def build_runtime_vault_spec(cfg: RemoteUniDLConfig) -> dict[str, Any] | None:
