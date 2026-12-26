@@ -1025,6 +1025,7 @@ class TextWidget(ManualStep, AskWidget):
 
     def _start_callback_watcher(self, spec: Any) -> None:
         from ..core.browser_callback import BrowserCallbackWatcher, is_desktop_session
+        from ..core.scheme_callback import custom_scheme_redirect_uris
 
         factory = getattr(self, "_callback_watcher_factory", None)
         is_headless = bool(getattr(self.app, "is_headless", False))
@@ -1037,23 +1038,74 @@ class TextWidget(ManualStep, AskWidget):
                 )
             return
 
-        if not is_headless and desktop and getattr(spec, "auto_open", True):
-            url = str(getattr(spec, "authorize_url", "") or self.link() or "")
-            if url.startswith(("http://", "https://")):
+        cache_dir = getattr(getattr(getattr(self.app, "config", None), "paths", None), "cache", None)
+        needs_scheme_setup = (
+            factory is None
+            and not is_headless
+            and desktop
+            and getattr(spec, "extra_poll", None) is None
+            and getattr(spec, "watch_browsers", True)
+            and bool(custom_scheme_redirect_uris(getattr(spec, "redirect_uris", ()) or ()))
+        )
+        should_auto_open = (
+            not is_headless
+            and desktop
+            and bool(getattr(spec, "auto_open", True))
+        )
+        open_target = str(getattr(spec, "authorize_url", "") or self.link() or "")
+
+        def _open_browser() -> None:
+            if self._answered or self._cb_stop.is_set():
+                return
+            if open_target.startswith(("http://", "https://")):
                 opener = getattr(self.app, "open_url", None)
                 if callable(opener):
                     try:
-                        opener(url)
+                        opener(open_target)
                     except Exception:
                         pass
+
+        if needs_scheme_setup:
+            self._set_callback_status(
+                f"[$accent]●[/] [$dim]{visual_markup(tr('ask.callback.preparing', default='Preparing browser callback receiver...'))}[/]"
+            )
+        elif should_auto_open:
+            _open_browser()
 
         self._cb_stop.clear()
 
         def _watch() -> None:
             watcher = None
             try:
-                watcher = factory(spec) if callable(factory) else BrowserCallbackWatcher(spec)
+                watcher = (
+                    factory(spec)
+                    if callable(factory)
+                    else BrowserCallbackWatcher(spec, cache_dir=cache_dir)
+                )
                 self._cb_watcher = watcher
+                if self._cb_stop.is_set() or self._answered:
+                    return
+                if needs_scheme_setup:
+                    ready_markup = (
+                        f"[$accent]●[/] [$dim]{visual_markup(tr('ask.callback.watching', default='Waiting for browser callback (auto-login) — or paste the final URL below'))}[/]"
+                    )
+                    if getattr(watcher, "scheme_capture_error", ""):
+                        ready_markup = (
+                            f"[$warn]![/] [$dim]{visual_markup(tr('ask.callback.watching', default='Waiting for browser callback (auto-login) — or paste the final URL below'))}[/]"
+                        )
+
+                    def _ready_and_open() -> None:
+                        if self._answered or self._cb_stop.is_set():
+                            return
+                        self._set_callback_status(ready_markup)
+                        if should_auto_open:
+                            _open_browser()
+
+                    try:
+                        self.app.call_from_thread(_ready_and_open)
+                    except Exception:
+                        pass
+
                 while not self._cb_stop.is_set() and not self._answered:
                     match = watcher.poll()
                     if match is not None:
@@ -1081,7 +1133,7 @@ class TextWidget(ManualStep, AskWidget):
                         except Exception:
                             pass
                         return
-                    self._cb_stop.wait(0.75)
+                    self._cb_stop.wait(0.35)
             except Exception:
                 pass
             finally:

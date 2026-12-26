@@ -1476,6 +1476,15 @@ def _release_scheduled(service, playback, log) -> None:
             log(f"Could not release scheduled playback: {redact(str(exc))}")
 
 
+def _release_scheduled_after_license(service, playback, log) -> None:
+    release = getattr(service, "release_playback_after_license", None)
+    if callable(release) and getattr(release, "__func__", None) is not Service.release_playback_after_license:
+        try:
+            release(playback, log)
+        except Exception as exc:
+            log(f"Could not release scheduled playback after license: {redact(str(exc))}")
+
+
 def _deliver_playback(
     engine: Engine,
     service: Service,
@@ -1521,7 +1530,10 @@ def _deliver_playback(
                 raise ScheduleNotReleased(f"Waiting for required tracks: {selection_error}")
             raise ScheduleError(selection_error)
         _stage("keys")
-        engine.resolve_keys(playback, service, tracks, settings)
+        try:
+            engine.resolve_keys(playback, service, tracks, settings)
+        finally:
+            _release_scheduled_after_license(service, playback, log)
         sync_sidecars = getattr(engine, "sync_sidecar_selection", None)
         if callable(sync_sidecars):
             sync_sidecars(playback, tracks)

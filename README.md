@@ -7,6 +7,9 @@
 </p>
 
 <p align="center">
+  <a href="https://docs.unidl.net/">
+    <img src="https://img.shields.io/badge/Docs-User%20Manual-09090B?logo=readthedocs&logoColor=white" alt="UniDL User Manual">
+  </a>
   <a href="https://discord.gg/ZpVqyZXdG">
     <img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white" alt="Join the UniDL Discord community">
   </a>
@@ -166,7 +169,8 @@ tests/                 offline contract and integration tests
 
 ## Documentation
 
-Start with [docs/README.md](docs/README.md):
+- **Online User Manual (Illustrated · EN / 简体中文)**: **[docs.unidl.net](https://docs.unidl.net/)** — step-by-step installation, TUI screenshots, Cloud Portal & Remote Services setup, track selection, schedules, and troubleshooting.
+- **Repository technical docs**: Start with [docs/README.md](docs/README.md):
 
 - **Getting started**: [Requirements & installation](docs/requirements.md) · [Configuration](docs/configuration.md) · [Settings](docs/settings.md) · [Readiness](docs/readiness.md)
 - **TUI & workflows**: [Interface](docs/interface.md) · [UI design](docs/ui-design.md) · [Experimental home](docs/home-interface.md) · [Scheduled downloads & Upcoming Radar](docs/scheduled-downloads.md) · [Availability lookup](docs/availability.md) · [Mixed import queue](docs/import-queue.md) · [Internationalization](docs/i18n.md)

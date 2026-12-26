@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
 
 from textual.app import ComposeResult
@@ -16,9 +18,56 @@ from .chrome import CloseMark
 from .logline import safe_terminal_text
 
 _MAX_README_BYTES = 128 * 1024
+_REMOTE_HELP_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_REMOTE_HELP_LOCK = threading.Lock()
+_REMOTE_HELP_TTL_SECONDS = 300.0
+_REMOTE_HELP_MISS_TTL_SECONDS = 60.0
 
 
-def remote_service_help(service: object) -> str | None:
+def _remote_help_key(service: object) -> tuple[str, str] | None:
+    server = getattr(service, "REMOTE_SERVER_SPEC", None)
+    sid = str(getattr(service, "REMOTE_SERVICE_ID", "") or getattr(service, "ID", "") or "").strip().lower()
+    endpoint = str(getattr(server, "endpoint", "") or getattr(service, "REMOTE_ENDPOINT", "") or "").strip().rstrip("/")
+    if not sid or not endpoint:
+        return None
+    return endpoint, sid
+
+
+def cached_remote_service_help(service: object) -> str | None:
+    """Return cached remote README Markdown if fresh, else ``None``."""
+    key = _remote_help_key(service)
+    if key is None:
+        return None
+    with _REMOTE_HELP_LOCK:
+        entry = _REMOTE_HELP_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, markdown = entry
+        if expires_at <= time.monotonic():
+            _REMOTE_HELP_CACHE.pop(key, None)
+            return None
+        return markdown
+
+
+def fetch_remote_service_help(service: object, *, ttl_seconds: float = _REMOTE_HELP_TTL_SECONDS) -> str:
+    """Fetch and cache the server-bundled README Markdown for a remote service."""
+    key = _remote_help_key(service)
+    server = getattr(service, "REMOTE_SERVER_SPEC", None)
+    if key is None or server is None:
+        return ""
+    cached = cached_remote_service_help(service)
+    if cached is not None:
+        return cached
+    from ..core.remote_service import fetch_service_help
+
+    markdown = fetch_service_help(server, key[1])
+    ttl = ttl_seconds if markdown else _REMOTE_HELP_MISS_TTL_SECONDS
+    with _REMOTE_HELP_LOCK:
+        _REMOTE_HELP_CACHE[key] = (time.monotonic() + ttl, markdown)
+    return markdown
+
+
+def remote_service_help(service: object, readme_markdown: str = "") -> str | None:
     """Build a read-only Markdown overview for a URSP v1 remote service proxy."""
     if not getattr(service, "IS_REMOTE", False):
         return None
@@ -32,11 +81,7 @@ def remote_service_help(service: object) -> str | None:
     desc_obj = getattr(service, "REMOTE_DESCRIPTOR", None)
     description = str(getattr(desc_obj, "description", "") or "").strip()
     hooks = list(getattr(desc_obj, "hooks", ()) or ())
-    lines = [
-        f"# {name} (Remote)",
-        "",
-        description or "Cloud-brain remote service executing all provider HTTP locally via URSP v1.",
-        "",
+    meta_lines = [
         f"- **Source**: {source}",
         f"- **Endpoint**: `{endpoint}`",
         f"- **Version**: `{version}`",
@@ -45,14 +90,26 @@ def remote_service_help(service: object) -> str | None:
         f"- **Declared Permissions**: {', '.join(f'`{p}`' for p in perms) or '*(none)*'}",
     ]
     if hooks:
-        lines.append(f"- **Supported Hooks**: {', '.join(f'`{h}`' for h in hooks)}")
-    lines.extend(
+        meta_lines.append(f"- **Supported Hooks**: {', '.join(f'`{h}`' for h in hooks)}")
+    meta_lines.extend(
         [
             "",
             "> All provider network requests (login, catalog, manifest, license, and media download)",
             "> run through your local network, proxy/VPN, and selected CDM (local or remote).",
         ]
     )
+    readme = str(readme_markdown or "").strip()
+    if readme:
+        parts = [readme] if readme.lstrip().startswith("# ") else [f"# {name} (Remote)", "", readme]
+        parts.extend(["", "---", "", "## Remote Connection", "", *meta_lines])
+        return safe_terminal_text("\n".join(parts))
+    lines = [
+        f"# {name} (Remote)",
+        "",
+        description or "Cloud-brain remote service executing all provider HTTP locally via URSP v1.",
+        "",
+        *meta_lines,
+    ]
     return safe_terminal_text("\n".join(lines))
 
 
@@ -109,6 +166,11 @@ class ServiceHelpScreen(ModalScreen[None]):
 
     def on_mount(self) -> None:
         self.query_one("#service-help-scroll", VerticalScroll).focus()
+
+    def set_document(self, document: str) -> None:
+        self.document = document
+        if self.is_mounted:
+            self.query_one("#service-help-document", Markdown).update(document)
 
     def action_close(self) -> None:
         self.dismiss(None)

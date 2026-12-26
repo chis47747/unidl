@@ -386,6 +386,11 @@ def host_matches_pattern(
 
 
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+# RFC 6052 Well-Known NAT64 prefix (64:ff9b::/96) used by IPv6-only/DNS64
+# mobile and ISP networks to reach public IPv4 hosts. Unwrapped only for
+# validated domain DNS results so the embedded IPv4 address still undergoes
+# every private/loopback/link-local/metadata/CGNAT check.
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 # Non-LAN special-use IPv4 pools commonly returned by local TUN Fake-IP or
 # VPN SmartPlay/SmartDNS transparent proxy resolvers for validated public
 # hostnames (still strictly rejected as raw IP literals):
@@ -411,8 +416,11 @@ def is_forbidden_ip(ip_str: str, *, allow_fake_ip_tun: bool = False) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif allow_fake_ip_tun and addr in _NAT64_WELL_KNOWN_NET:
+            addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     if allow_fake_ip_tun and _is_fake_ip_tun_address(addr):
         return False
     if (

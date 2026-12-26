@@ -322,8 +322,12 @@ class AskHost(Screen):
             self.action_service_help()
 
     def action_service_help(self) -> None:
+        import threading
+
         from .service_help import (
             ServiceHelpScreen,
+            cached_remote_service_help,
+            fetch_remote_service_help,
             read_service_help,
             remote_service_help,
             service_readme,
@@ -331,10 +335,31 @@ class AskHost(Screen):
 
         if not self.query("#service-help-button"):
             return
-        remote_doc = remote_service_help(self.service)
-        if remote_doc is not None:
+        if getattr(self.service, "IS_REMOTE", False):
+            cached_md = cached_remote_service_help(self.service)
+            remote_doc = remote_service_help(self.service, cached_md or "")
+            if remote_doc is None:
+                return
             title = f"{self.service.NAME} (Remote)"
-            self.app.push_screen(ServiceHelpScreen(title, remote_doc))
+            screen = ServiceHelpScreen(title, remote_doc)
+            self.app.push_screen(screen)
+            if cached_md is None:
+                app = self.app
+                svc = self.service
+
+                def _load_readme() -> None:
+                    md = fetch_remote_service_help(svc)
+                    if not md:
+                        return
+                    merged = remote_service_help(svc, md)
+                    if not merged:
+                        return
+                    try:
+                        app.call_from_thread(screen.set_document, merged)
+                    except RuntimeError:
+                        pass
+
+                threading.Thread(target=_load_readme, daemon=True).start()
             return
         path = service_readme(self.service)
         try:

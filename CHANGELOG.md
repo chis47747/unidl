@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.0.3] - 2026-12-26
+
+### Browser sign-in
+
+- Added temporary OS URL-scheme registration on macOS, Windows, and Linux so custom app OAuth redirects from desktop browsers return straight to UniDL and clean up after themselves.
+- Held off launching the browser until the custom-scheme handler is ready, showed a short preparing notice in the prompt, and sped up callback polling.
+
+### Remote services and networking
+
+- Loaded remote services' bundled README notes inside the Help (`?`) screen instead of showing connection details alone.
+- Released active remote playback sessions reliably after key resolution, even when a step fails or gets cancelled.
+- Unwrapped NAT64 (`64:ff9b::/96`) addresses during remote service endpoint checks so connections work smoothly on IPv6-only and DNS64 mobile networks.
+
+### Documentation
+
+- Linked the new online user manual at `docs.unidl.net` from both README guides.
+
 ## [3.0.2] - 2026-12-25
 
 ### Key vault

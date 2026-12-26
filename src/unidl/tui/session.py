@@ -3348,7 +3348,6 @@ class SessionController:
                 self.post_status(tr("delivery.status.resolving_keys"))
                 self.engine.resolve_keys(playback, self.service, tracks, self.settings)
                 self._require_content_keys(playback, tracks)
-                self._release_playback_after_license(playback)
             except Exception as exc:
                 if self.cancel_requested:
                     return CANCELLED, "cancelled"
@@ -3359,6 +3358,8 @@ class SessionController:
                     "streams, and an expired session cannot request a license.",
                 )
                 return FAILED, "key acquisition failed"
+            finally:
+                self._release_playback_after_license(playback)
 
         def report_keys() -> None:
             if playback.drm is not None and playback.drm.license_url:
@@ -3488,7 +3489,6 @@ class SessionController:
                     license_tracks=selected_inventory if action == "after" else None,
                 )
                 self._require_content_keys(playback, selected_inventory)
-                self._release_playback_after_license(playback)
             except Exception as exc:
                 if self.cancel_requested:
                     return CANCELLED, "cancelled"
@@ -3499,6 +3499,8 @@ class SessionController:
                     "streams, and an expired session cannot request a license.",
                 )
                 return FAILED, "key acquisition failed"
+            finally:
+                self._release_playback_after_license(playback)
             report_keys()
             self.post_status("")
 
@@ -3560,7 +3562,6 @@ class SessionController:
                                 license_tracks=selected_inventory if action == "after" else None,
                             )
                             self._require_content_keys(playback, selected_inventory)
-                            self._release_playback_after_license(playback)
                         except Exception as exc:
                             if self.cancel_requested:
                                 return CANCELLED, "cancelled"
@@ -3571,6 +3572,8 @@ class SessionController:
                                 "streams, and an expired session cannot request a license.",
                             )
                             return FAILED, "key acquisition failed"
+                        finally:
+                            self._release_playback_after_license(playback)
                         report_keys()
                         self.post_status("")
                     if actual := _actual_video_line(tracks):

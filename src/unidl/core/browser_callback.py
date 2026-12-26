@@ -51,6 +51,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .browser_cookies import _open_snapshot_sqlite, _snapshot_sqlite, discover_firefox_profiles
+from .scheme_callback import (
+    SchemeCallbackCapture,
+    SchemeCaptureUnavailable,
+    custom_scheme_redirect_uris,
+    default_scheme_cache_dir,
+)
 
 DEFAULT_CAPTURE_TIMEOUT = 600.0
 _MAX_URL_LENGTH = 16_384
@@ -785,6 +791,9 @@ class BrowserCallbackWatcher:
         active_tabs_probe: Any | None = None,
         clipboard_reader: Callable[[], str | None] | None = None,
         started_at: float | None = None,
+        cache_dir: Path | None = None,
+        scheme_capture: Any | None = None,
+        enable_scheme_capture: bool | None = None,
     ) -> None:
         self.spec = spec
         self.started_at = time.time() if started_at is None else float(started_at)
@@ -804,10 +813,57 @@ class BrowserCallbackWatcher:
             if clipboard_reader is not None
             else (_default_clipboard_reader if spec.watch_clipboard else None)
         )
+        self._scheme_capture: Any | None = None
+        self.scheme_capture_active: bool = False
+        self.scheme_capture_error: str = ""
         self._closed = False
         self._baseline_clip_hash: str | None = None
         self._baseline_url_hashes: set[str] = set()
+        self._start_scheme_capture(
+            cache_dir=cache_dir,
+            scheme_capture=scheme_capture,
+            enable_scheme_capture=enable_scheme_capture,
+        )
         self._seed_baselines()
+
+    def _start_scheme_capture(
+        self,
+        *,
+        cache_dir: Path | None,
+        scheme_capture: Any | None,
+        enable_scheme_capture: bool | None,
+    ) -> None:
+        custom_uris = custom_scheme_redirect_uris(self.spec.redirect_uris)
+        if not custom_uris:
+            return
+        if scheme_capture is not None:
+            candidate = scheme_capture
+        else:
+            should_enable = (
+                bool(enable_scheme_capture)
+                if enable_scheme_capture is not None
+                else (
+                    self.spec.watch_browsers
+                    and self.spec.extra_poll is None
+                    and is_desktop_session()
+                )
+            )
+            if not should_enable:
+                return
+            candidate = SchemeCallbackCapture(
+                default_scheme_cache_dir(cache_dir),
+                redirect_uris=custom_uris,
+            )
+        try:
+            candidate.start()
+        except SchemeCaptureUnavailable as exc:
+            self.scheme_capture_error = str(exc)
+            return
+        except Exception as exc:
+            self.scheme_capture_error = str(exc)
+            return
+        self._scheme_capture = candidate
+        self.scheme_capture_active = True
 
     def _seed_baselines(self) -> None:
         """Snapshot pre-existing clipboard and open tabs so stale callbacks never auto-fire."""
@@ -967,6 +1023,23 @@ class BrowserCallbackWatcher:
                             return match
         return None
 
+    def _poll_scheme_capture(self) -> BrowserCallbackMatch | None:
+        capture = self._scheme_capture
+        if capture is None:
+            return None
+        try:
+            candidate = capture.poll(validator=lambda url: matches_callback_url(url, self.spec))
+        except TypeError:
+            try:
+                candidate = capture.poll()
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if not candidate:
+            return None
+        return self._accept(str(candidate), "App callback", allow_baseline=True)
+
     def _poll_extra(self) -> BrowserCallbackMatch | None:
         callback = getattr(self.spec, "extra_poll", None)
         if not callable(callback):
@@ -983,6 +1056,9 @@ class BrowserCallbackWatcher:
         """Run one non-blocking detection sweep across all enabled layers."""
         if self._closed or self.expired:
             return None
+        match = self._poll_scheme_capture()
+        if match is not None:
+            return match
         match = self._poll_extra()
         if match is not None:
             return match
@@ -998,6 +1074,13 @@ class BrowserCallbackWatcher:
         if self._closed:
             return
         self._closed = True
+        capture, self._scheme_capture = self._scheme_capture, None
+        self.scheme_capture_active = False
+        if capture is not None:
+            try:
+                capture.close()
+            except Exception:
+                pass
         try:
             self._tabs_probe.close()
         except Exception:

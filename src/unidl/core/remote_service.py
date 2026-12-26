@@ -554,6 +554,56 @@ def fetch_server_services(
     return server_name, descriptors
 
 
+_MAX_HELP_MARKDOWN_CHARS = 128 * 1024
+
+
+def fetch_service_help(
+    server: RemoteServiceServerSpec,
+    service_id: str,
+    *,
+    session: requests.Session | None = None,
+    timeout: float = 5.0,
+) -> str:
+    """Fetch optional service README Markdown from ``GET {endpoint}/v1/services/{id}/help``."""
+    sid = str(service_id or "").strip().lower()
+    if not sid or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", sid):
+        return ""
+    try:
+        base = _check_server_url(server.endpoint, allow_http=server.allow_http)
+    except UrspProtocolError:
+        return ""
+    http = NetworkSession() if session is None else session
+    if session is None:
+        http.trust_env = False
+    try:
+        resp = http.request(
+            "GET",
+            f"{base}/v1/services/{sid}/help",
+            headers=_ursp_headers(server.token),
+            timeout=max(2.0, min(15.0, float(timeout))),
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        return ""
+    finally:
+        if session is None:
+            http.close()
+    if resp.status_code != 200:
+        return ""
+    try:
+        payload = resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(payload, Mapping) or str(payload.get("protocol") or "") != URSP_PROTOCOL:
+        return ""
+    markdown = payload.get("markdown")
+    if not isinstance(markdown, str):
+        return ""
+    if len(markdown) > _MAX_HELP_MARKDOWN_CHARS:
+        markdown = markdown[:_MAX_HELP_MARKDOWN_CHARS]
+    return markdown.strip()
+
+
 # ------------------------------------------------------- client effect exec
 
 
@@ -1265,6 +1315,8 @@ def _apply_remote_drm_context_fields(context: dict[str, Any], raw_drm: Mapping[s
             context["local_drm_authorizations"] = cleaned_auths
     if raw_drm.get("selected_license_pssh"):
         context["selected_license_pssh"] = True
+    if raw_drm.get("release_after_license") is True:
+        context["release_after_license"] = True
     if raw_drm.get("init_data_complete") is True:
         # A service completed an explicit local probe plan; do not scan the ladder again.
         context["selected_license_pssh"] = True
@@ -3101,6 +3153,7 @@ class RemoteServiceProxy(Service):
         client = self._active_client
         if client is None or not client.session_id:
             raise CdmError("Remote service session is not active for license exchange")
+        drm.context["_remote_license_requested"] = True
         res = client.run_hook_to_completion(
             hook="license",
             payload={
@@ -3125,6 +3178,7 @@ class RemoteServiceProxy(Service):
         client = self._active_client
         if client is None or not client.session_id:
             raise CdmError("Remote service session is not active for PlayReady license exchange")
+        drm.context["_remote_license_requested"] = True
         res = client.run_hook_to_completion(
             hook="license",
             payload={
@@ -3174,6 +3228,41 @@ class RemoteServiceProxy(Service):
                 client.run_hook_to_completion(hook="release", payload={"playback_handle": handle}, log=log)
             except Exception:
                 LOG.debug("Remote playback release failed")
+
+    def release_playback_after_license(self, playback: Playback, log: Callable[[str], None]) -> None:
+        client = self._active_client
+        desc = self.REMOTE_DESCRIPTOR
+        if (
+            client is None
+            or not client.session_id
+            or desc is None
+            or "release" not in desc.hooks
+            or playback.from_export
+        ):
+            return
+        targets = [playback, *self._playback_variants.get(id(playback), ())]
+        handles: list[str] = []
+        for target in targets:
+            drm = getattr(target, "drm", None)
+            if (
+                drm is not None
+                and drm.context.pop("_remote_license_requested", False)
+                and drm.context.get("release_after_license")
+            ):
+                handle = self._playback_handle_for(target)
+                if handle:
+                    handles.append(handle)
+        if not handles:
+            return
+        for handle in dict.fromkeys(handles):
+            try:
+                client.run_hook_to_completion(
+                    hook="release",
+                    payload={"playback_handle": handle, "phase": "after_license"},
+                    log=log,
+                )
+            except Exception:
+                LOG.debug("Remote post-license playback release failed")
 
     def release_playback(self, playback: Playback, log: Callable[[str], None]) -> None:
         client = self._active_client

@@ -7,6 +7,9 @@
 </p>
 
 <p align="center">
+  <a href="https://docs.unidl.net/zh/">
+    <img src="https://img.shields.io/badge/Docs-在线使用手册-09090B?logo=readthedocs&logoColor=white" alt="UniDL 在线图文使用手册">
+  </a>
   <a href="https://discord.gg/ZpVqyZXdG">
     <img src="https://img.shields.io/badge/Discord-加入社区-5865F2?logo=discord&logoColor=white" alt="加入 UniDL Discord 社区">
   </a>
@@ -166,7 +169,8 @@ tests/                 离线契约测试与集成测试
 
 ## 文档导航
 
-完整索引见 [docs/README.md](docs/zh-CN/README.md)：
+- **在线图文使用手册（中英双语）**：**[docs.unidl.net/zh/](https://docs.unidl.net/zh/)** —— 含实机界面截图、安装指南、云端门户与 Remote Services 接入、选轨下载、定时追更与故障排查。
+- **仓库内技术文档**：完整索引见 [docs/README.md](docs/zh-CN/README.md)：
 
 - **入门与配置**：[环境要求与安装](docs/zh-CN/requirements.md) · [静态配置](docs/zh-CN/configuration.md) · [三级设置](docs/zh-CN/settings.md) · [就绪检查](docs/zh-CN/readiness.md)
 - **界面与效率功能**：[界面说明](docs/zh-CN/interface.md) · [UI 设计规范](docs/zh-CN/ui-design.md) · [实验版搜索首页](docs/zh-CN/home-interface.md) · [定时下载与即将上映雷达](docs/zh-CN/scheduled-downloads.md) · [JustWatch 片源查询](docs/zh-CN/availability.md) · [混合导入队列](docs/zh-CN/import-queue.md) · [多语言本地化](docs/zh-CN/i18n.md)
