@@ -14,7 +14,12 @@ from urllib.parse import urlparse
 from .embedding import current_download_runtime, managed_run
 from .models import SegmentInfo, StreamInfo
 from .sample_aes_samples import decrypt_aac, decrypt_ac3, decrypt_eac3, decrypt_ts
-from .utils import WINDOWS_INTERMEDIATE_PATH_LIMIT, bounded_path, safe_temp_root
+from .utils import (
+    WINDOWS_INTERMEDIATE_PATH_LIMIT,
+    bounded_path,
+    packed_hls_audio_extension,
+    safe_temp_root,
+)
 
 if TYPE_CHECKING:
     from .postprocess import RawKey
@@ -57,7 +62,11 @@ def _extension(stream: StreamInfo) -> str:
     extension = (stream.extension or "").lower().lstrip(".")
     if not extension and stream.segments:
         extension = Path(urlparse(stream.segments[0].url).path).suffix.lower().lstrip(".")
-    return "eac3" if extension == "ec3" else extension
+    if extension in {"ec3", "ac3", "eac3", "aac"} or (
+        extension == "es" and getattr(stream, "media_type", None) == "audio"
+    ):
+        return packed_hls_audio_extension(getattr(stream, "codecs", None), extension) or extension
+    return extension
 
 
 def _segment_key(segment: SegmentInfo, keys: Sequence[RawKey]) -> bytes:

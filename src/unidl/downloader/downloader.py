@@ -63,6 +63,7 @@ from .utils import (
     bounded_child_path,
     bounded_path,
     is_url,
+    packed_hls_audio_extension,
     safe_temp_root,
     source_path,
     unique_path,
@@ -4687,8 +4688,11 @@ def _default_extension(stream: StreamInfo) -> str:
     extension = (stream.extension or "").lower()
     if extension == "bbts":
         return "ts"
-    if extension == "ec3":
-        return "eac3"
+    if extension in {"ec3", "ac3", "eac3", "aac"} or (
+        extension == "es" and getattr(stream, "media_type", None) == "audio"
+    ):
+        if packed := packed_hls_audio_extension(getattr(stream, "codecs", None), extension):
+            return packed
     if extension in {"ts", "mp3", "flac", "m4a", "mp4", "aac", "ac3", "eac3", "vtt", "srt", "ass", "ssa", "ttml", "webm"}:
         return extension
     if stream.media_type in {"subtitle", "subtitles", "text"}:

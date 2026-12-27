@@ -47,6 +47,8 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -497,6 +499,11 @@ class _LaunchServices:
         finally:
             self.cf.CFRelease(url)
 
+    def unregister(self, app: Path) -> None:
+        tool = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([tool, "-u", str(app)], timeout=5, capture_output=True, check=False)
+
 
 def _has_xcode_clt_swiftc() -> bool:
     """True when swiftc can run without triggering macOS's CLT install popup."""
@@ -668,11 +675,11 @@ def _mac_install_receiver(
                 exe_name = str(existing.get("CFBundleExecutable") or "receiver")
                 exe_path = app / "Contents" / "MacOS" / exe_name
                 if existing.get("UniDLSourceHash") == binary_digest and exe_path.is_file():
-                    if set(schemes).issubset(existing_schemes):
+                    if set(schemes) == existing_schemes:
                         return app
                     reuse_binary = True
 
-        merged_schemes = sorted(existing_schemes | set(schemes))
+        merged_schemes = sorted(set(schemes))
         if reuse_binary:
             with info_path.open("rb") as handle:
                 info = plistlib.load(handle)
@@ -782,39 +789,16 @@ def _win_notify_assoc_changed() -> None:
         pass
 
 
-def _winreg_read_default(reg: Any, subkey: str) -> tuple[bool, str | None]:
+def _winreg_value(reg: Any, path: str, name: str = "") -> tuple[bool, tuple | None]:
+    """An absent key, a key without a value, and an empty string are distinct."""
     try:
-        with reg.OpenKey(reg.HKEY_CURRENT_USER, subkey, 0, reg.KEY_READ) as key:
-            value, _ = reg.QueryValueEx(key, "")
-            return True, str(value) if value is not None else ""
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, path, 0, reg.KEY_READ) as key:
+            try:
+                return True, reg.QueryValueEx(key, name)
+            except FileNotFoundError:
+                return True, None
     except FileNotFoundError:
         return False, None
-    except OSError:
-        return True, None
-
-
-def _winreg_snapshot(reg: Any, scheme: str) -> dict[str, Any]:
-    base = rf"Software\Classes\{_valid_scheme(scheme)}"
-    cmd_key = rf"{base}\shell\open\command"
-    root_exists, root_default = _winreg_read_default(reg, base)
-    url_protocol: str | None = None
-    if root_exists:
-        try:
-            with reg.OpenKey(reg.HKEY_CURRENT_USER, base, 0, reg.KEY_READ) as key:
-                val, _ = reg.QueryValueEx(key, "URL Protocol")
-                url_protocol = str(val) if val is not None else ""
-        except OSError:
-            url_protocol = None
-    cmd_exists, cmd_default = _winreg_read_default(reg, cmd_key)
-    return {
-        "base": base,
-        "cmd_key": cmd_key,
-        "root_exists": root_exists,
-        "root_default": root_default,
-        "url_protocol": url_protocol,
-        "cmd_exists": cmd_exists,
-        "cmd_default": cmd_default,
-    }
 
 
 def _winreg_register(
@@ -825,65 +809,60 @@ def _winreg_register(
     root_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     snapshots: dict[str, dict[str, Any]] = {}
-    root_norm = str(root_dir).lower() if root_dir is not None else ""
-    for scheme in schemes:
-        clean = _valid_scheme(scheme)
-        snap = _winreg_snapshot(reg, clean)
-        # If an earlier crashed UniDL session left its own receiver entry behind,
-        # treat it as absent so close() cleans the registry cleanly.
-        if (
-            root_norm
-            and snap["root_exists"]
-            and snap["cmd_default"]
-            and root_norm in str(snap["cmd_default"]).lower()
-        ):
-            snap["root_exists"] = False
-            snap["cmd_exists"] = False
-        snapshots[clean] = snap
-        base = snap["base"]
-        cmd_key = snap["cmd_key"]
-        with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, base, 0, reg.KEY_WRITE) as key:
-            reg.SetValueEx(key, "", 0, reg.REG_SZ, _DISPLAY_NAME)
-            reg.SetValueEx(key, "URL Protocol", 0, reg.REG_SZ, "")
-        with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, cmd_key, 0, reg.KEY_WRITE) as key:
-            reg.SetValueEx(key, "", 0, reg.REG_SZ, command)
-    _win_notify_assoc_changed()
-    return snapshots
+    try:
+        for scheme in schemes:
+            clean = _valid_scheme(scheme)
+            base = rf"Software\Classes\{clean}"
+            cmd_key = rf"{base}\shell\open\command"
+            paths = (cmd_key, rf"{base}\shell\open", rf"{base}\shell", base)
+            missing = [path for path in paths if not _winreg_value(reg, path)[0]]
+            original = _winreg_value(reg, cmd_key)[1]
+            stale = bool(original and root_dir and str(root_dir).lower() in str(original[0]).lower())
+            changes: list[tuple] = []
+            snapshots[clean] = {
+                "cmd_key": cmd_key, "command": command, "original": original,
+                "missing": paths if stale else missing, "changes": changes,
+            }
+            for path, name, value in (
+                (base, "", _DISPLAY_NAME), (base, "URL Protocol", ""), (cmd_key, "", command),
+            ):
+                prior = _winreg_value(reg, path, name)[1]
+                with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, path, 0, reg.KEY_WRITE) as key:
+                    changes.append((path, name, value, None if stale else prior))
+                    reg.SetValueEx(key, name, 0, reg.REG_SZ, value)
+            snapshots[clean]["installed"] = True
+        _win_notify_assoc_changed()
+        return snapshots
+    except BaseException:
+        _winreg_restore(reg, snapshots)
+        raise
 
 
 def _winreg_restore(reg: Any, snapshots: dict[str, dict[str, Any]]) -> None:
     for snap in snapshots.values():
-        base = snap["base"]
-        cmd_key = snap["cmd_key"]
         try:
-            if snap["root_exists"]:
-                with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, base, 0, reg.KEY_WRITE) as key:
-                    if snap["root_default"] is not None:
-                        reg.SetValueEx(key, "", 0, reg.REG_SZ, snap["root_default"])
-                    if snap["url_protocol"] is not None:
-                        reg.SetValueEx(key, "URL Protocol", 0, reg.REG_SZ, snap["url_protocol"])
-                    else:
-                        try:
-                            reg.DeleteValue(key, "URL Protocol")
-                        except OSError:
-                            pass
-                if snap["cmd_exists"] and snap["cmd_default"] is not None:
-                    with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, cmd_key, 0, reg.KEY_WRITE) as key:
-                        reg.SetValueEx(key, "", 0, reg.REG_SZ, snap["cmd_default"])
-                elif not snap["cmd_exists"]:
-                    for sub in (cmd_key, rf"{base}\shell\open", rf"{base}\shell"):
-                        try:
-                            reg.DeleteKey(reg.HKEY_CURRENT_USER, sub)
-                        except OSError:
-                            pass
-            else:
-                for sub in (cmd_key, rf"{base}\shell\open", rf"{base}\shell", base):
-                    try:
-                        reg.DeleteKey(reg.HKEY_CURRENT_USER, sub)
-                    except OSError:
-                        pass
+            current = _winreg_value(reg, snap["cmd_key"])[1]
         except OSError:
-            pass
+            continue
+        installed = (snap["command"], reg.REG_SZ)
+        if current != installed and (snap.get("installed") or current != snap["original"]):
+            continue  # Another application now owns the protocol.
+        for path, name, value, prior in reversed(snap["changes"]):
+            with suppress(OSError):
+                if _winreg_value(reg, path, name)[1] != (value, reg.REG_SZ):
+                    continue
+                with reg.OpenKey(reg.HKEY_CURRENT_USER, path, 0, reg.KEY_WRITE) as key:
+                    if prior is None:
+                        reg.DeleteValue(key, name)
+                    else:
+                        reg.SetValueEx(key, name, 0, prior[1], prior[0])
+        for path in snap["missing"]:
+            with suppress(OSError):
+                if hasattr(reg, "QueryInfoKey"):
+                    with reg.OpenKey(reg.HKEY_CURRENT_USER, path, 0, reg.KEY_READ) as key:
+                        if any(reg.QueryInfoKey(key)[:2]):
+                            continue
+                reg.DeleteKey(reg.HKEY_CURRENT_USER, path)
     _win_notify_assoc_changed()
 
 
@@ -969,7 +948,7 @@ def _write_mimeapps_default(scheme: str, desktop_name: str, home_dir: Path | Non
             in_default = stripped == "[Default Applications]"
             out.append(line)
             continue
-        if in_default and stripped.startswith(f"{key}="):
+        if in_default and stripped.partition("=")[0].strip() == key:
             if not wrote:
                 out.append(entry)
                 wrote = True
@@ -981,7 +960,8 @@ def _write_mimeapps_default(scheme: str, desktop_name: str, home_dir: Path | Non
                 out[-1] += "\n"
             out.append("[Default Applications]\n")
         out.append(entry)
-    atomic_write_text(mime_path, "".join(out), mode=0o644)
+    mode = mime_path.stat().st_mode & 0o777 if mime_path.exists() else 0o644
+    atomic_write_text(mime_path, "".join(out), mode=mode)
 
 
 def _xdg_set_default(
@@ -1025,35 +1005,75 @@ def _xdg_set_default(
         raise SchemeCaptureUnavailable(f"Linux could not bind handler for {scheme}") from exc
 
 
+def _mime_rows(text: str):
+    section = ""
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+        key, _, value = stripped.partition("=")
+        yield line, (section, key.strip()), [s.strip() for s in value.split(";") if s.strip()]
+
+
 def _cleanup_xdg_mimeapps(
-    schemes: tuple[str, ...], desktop_name: str, home_dir: Path | None = None
+    schemes: tuple[str, ...],
+    desktop_name: str,
+    home_dir: Path | None = None,
+    *,
+    before: dict[Path, str] | None = None,
 ) -> None:
-    scheme_keys = {f"x-scheme-handler/{scheme}" for scheme in schemes}
-    for mime_path in _xdg_mimeapps_paths(home_dir):
-        if not mime_path.is_file():
-            continue
-        try:
-            lines = mime_path.read_text("utf-8").splitlines(keepends=True)
-            changed = False
-            filtered: list[str] = []
-            for line in lines:
-                stripped = line.strip()
-                if "=" in stripped:
-                    k, v = stripped.split("=", 1)
-                    if k.strip() in scheme_keys:
-                        items = [p.strip() for p in v.split(";") if p.strip()]
-                        kept = [p for p in items if p != desktop_name]
-                        if len(kept) != len(items):
-                            changed = True
-                            if kept:
-                                suffix = ";" if v.strip().endswith(";") else ""
-                                filtered.append(f"{k.strip()}={';'.join(kept)}{suffix}\n")
-                            continue
-                filtered.append(line)
-            if changed:
-                atomic_write_text(mime_path, "".join(filtered), mode=0o644)
-        except OSError:
-            pass
+    """Drop only our entry. Older callers have no prior MIME snapshot."""
+    snapshots = before if before is not None else dict.fromkeys(_xdg_mimeapps_paths(home_dir), "")
+    keys = {f"x-scheme-handler/{s}" for s in schemes}
+    for path, text in snapshots.items():
+        # Only undo associations still pointing to this receiver. Preserve
+        # other sections, multi-app defaults, and changes made while open.
+        with suppress(OSError, UnicodeError):
+            previous = {row: line for line, row, _ in _mime_rows(text)}
+            current = path.read_text("utf-8")
+            out = []
+            for line, row, items in _mime_rows(current):
+                if row[1] in keys and desktop_name in items:
+                    kept = [item for item in items if item != desktop_name]
+                    original = previous.get(row, "")
+                    if not kept and desktop_name not in original:
+                        line = original
+                    elif kept:
+                        line = row[1] + "=" + ";".join(kept) + ";\n"
+                    else:
+                        line = ""
+                out.append(line)
+            restored = "".join(out)
+            if restored != current:
+                atomic_write_text(path, restored, mode=path.stat().st_mode & 0o777)
+
+
+@dataclass
+class _LinuxBinding:
+    desktop: Path
+    body: str
+    original: str | None
+    schemes: tuple[str, ...]
+    before: dict[Path, str]
+    tools: tuple[str | None, str | None]
+    defaults: dict[str, str]
+
+    def restore(self) -> None:
+        _cleanup_xdg_mimeapps(self.schemes, _DESKTOP_ENTRY_NAME, before=self.before)
+        # Some desktop backends keep defaults outside the two standard
+        # mimeapps files. Restore only if the receiver is still selected.
+        for scheme, previous in self.defaults.items():
+            if previous and previous != _DESKTOP_ENTRY_NAME:
+                with suppress(OSError, SchemeCaptureUnavailable, UnicodeError):
+                    if _xdg_query_default(*self.tools, scheme) == _DESKTOP_ENTRY_NAME:
+                        _xdg_set_default(*self.tools, previous, scheme)
+        with suppress(OSError, UnicodeError):
+            if self.desktop.read_text("utf-8") == self.body:
+                if self.original is None:
+                    self.desktop.unlink(missing_ok=True)
+                else:
+                    atomic_write_text(self.desktop, self.original, mode=0o644)
+        _refresh_linux_desktop_caches(self.desktop.parent)
 
 
 def _refresh_linux_desktop_caches(apps_dir: Path) -> None:
@@ -1096,9 +1116,9 @@ def _xdg_register(
     script: Path,
     *,
     home_dir: Path | None = None,
-) -> tuple[str | None, str | None, Path, dict[str, str]]:
-    xdg_mime = shutil.which("xdg-mime")
-    gio = shutil.which("gio")
+) -> _LinuxBinding:
+    xdg_mime = shutil.which("xdg-mime") if home_dir is None else None
+    gio = shutil.which("gio") if home_dir is None else None
     clean_schemes = tuple(_valid_scheme(s) for s in schemes)
     apps_dir = _xdg_applications_dir(home_dir)
     apps_dir.mkdir(parents=True, exist_ok=True)
@@ -1117,12 +1137,23 @@ def _xdg_register(
         "Terminal=false\n"
         f"MimeType={mime_list}\n"
     )
-    atomic_write_text(desktop_path, desktop_body, mode=0o644)
-    previous = {scheme: _xdg_query_default(xdg_mime, gio, scheme) for scheme in clean_schemes}
-    for scheme in clean_schemes:
-        _xdg_set_default(xdg_mime, gio, _DESKTOP_ENTRY_NAME, scheme, home_dir=home_dir)
-    _refresh_linux_desktop_caches(apps_dir)
-    return xdg_mime, gio, desktop_path, previous
+    state = _LinuxBinding(
+        desktop_path, desktop_body,
+        desktop_path.read_text("utf-8") if desktop_path.is_file() else None,
+        clean_schemes,
+        {path: path.read_text("utf-8") if path.is_file() else "" for path in _xdg_mimeapps_paths(home_dir)},
+        (xdg_mime, gio),
+        {scheme: _xdg_query_default(xdg_mime, gio, scheme) for scheme in clean_schemes},
+    )
+    try:
+        atomic_write_text(desktop_path, desktop_body, mode=0o644)
+        for scheme in clean_schemes:
+            _xdg_set_default(xdg_mime, gio, _DESKTOP_ENTRY_NAME, scheme, home_dir=home_dir)
+        _refresh_linux_desktop_caches(apps_dir)
+        return state
+    except BaseException:
+        state.restore()
+        raise
 
 
 # ------------------------------------------------------------------ cross-platform controller
@@ -1156,7 +1187,8 @@ class SchemeCallbackCapture:
         self._system: _LaunchServices | None = None
         self._previous_handlers: dict[str, str] = {}
         self._win_snapshots: dict[str, dict[str, Any]] = {}
-        self._linux_state: tuple[str | None, str | None, Path, dict[str, str]] | None = None
+        self._linux_state: _LinuxBinding | None = None
+        self._mac_app: Path | None = None
         self._seen_files: set[str] = set()
 
     def _clear_inbox(self) -> None:
@@ -1171,6 +1203,8 @@ class SchemeCallbackCapture:
                 pass
 
     def start(self) -> None:
+        if self._lock is not None:
+            raise SchemeCaptureUnavailable("This receiver is already active")
         if not self.schemes or not self.redirect_uris:
             raise SchemeCaptureUnavailable("No custom URL schemes configured for capture")
         plat = sys.platform.lower()
@@ -1196,9 +1230,11 @@ class SchemeCallbackCapture:
             raise SchemeCaptureUnavailable("Callback cache directory is not writable") from exc
         try:
             _lock_handle(self._lock)
-        except BlockingIOError:
+        except OSError as exc:
             self._lock.close()
             self._lock = None
+            if not isinstance(exc, BlockingIOError):
+                raise SchemeCaptureUnavailable("Could not lock callback receiver") from exc
             raise SchemeCaptureUnavailable(
                 "Another sign-in is already waiting for a custom-scheme browser callback"
             ) from None
@@ -1227,9 +1263,13 @@ class SchemeCallbackCapture:
                     self.inbox_dir,
                     self.schemes,
                 )
+                self._mac_app = app
                 self._system.register(app)
-                for scheme in self.schemes:
-                    self._system.select(scheme, self.bundle_id)
+                for scheme, previous in self._previous_handlers.items():
+                    # With no prior default, register only. An explicit Launch
+                    # Services preference cannot be reset to "no application".
+                    if previous:
+                        self._system.select(scheme, self.bundle_id)
             elif plat == "win32":
                 if winreg is None:
                     raise SchemeCaptureUnavailable("Windows registry support is unavailable")
@@ -1308,47 +1348,33 @@ class SchemeCallbackCapture:
         if self._lock is None:
             return
         try:
-            self.active.unlink(missing_ok=True)
-            self.session_file.unlink(missing_ok=True)
-            self.prefixes_file.unlink(missing_ok=True)
-            self._clear_inbox()
+            for path in (self.active, self.session_file, self.prefixes_file):
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+            with suppress(OSError):
+                self._clear_inbox()
             if self._backend == "darwin" and self._system is not None:
                 for scheme, prev in self._previous_handlers.items():
-                    if (
-                        prev
-                        and prev != self.bundle_id
-                        and not prev.startswith("org.unidl.")
-                        and self._system.handler(scheme) == self.bundle_id
-                    ):
-                        try:
+                    with suppress(SchemeCaptureUnavailable, OSError):
+                        if (prev and not prev.startswith("org.unidl.")
+                                and self._system.handler(scheme) == self.bundle_id):
                             self._system.select(scheme, prev)
-                        except SchemeCaptureUnavailable:
-                            pass
+                if self._mac_app is not None and hasattr(self._system, "unregister"):
+                    self._system.unregister(self._mac_app)
             elif self._backend == "win32" and winreg is not None and self._win_snapshots:
                 _winreg_restore(winreg, self._win_snapshots)
             elif self._backend == "linux" and self._linux_state is not None:
-                xdg_mime, gio, desktop_path, previous = self._linux_state
-                restore_cleanup: list[str] = []
-                for scheme, prev in previous.items():
-                    if prev and prev != _DESKTOP_ENTRY_NAME and not prev.startswith("unidl-"):
-                        try:
-                            if _xdg_query_default(xdg_mime, gio, scheme) == _DESKTOP_ENTRY_NAME:
-                                _xdg_set_default(xdg_mime, gio, prev, scheme)
-                        except SchemeCaptureUnavailable:
-                            pass
-                    else:
-                        restore_cleanup.append(scheme)
-                if restore_cleanup:
-                    _cleanup_xdg_mimeapps(tuple(restore_cleanup), _DESKTOP_ENTRY_NAME)
-                try:
-                    desktop_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                _refresh_linux_desktop_caches(desktop_path.parent)
+                self._linux_state.restore()
         finally:
-            _unlock_handle(self._lock)
-            self._lock.close()
-            self._lock = None
+            self._backend = ""
+            self._linux_state = self._mac_app = self._system = None
+            self._previous_handlers.clear()
+            self._win_snapshots.clear()
+            lock, self._lock = self._lock, None
+            try:
+                _unlock_handle(lock)
+            finally:
+                lock.close()
 
 
 __all__ = [

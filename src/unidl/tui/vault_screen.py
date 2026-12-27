@@ -46,6 +46,69 @@ _PAIR_IN_ERROR = re.compile(
     r"(?i)(?<![0-9a-f])(?:[0-9a-f]{32}|[0-9a-f-]{36})\s*[:：]\s*[0-9a-f]{32}(?![0-9a-f])"
 )
 
+#: Well-known external streaming platforms offered in Add Keys to Vault even when
+#: no local or remote service plugin with the same ID is loaded. Entries already
+#: present in installed local/remote services are deduplicated automatically.
+_EXTRA_VAULT_SERVICES: tuple[tuple[str, str, str], ...] = (
+    ("aflamuna", "Aflamuna", "aflamuna"),
+    ("aisplay", "AIS PLAY", "aisplay ais"),
+    ("animebox", "AnimeBox", "animebox"),
+    ("animeonegai", "Anime Onegai", "animeonegai"),
+    ("arrow", "ARROW Player", "arrow"),
+    ("boomerang", "Boomerang", "boomerang"),
+    ("cbs", "CBS", "cbs"),
+    ("chili", "CHILI", "chili"),
+    ("cinobo", "Cinobo", "cinobo"),
+    ("cosmogo", "COSMOTE TV / CosmoGo", "cosmogo cosmote"),
+    ("coupangplay", "Coupang Play", "coupangplay coupang"),
+    ("ctv", "CTV", "ctv"),
+    ("fanza", "FANZA", "fanza"),
+    ("filmio", "Filmio", "filmio"),
+    ("flow", "Flow", "flow"),
+    ("freetv", "FreeTV", "freetv"),
+    ("fujitv", "Fuji TV", "fujitv fod"),
+    ("gain", "GAIN", "gain"),
+    ("giloo", "Giloo", "giloo"),
+    ("go3", "Go3", "go3"),
+    ("googletv", "Google TV", "googletv googleplay"),
+    ("hgtv", "HGTV", "hgtv"),
+    ("izzigo", "izzi go", "izzigo izzi"),
+    ("kijk", "KIJK", "kijk"),
+    ("kocowa", "KOCOWA+", "kocowa"),
+    ("laftel", "Laftel", "laftel"),
+    ("lemino", "Lemino", "lemino"),
+    ("lionsgateplus", "Lionsgate+", "lionsgateplus lionsgate"),
+    ("looke", "Looke", "looke"),
+    ("magentasport", "MagentaSport", "magentasport"),
+    ("magentatv", "MagentaTV", "magentatv"),
+    ("maraya", "Maraya", "maraya"),
+    ("meliplay", "Mercado Play", "meliplay mercadoplay"),
+    ("monomax", "MONOMAX", "monomax"),
+    ("netzkino", "Netzkino", "netzkino"),
+    ("nhkone", "NHK ONE", "nhkone nhk"),
+    ("ninateka", "Ninateka", "ninateka"),
+    ("nordiskfilmplus", "Nordisk Film+", "nordiskfilmplus nordisk"),
+    ("orbit", "Orbit", "orbit"),
+    ("playplus", "PlayPlus", "playplus"),
+    ("rts", "Play RTS", "rts playrts"),
+    ("shasha", "Shasha", "shasha"),
+    ("skymais", "Sky+", "skymais skyplus"),
+    ("sobsomoy", "Sobsomoy", "sobsomoy"),
+    ("sonyonelatam", "Sony One LatAm", "sonyonelatam sonyone"),
+    ("sunnxt", "Sun NXT", "sunnxt"),
+    ("telus", "TELUS TV+", "telus"),
+    ("tfc", "TFC", "tfc"),
+    ("trueid", "TrueID", "trueid"),
+    ("truevisionsnow", "TrueVisions NOW", "truevisionsnow"),
+    ("tvn", "TVN", "tvn"),
+    ("tvnow", "TVNOW", "tvnow rtl"),
+    ("unifitv", "Unifi TV", "unifitv"),
+    ("vivoplay", "Vivo Play", "vivoplay"),
+    ("voyo", "Voyo", "voyo"),
+    ("xploretv", "Xplore TV", "xploretv"),
+    ("yangoplay", "Yango Play", "yangoplay"),
+)
+
 
 def _safe_error(value: object) -> str:
     """A backend message suitable for a screen or notification."""
@@ -173,6 +236,12 @@ class AddKeysScreen(ModalScreen[AddKeysResult | None]):
                     " ".join([sid, remote_service.ID, remote_service.NAME, tag, *aliases]).casefold(),
                 )
             )
+        for sid, name, extra_terms in _EXTRA_VAULT_SERVICES:
+            key = canonical_service(sid).casefold()
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            service_rows.append((sid, name, f"{sid} {name} {extra_terms}".casefold()))
         service_rows.sort(key=lambda row: row[1].lower())
         self._service_rows = service_rows
         self._service_rows.append(

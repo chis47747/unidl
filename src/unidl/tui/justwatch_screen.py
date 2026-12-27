@@ -33,6 +33,7 @@ from textual.widgets.selection_list import Selection
 
 from ..core import justwatch as jw
 from ..core.i18n import cell_width, tr
+from ..core.scheduler import schedule_input_mode
 from ..core.terminal_cells import crop as crop_cells
 from .bidi import escape_markup
 from .chrome import Chrome, KeyBar, StatusChip, refresh_locale_widgets
@@ -733,7 +734,8 @@ class JustWatchScreen(Screen):
         title = self._highlighted_title()
         if title is None:
             return
-        svc_index = jw.service_index(getattr(self.app, "services", ()) or ())
+        services = _available_services(self.app)
+        svc_index = jw.service_index(services)
         platform_urls: dict[str, str] = {}
         first_service_id = ""
         first_direct_url = ""
@@ -754,6 +756,8 @@ class JustWatchScreen(Screen):
             "search_target": title.name,
             "synopsis": title.synopsis[:240],
         }
+        svc = next((s for s in services if s.ID == first_service_id), None)
+        mode = schedule_input_mode(svc, first_direct_url)
         if first_direct_url:
             source_meta["direct_url"] = first_direct_url
         if platform_urls:
@@ -762,8 +766,8 @@ class JustWatchScreen(Screen):
             prefill={
                 "name": title.name,
                 "service_id": first_service_id,
-                "input_mode": "search",
-                "target": title.name,
+                "input_mode": mode,
+                "target": first_direct_url if mode == "url" else title.name,
                 "direct_url": first_direct_url,
                 "search_target": title.name,
                 "platform_urls": platform_urls,
@@ -1315,13 +1319,13 @@ class AvailabilityScreen(Screen):
         idx = self.query_one("#offer-list", OptionList).highlighted
         row = self._rows[idx] if (idx is not None and 0 <= idx < len(self._rows)) else None
         offer = row[0] if row is not None else None
-        local_services = list(getattr(self.app, "services", ()) or ())
-        local_index = jw.service_index(local_services)
+        services = _available_services(self.app)
+        svc_index = jw.service_index(services)
         service_id = (
             (
                 None
                 if offer.physical
-                else jw.resolve_service(offer.technical_name, offer.provider, local_index)
+                else jw.resolve_service(offer.technical_name, offer.provider, svc_index)
             )
             if offer is not None
             else ""
@@ -1333,10 +1337,12 @@ class AvailabilityScreen(Screen):
             row_offer = item[0]
             if row_offer.physical or not row_offer.url:
                 continue
-            row_sid = jw.resolve_service(row_offer.technical_name, row_offer.provider, local_index)
+            row_sid = jw.resolve_service(row_offer.technical_name, row_offer.provider, svc_index)
             if row_sid and row_sid not in platform_urls:
                 platform_urls[row_sid] = row_offer.url
         direct_url = offer.url if (offer and offer.url) else platform_urls.get(service_id or "", "")
+        svc_cls = next((s for s in services if getattr(s, "ID", "") == service_id), None) if service_id else None
+        can_url = schedule_input_mode(svc_cls, direct_url, prefer_url=True) == "url"
         source_meta: dict[str, str] = {
             "source": "justwatch",
             "justwatch_id": self.title_ref.node_id,
@@ -1351,8 +1357,8 @@ class AvailabilityScreen(Screen):
         prefill: dict[str, object] = {
             "name": self.title_ref.name,
             "service_id": service_id or "",
-            "input_mode": "url" if (direct_url and service_id) else "search",
-            "target": (direct_url if (direct_url and service_id) else self.title_ref.name),
+            "input_mode": "url" if can_url else "search",
+            "target": (direct_url if can_url else self.title_ref.name),
             "direct_url": direct_url,
             "search_target": self.title_ref.name,
             "platform_urls": platform_urls,

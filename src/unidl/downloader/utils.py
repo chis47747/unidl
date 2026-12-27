@@ -577,7 +577,10 @@ def pretty_codec(codecs: str | None, media_type: str = "unknown") -> str | None:
             (
                 token
                 for token in tokens
-                if token.lower().startswith(("mp4a", "aac", "ac-3", "ac-4", "ac4", "ec-3", "ec3", "dts", "opus", "flac"))
+                if _compact_codec(token).startswith((
+                    "mp4a", "aac", "heaac", "ac3", "dac3", "ac4", "dac4", "ec3", "eac3",
+                    "dec3", "ddp", "dts", "opus", "flac",
+                ))
             ),
             tokens[0],
         )
@@ -616,13 +619,11 @@ def pretty_codec(codecs: str | None, media_type: str = "unknown") -> str | None:
         return "AAC"
     if lowered.startswith(("av3a", "avsa", "audio-vivid", "audiovivid")):
         return "Audio Vivid"
-    if lowered.startswith("ac-3") or lowered.startswith("dac3"):
+    if compact.startswith(("ac3", "dac3")):
         return "AC-3"
     if lowered.startswith(("ac-4", "ac4", "dac4")):
         return "AC-4"
-    if lowered.startswith(("ddplus", "ddp", "eac3", "e-ac-3")) or "ddplus" in lowered:
-        return "E-AC-3 Atmos" if "atmos" in lowered or "joc" in lowered else "E-AC-3"
-    if lowered.startswith(("ec-3", "ec3")) or lowered.startswith("dec3"):
+    if compact.startswith(("ddp", "eac3", "ec3", "dec3")) or "ddplus" in lowered:
         return "E-AC-3 Atmos" if "atmos" in lowered or "joc" in lowered else "E-AC-3"
     if lowered.startswith(("dtsx", "dts-x", "dts:x")):
         return "DTS:X"
@@ -637,6 +638,21 @@ def pretty_codec(codecs: str | None, media_type: str = "unknown") -> str | None:
     if lowered.startswith(("stpp", "ttml", "dfxp")):
         return "TTML"
     return preferred
+
+
+def packed_hls_audio_extension(codecs: str | None, extension: str = "es") -> str | None:
+    """Prefer an explicit elementary suffix over the playlist's codec hint."""
+    suffix = extension.lower().lstrip(".")
+    if suffix in {"ac3", "aac", "eac3", "ec3"}:
+        return "eac3" if suffix == "ec3" else suffix
+    codec = pretty_codec(codecs, "audio")
+    if codec in {"AAC", "HE-AAC"}:
+        return "aac"
+    if codec == "AC-3":
+        return "ac3"
+    if codec in {"E-AC-3", "E-AC-3 Atmos"}:
+        return "eac3"
+    return None
 
 
 def ceil_div_duration(total_seconds: float | None, duration_ticks: int, timescale: int) -> int:
@@ -661,6 +677,8 @@ __all__ = [
     "WINDOWS_PATH_LIMIT",
     "bounded_path",
     "bounded_child_path",
+    "packed_hls_audio_extension",
+    "pretty_codec",
     "safe_temp_root",
     "windows_long_path",
     "unique_path",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -21,6 +22,7 @@ from ..core import schedule_host
 from ..core.i18n import cell_width, phrase, setting_value, tr
 from ..core.scheduler import (
     ScheduledJob,
+    ScheduleError,
     ScheduleProgress,
     ScheduleRunRecord,
     execute_scheduled_job,
@@ -29,6 +31,8 @@ from ..core.scheduler import (
     format_local_time,
     parse_run_at,
     preflight_service,
+    resolve_scheduled_service,
+    schedule_input_mode,
     utc_now,
 )
 from ..core.terminal_cells import crop as crop_cells
@@ -143,6 +147,46 @@ def _app_proxy(app: Any) -> str | None:
     return raw
 
 
+def _all_schedule_services(app: Any) -> list[Any]:
+    """Return local + remote services ordered by Remote UniDL conflict priority."""
+    combined = getattr(app, "all_services", None)
+    if combined is not None:
+        return list(combined)
+    local = list(getattr(app, "services", ()) or ())
+    remote = list(getattr(app, "remote_services", ()) or ())
+    return [*local, *remote]
+
+
+def _resolve_app_service(app: Any, service_id: str) -> Any:
+    if not service_id:
+        return None
+    return resolve_scheduled_service(
+        service_id,
+        config=app.config,
+        service_registry=app.registry,
+        remote_services=list(getattr(app, "remote_services", ()) or ()),
+        remote_manager=getattr(app, "remote_service_manager", None),
+        allow_remote_refresh=False,
+    )
+
+
+def _service_display_label(app: Any, service_id: str) -> str:
+    """Format local IDs verbatim and remote IDs with a readable ``(Remote)`` badge."""
+    raw = str(service_id or "").strip()
+    if not raw:
+        return ""
+    cls = _resolve_app_service(app, raw)
+    if cls is not None and getattr(cls, "IS_REMOTE", False):
+        base = str(getattr(cls, "REMOTE_SERVICE_ID", "") or raw)
+        label_fn = getattr(cls, "display_remote_label", None)
+        badge = label_fn() if callable(label_fn) else tr("home.remote.badge", default="Remote")
+        return f"{base} ({badge})"
+    if raw.lower().startswith("remote_"):
+        badge = tr("home.remote.badge", default="Remote")
+        return f"{raw[len('remote_'):]} ({badge})"
+    return raw
+
+
 # ----------------------------------------------------------- editor / host / log modals
 
 
@@ -248,7 +292,14 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
             "url": init_target if init_mode == "url" else prefill_url,
             "search": init_target if init_mode == "search" else prefill_search,
         }
-        self._auto_url = self._mode_targets["url"]
+        self._active_service = init_service
+        # Only an offer-supplied URL belongs to the platform. A saved manual
+        # URL must survive reopening the editor or changing lookup mode.
+        if self._editing is not None:
+            self._auto_url = self._platform_urls.get(init_service, "")
+        else:
+            self._auto_url = self._platform_urls.get(init_service, prefill_url)
+        self._dry_cancel: threading.Event | None = None
 
     def _initial(self, key: str, default: Any = "") -> Any:
         if self._editing is not None:
@@ -256,12 +307,46 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
         return self._prefill.get(key, default)
 
     def _service_options(self) -> list[tuple[str, str]]:
-        services = list(getattr(self.app, "services", ()) or ())
-        opts = [(_safe(f"{svc.NAME} ({svc.ID})"), svc.ID) for svc in services]
+        local_services = list(getattr(self.app, "services", ()) or ())
+        remote_services = list(getattr(self.app, "remote_services", ()) or ())
+        prefer_remote = False
+        cfg = getattr(self.app, "config", None)
+        if cfg is not None and callable(getattr(cfg, "remote_unidl_config", None)):
+            try:
+                prefer_remote = cfg.remote_unidl_config().services_priority == "remote_first"
+            except Exception:
+                prefer_remote = False
+        combined = [*local_services, *remote_services]
+        combined.sort(
+            key=lambda svc: (
+                str(getattr(svc, "NAME", "") or getattr(svc, "ID", "")).casefold(),
+                0 if bool(getattr(svc, "IS_REMOTE", False)) == prefer_remote else 1,
+                str(getattr(svc, "ID", "")).casefold(),
+            )
+        )
+        opts: list[tuple[str, str]] = []
+        seen_ids: set[str] = set()
+        for svc in combined:
+            sid = str(getattr(svc, "ID", "") or "").strip().lower()
+            if not sid or sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            if getattr(svc, "IS_REMOTE", False):
+                label_fn = getattr(svc, "display_remote_label", None)
+                badge = label_fn() if callable(label_fn) else tr("home.remote.badge", default="Remote")
+                label = f"{svc.NAME} ({badge})"
+            else:
+                label = f"{svc.NAME} ({svc.ID})"
+            opts.append((_safe(label), sid))
         current_id = str(self._initial("service_id", "") or "").strip().lower()
-        if current_id and not any(sid == current_id for _lbl, sid in opts):
-            not_installed = tr("schedule.editor.not_installed", default="not installed")
-            opts.insert(0, (_safe(f"{current_id} ({not_installed})"), current_id))
+        if current_id and current_id not in seen_ids:
+            missing_note = (
+                tr("schedule.editor.unavailable", default="unavailable")
+                if current_id.startswith("remote_")
+                else tr("schedule.editor.not_installed", default="not installed")
+            )
+            shown_id = _service_display_label(self.app, current_id) if current_id.startswith("remote_") else current_id
+            opts.insert(0, (_safe(f"{shown_id} ({missing_note})"), current_id))
         if not opts:
             opts.append((_safe(tr("schedule.editor.no_services", default="(no services installed)")), ""))
         return opts
@@ -475,7 +560,25 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
         self._refresh_preflight()
         self.query_one("#sched-target", Input).focus()
 
+    def _invalidate_dry_run(self) -> None:
+        if self._dry_cancel is None:
+            return
+        self._dry_cancel.set()
+        self._dry_cancel = None
+        self._dry_running = False
+        for box in self.query("#sched-dry-run-box").results(Static):
+            box.display = False
+            box.update("")
+
+    def on_unmount(self) -> None:
+        self._preflight_gen += 1
+        self._invalidate_dry_run()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._invalidate_dry_run()
+
     def on_select_changed(self, event: Select.Changed) -> None:
+        self._invalidate_dry_run()
         if event.select.id == "sched-service":
             self._refresh_preflight()
             self._sync_url_for_service(str(event.value or "").strip().lower())
@@ -503,11 +606,10 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
         target_input.value = self._mode_targets.get(new_mode, "")
 
     def _sync_url_for_service(self, service_id: str) -> None:
-        if not service_id:
+        if not service_id or service_id == self._active_service:
             return
+        self._active_service = service_id
         svc_url = self._platform_urls.get(service_id, "")
-        if not svc_url:
-            return
         try:
             target_input = self.query_one("#sched-target", Input)
         except Exception:
@@ -518,11 +620,20 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
             else self._mode_targets.get("url", "").strip()
         )
         # Update only when the user has not manually typed a custom URL.
-        if not current_url or current_url == self._auto_url:
+        automatic = not current_url or current_url == self._auto_url
+        if automatic:
             self._mode_targets["url"] = svc_url
             self._auto_url = svc_url
             if self._current_input_mode == "url" and target_input is not None:
                 target_input.value = svc_url
+        service = _resolve_app_service(self.app, service_id)
+        if service is not None:
+            mode = schedule_input_mode(
+                service, svc_url if automatic else current_url, prefer_url=self._current_input_mode == "url",
+            )
+            if mode != self._current_input_mode:
+                self.query_one("#sched-input-mode", Select).value = mode
+                self._switch_input_mode(mode)
 
     def _refresh_preflight(self) -> None:
         try:
@@ -547,9 +658,11 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
                 settings_store=self.app.settings_store,
                 globals_scope=self.app.globals,
                 service_registry=self.app.registry,
+                remote_services=list(getattr(self.app, "remote_services", ()) or ()),
+                remote_manager=getattr(self.app, "remote_service_manager", None),
             )
-            role = "ok" if ready else ("warn" if code == "needs_auth" else "bad")
-            glyph = "✓" if ready else ("⚠" if code == "needs_auth" else "✗")
+            role = "ok" if ready else ("warn" if code in {"needs_auth", "needs_review"} else "bad")
+            glyph = "✓" if ready else ("⚠" if code in {"needs_auth", "needs_review"} else "✗")
             text = f"{glyph} {detail}"
         except Exception as exc:  # noqa: BLE001
             role = "bad"
@@ -596,7 +709,7 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
         if not name:
             name = f"{target[:48]} {episode_expr}".strip() if episode_expr else target[:56]
 
-        service_cls = self.app.registry.for_id(service_id) if service_id else None
+        service_cls = _resolve_app_service(self.app, service_id) if service_id else None
         if service_cls is not None:
             if input_mode == "url" and not getattr(service_cls, "SUPPORTS_URL", True):
                 return None, f"Service '{service_cls.NAME}' does not support direct URL input."
@@ -616,6 +729,8 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
         search_candidate = target if input_mode == "search" else self._mode_targets.get("search", "").strip()
         if url_candidate:
             source_meta["direct_url"] = url_candidate
+        else:
+            source_meta.pop("direct_url", None)
         if search_candidate:
             source_meta["search_target"] = search_candidate
         if self._platform_urls:
@@ -684,13 +799,14 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
             self.notify(err, severity="warning", timeout=5)
             return
         self._dry_running = True
+        self._dry_cancel = threading.Event()
         box = self.query_one("#sched-dry-run-box", Static)
         box.display = True
         box.update(f"[$dim]{_safe(tr('schedule.editor.dry_running', default='Running test lookup…'))}[/]")
-        self._run_dry_worker(job)
+        self._run_dry_worker(job, self._dry_cancel)
 
     @work(thread=True, exclusive=True, group="sched-dry-run", exit_on_error=False)
-    def _run_dry_worker(self, job: ScheduledJob) -> None:
+    def _run_dry_worker(self, job: ScheduledJob, cancel: threading.Event) -> None:
         role = "bad"
         summary = ""
         try:
@@ -703,7 +819,10 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
                 vault=self.app.vault,
                 vault_collection=self.app.vaults,
                 service_registry=self.app.registry,
+                remote_services=list(getattr(self.app, "remote_services", ()) or ()),
+                remote_manager=getattr(self.app, "remote_service_manager", None),
                 dry_run=True,
+                cancel=cancel,
             )
             role = (
                 "ok"
@@ -715,9 +834,9 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
             summary = str(exc) or type(exc).__name__
 
         def _finish() -> None:
-            self._dry_running = False
-            if not self.is_mounted:
+            if not self.is_mounted or cancel is not self._dry_cancel or cancel.is_set():
                 return
+            self._dry_running = False
             box = self.query_one("#sched-dry-run-box", Static)
             box.display = True
             box.update(f"[${role}]{_safe(summary)}[/]")
@@ -725,7 +844,7 @@ class ScheduleEditorModal(ModalScreen[ScheduledJob | None]):
         try:
             self.app.call_from_thread(_finish)
         except RuntimeError:
-            self._dry_running = False
+            cancel.set()
 
     def action_save(self) -> None:
         job, err = self._build_job()
@@ -925,7 +1044,7 @@ class ScheduleRunLogModal(ModalScreen[None]):
                 yield CloseMark(id="modal-close")
             body_lines = [
                 f"{tr('schedule.meta.status', default='Status')}: {_status_label(rec.status)}",
-                f"{tr('schedule.meta.service', default='Service')}: {rec.service_id}",
+                f"{tr('schedule.meta.service', default='Service')}: {_service_display_label(self.app, rec.service_id)}",
                 f"{tr('schedule.log.summary', default='Summary')}: {rec.summary}",
             ]
             if rec.episodes:
@@ -1208,6 +1327,10 @@ class ScheduleManagerScreen(Screen[None]):
         elif prev_job_id and self._active_tab == "tab-jobs":
             self._selected_job_id = prev_job_id
         self._history = store.list_history(limit=100)
+        warning = getattr(store, "last_error", "")
+        if warning and warning != getattr(self, "_store_warning", ""):
+            self.notify(warning, severity="warning")
+        self._store_warning = warning
         self._update_tab_labels()
         self._render_help_text()
         filter_box = self.query_one(FilterBox)
@@ -1216,8 +1339,8 @@ class ScheduleManagerScreen(Screen[None]):
             self._render_jobs()
         elif self._active_tab == "tab-radar":
             sig = self._current_radar_signature()
-            if self._radar_report is not None and self._radar_signature != sig:
-                self._radar_report = None
+            if self._radar_signature is not None and self._radar_signature != sig:
+                self._invalidate_radar()
             if self._radar_report is None and not self._radar_loading:
                 self._start_radar_fetch(render=False)
             self._render_radar(filter_box.value)
@@ -1449,13 +1572,14 @@ class ScheduleManagerScreen(Screen[None]):
             ep_part = f" · {tr('schedule.selection.new_episodes', default='Watch new')}"
         else:
             ep_part = ""
-        fixed_cost = 6 + cell_width(glyph) + cell_width(status_word) + cell_width(job.service_id) + cell_width(ep_part)
+        svc_label = _service_display_label(self.app, job.service_id)
+        fixed_cost = 6 + cell_width(glyph) + cell_width(status_word) + cell_width(svc_label) + cell_width(ep_part)
         title_budget = max(16, avail - fixed_cost)
         title_shown = _clip(job.name, title_budget)
         line1 = (
             f"  [${role}]{glyph} {_safe(status_word)}[/]  "
             f"[bold $fg2]{_safe(title_shown)}[/][$dim]{_safe(ep_part)}[/]  "
-            f"[$accent]{_safe(job.service_id)}[/]"
+            f"[$accent]{_safe(svc_label)}[/]"
         )
 
         if is_running and snap is not None:
@@ -1534,9 +1658,10 @@ class ScheduleManagerScreen(Screen[None]):
         else:
             meta.append((role, f"{glyph} {_status_label(status_key)}"))
 
+        svc_label = _service_display_label(self.app, job.service_id)
         meta.extend(
             [
-                (tr("schedule.meta.service", default="Service"), job.service_id),
+                (tr("schedule.meta.service", default="Service"), svc_label),
                 (tr("schedule.meta.next", default="Next"), format_local_time(job.next_attempt_at or job.run_at)),
                 (tr("schedule.meta.mode", default="Lookup"), f"{mode_label} · {action_label}"),
             ]
@@ -1549,7 +1674,7 @@ class ScheduleManagerScreen(Screen[None]):
             meta.append(("warn", job.last_error[:140]))
         return PosterItem(
             title=job.name,
-            subtitle=f"{job.service_id} · {tr(f'schedule.repeat.{job.repeat}', default=job.repeat)}",
+            subtitle=f"{svc_label} · {tr(f'schedule.repeat.{job.repeat}', default=job.repeat)}",
             poster_url=job.poster_url,
             meta_lines=tuple(meta),
             synopsis=job.source_meta.get("synopsis", ""),
@@ -1687,8 +1812,9 @@ class ScheduleManagerScreen(Screen[None]):
             ep_str = f" · {item.episode_code}" if item.episode_code else ""
             plat_raw = item.platform_name or item.service_id or "-"
             plat = _clip(plat_raw, 18)
-            svc_text = f"✓ {item.service_id}" if item.service_id else tr("justwatch.no_service", default="no service")
-            svc_badge = f"[$ok]{_safe(svc_text)}[/]" if item.service_id else f"[$gutter]{_safe(svc_text)}[/]"
+            svc_shown = _service_display_label(self.app, item.service_id) if item.service_id else ""
+            svc_text = f"✓ {svc_shown}" if svc_shown else tr("justwatch.no_service", default="no service")
+            svc_badge = f"[$ok]{_safe(svc_text)}[/]" if svc_shown else f"[$gutter]{_safe(svc_text)}[/]"
 
             fixed_cost = 10 + cell_width(kind_str) + cell_width(ep_str) + cell_width(plat) + cell_width(svc_text)
             title_shown = _clip(item.title, max(14, avail - fixed_cost))
@@ -1733,13 +1859,14 @@ class ScheduleManagerScreen(Screen[None]):
             glyph, role = _STATUS_BADGE.get(rec.status, ("·", "muted"))
             status_word = _status_label(rec.status)
             when = format_local_time(rec.started_at)
-            fixed_cost = 8 + cell_width(glyph) + cell_width(status_word) + cell_width(rec.service_id) + cell_width(when)
+            rec_svc = _service_display_label(self.app, rec.service_id)
+            fixed_cost = 8 + cell_width(glyph) + cell_width(status_word) + cell_width(rec_svc) + cell_width(when)
             name_shown = _clip(rec.job_name, max(14, avail - fixed_cost))
             summary_shown = _clip(rec.summary, max(24, avail - 5))
             line1 = (
                 f"  [${role}]{glyph} {_safe(status_word)}[/]  "
                 f"[bold $fg2]{_safe(name_shown)}[/]  "
-                f"[$accent]{_safe(rec.service_id)}[/]  "
+                f"[$accent]{_safe(rec_svc)}[/]  "
                 f"[$dim]{_safe(when)}[/]"
             )
             line2 = f"     [$dim]{_safe(summary_shown)}[/]"
@@ -1849,6 +1976,21 @@ class ScheduleManagerScreen(Screen[None]):
 
     # ------------------------------------------------------------ radar worker
 
+    def refresh_remote_services_ui(self, *, rebuild: bool = False) -> None:
+        """Keep scheduled job badges and radar service matching current after remote sync."""
+        del rebuild
+        if not self.is_attached:
+            return
+        self._invalidate_radar()
+        self.refresh_data()
+
+    def _invalidate_radar(self) -> None:
+        self._radar_generation += 1
+        self._radar_loading = False
+        self._radar_signature = None
+        self._radar_report = None
+        self._radar_rows = []
+
     def _start_radar_fetch(self, *, render: bool = True) -> None:
         sig = self._current_radar_signature()
         self._radar_signature = sig
@@ -1857,7 +1999,7 @@ class ScheduleManagerScreen(Screen[None]):
         gen = self._radar_generation
         sources, region, tmdb_key = sig
         proxy = _app_proxy(self.app)
-        services = list(getattr(self.app, "services", ()) or ())
+        services = _all_schedule_services(self.app)
         self._fetch_radar_worker(gen, sources, region, tmdb_key, services, proxy)
         if render and self._active_tab == "tab-radar":
             self._render_radar(self.query_one(FilterBox).value)
@@ -1894,6 +2036,10 @@ class ScheduleManagerScreen(Screen[None]):
 
     def _accept_radar(self, generation: int, report: UpcomingReport) -> None:
         if generation != self._radar_generation or not self.is_mounted:
+            return
+        if self._radar_signature != self._current_radar_signature():
+            self._invalidate_radar()
+            self.refresh_data()
             return
         self._radar_loading = False
         self._radar_report = report
@@ -1965,10 +2111,11 @@ class ScheduleManagerScreen(Screen[None]):
             if item is None:
                 rail.set_item(None, renderer=renderer, proxy=proxy)
                 return
+            svc_shown = _service_display_label(self.app, item.service_id) if item.service_id else ""
             meta = [
                 (
-                    "ok" if item.service_id else "muted",
-                    f"✓ {item.service_id}" if item.service_id else tr("justwatch.no_service", default="no service"),
+                    "ok" if svc_shown else "muted",
+                    f"✓ {svc_shown}" if svc_shown else tr("justwatch.no_service", default="no service"),
                 ),
                 (tr("schedule.meta.platform", default="Platform"), item.platform_name or "-"),
                 (
@@ -2155,7 +2302,11 @@ class ScheduleManagerScreen(Screen[None]):
         job = self._selected_job()
         if job is None:
             return
-        updated = self.app.schedule_store.toggle_job(job.id)
+        try:
+            updated = self.app.schedule_store.toggle_job(job.id)
+        except ScheduleError as exc:
+            self.notify(str(exc), severity="warning")
+            return
         if updated is not None:
             if not updated.enabled:
                 unqueue = getattr(self.app, "unqueue_scheduled_job", None)
@@ -2175,7 +2326,12 @@ class ScheduleManagerScreen(Screen[None]):
             unqueue = getattr(self.app, "unqueue_scheduled_job", None)
             if callable(unqueue):
                 unqueue(job.id)
-            if self.app.schedule_store.delete_job(job.id):
+            try:
+                deleted = self.app.schedule_store.delete_job(job.id)
+            except ScheduleError as exc:
+                self.notify(str(exc), severity="warning")
+                return
+            if deleted:
                 self.refresh_data()
                 self.app.refresh_schedule_indicators()
                 self.notify(tr("schedule.notify.deleted", name=job.name, default=f"Deleted: {job.name}"), timeout=3)
@@ -2312,7 +2468,11 @@ class ScheduleManagerScreen(Screen[None]):
         def _confirmed(ok: bool | None) -> None:
             if not ok:
                 return
-            self.app.schedule_store.clear_history()
+            try:
+                self.app.schedule_store.clear_history()
+            except ScheduleError as exc:
+                self.notify(str(exc), severity="warning")
+                return
             self.refresh_data()
             self.query_one("#schedule-list", OptionList).focus()
             self.notify(
@@ -2345,13 +2505,8 @@ class ScheduleManagerScreen(Screen[None]):
         service_id = item.service_id or ""
         platform_urls = dict(item.platform_urls)
         direct_url = item.direct_url or (platform_urls.get(service_id, "") if service_id else "")
-        svc_cls = self.app.registry.for_id(service_id) if service_id else None
-        prefer_url = bool(
-            direct_url
-            and svc_cls is not None
-            and getattr(svc_cls, "SUPPORTS_URL", True)
-            and not getattr(svc_cls, "SUPPORTS_SEARCH", True)
-        )
+        svc_cls = _resolve_app_service(self.app, service_id) if service_id else None
+        prefer_url = schedule_input_mode(svc_cls, direct_url) == "url"
         source_meta: dict[str, str] = {
             "source": item.source_badge,
             "synopsis": item.synopsis[:240],

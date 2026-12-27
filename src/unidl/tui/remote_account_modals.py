@@ -46,8 +46,8 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
         super().__init__()
         self._action = action if action in {"login", "bind", "claim"} else "login"
         self._portal_url = portal_url or DEFAULT_REMOTE_UNIDL_PORTAL
-        self._verifier, self._challenge = generate_pkce_pair()
-        self._state = secrets.token_urlsafe(24)
+        self._verifier = self._state = ""
+        self._retry_required = False
         self._loopback: LoopbackAuthServer | None = None
         self._authorize_url = ""
         self._busy = False
@@ -117,17 +117,27 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
 
     def on_mount(self) -> None:
         self.query_one("#resource-editor-error", Static).display = False
-        port = 0
+        self._start_authorization()
+        self.app.open_url(self._authorize_url)
+
+    def _start_authorization(self) -> None:
+        self._stop_loopback()
+        self._set_error("")
+        self._retry_required = False
+        self._verifier, challenge = generate_pkce_pair()
+        self._state = secrets.token_urlsafe(24)
+        srv = LoopbackAuthServer(self._state)
         try:
-            srv = LoopbackAuthServer(self._state)
             port = srv.start()
-            self._loopback = srv
         except OSError:
-            self._loopback = None
             port = 0
+        if port > 0:
+            self._loopback = srv
+        else:
+            srv.close()
 
         self._authorize_url = build_cli_authorize_url(
-            code_challenge=self._challenge,
+            code_challenge=challenge,
             state=self._state,
             port=port,
             action=self._action,
@@ -141,7 +151,7 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
                     default=f"Listening on 127.0.0.1:{port} — waiting for browser approval...",
                 )
             )
-            self._await_loopback()
+            self._await_loopback(srv, self._state)
         else:
             self._set_status(
                 tr(
@@ -149,9 +159,9 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
                     default="Local callback unavailable; approve in browser and paste the one-time code below.",
                 )
             )
-        self.app.open_url(self._authorize_url)
 
     def on_unmount(self) -> None:
+        self._completed = True
         self._stop_loopback()
 
     def _stop_loopback(self) -> None:
@@ -180,13 +190,13 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
         self.query_one("#remote-unidl-auth-submit", Button).disabled = busy
         self.query_one("#remote-unidl-auth-code", Input).disabled = busy
 
-    @work(exclusive=False, description="Wait for local OAuth callback")
-    async def _await_loopback(self) -> None:
-        srv = self._loopback
-        if srv is None:
-            return
+    @work(group="oauth-listener", exclusive=True, description="Wait for local OAuth callback")
+    async def _await_loopback(self, srv: LoopbackAuthServer, state: str) -> None:
         result = await asyncio.to_thread(srv.wait, 300.0)
+        if srv is not self._loopback or state != self._state:
+            return
         self._stop_loopback()
+        self._retry_required = True
         if self._completed or not self.is_mounted or self.app.screen is not self:
             return
         if result is None:
@@ -210,18 +220,23 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
         if result.code:
             self._exchange_code(result.code)
 
-    @work(exclusive=True, description="Exchange PKCE authorization code")
-    async def _exchange_code(self, code: str) -> None:
+    def _exchange_code(self, code: str) -> None:
         if self._busy or self._completed:
             return
         self._set_busy(True)
+        self._stop_loopback()
+        self._retry_required = True
+        self._exchange_worker(code, self._verifier)
+
+    @work(group="oauth-exchange", exclusive=True, description="Exchange PKCE authorization code")
+    async def _exchange_worker(self, code: str, verifier: str) -> None:
         self._set_error("")
         self._set_status(
             tr("remote_unidl.acct.exchanging", default="Verifying PKCE authorization code...")
         )
         client = RemoteAccountClient(self._portal_url)
         try:
-            exchanged = await asyncio.to_thread(client.exchange_oauth_code, code, self._verifier)
+            exchanged = await asyncio.to_thread(client.exchange_oauth_code, code, verifier)
         except RemoteAccountError as exc:
             self._set_busy(False)
             self._set_error(str(exc))
@@ -229,6 +244,8 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
         except Exception:
             self._set_busy(False)
             self._set_error(tr("remote_unidl.state.unavailable", default="Server unavailable"))
+            return
+        if self._completed:
             return
         self._completed = True
         self._stop_loopback()
@@ -245,7 +262,6 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
                 tr("remote_unidl.acct.need_code", default="Paste the one-time code from your browser first.")
             )
             return
-        self._stop_loopback()
         self._exchange_code(code)
 
     def action_cancel(self) -> None:
@@ -260,6 +276,12 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         btn = event.button.id or ""
+        if btn in {"remote-unidl-auth-open", "remote-unidl-auth-copy"}:
+            if self._busy or self._completed:
+                return
+            if self._retry_required or (self._loopback is None and btn == "remote-unidl-auth-open"):
+                self.query_one("#remote-unidl-auth-code", Input).value = ""
+                self._start_authorization()
         if btn == "remote-unidl-auth-submit":
             self._submit_manual_code()
         elif btn == "remote-unidl-auth-open":

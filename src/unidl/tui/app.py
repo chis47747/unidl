@@ -1817,7 +1817,11 @@ class UnidlApp(App):
             if saved is None:
                 return
             if job is None:
-                self.schedule_store.upsert_job(saved)
+                try:
+                    self.schedule_store.upsert_job(saved)
+                except scheduler.ScheduleError as exc:
+                    self.notify(str(exc), severity="warning")
+                    return
             else:
                 try:
                     saved = self.schedule_store.save_edits(job, saved)
@@ -1913,7 +1917,12 @@ class UnidlApp(App):
                 current.status = "queued"
                 current.enabled = True
 
-            self.schedule_store.update_job(job.id, _mark_queued)
+            try:
+                self.schedule_store.update_job(job.id, _mark_queued)
+            except scheduler.ScheduleError as exc:
+                self.unqueue_scheduled_job(job.id)
+                self.notify(str(exc), severity="warning")
+                return False
             self.refresh_schedule_indicators()
             self.notify(
                 tr(
@@ -1953,7 +1962,10 @@ class UnidlApp(App):
                         if current.is_active_pending():
                             current.status = "queued"
 
-                    self.schedule_store.update_job(job.id, _queue_if_pending)
+                    try:
+                        self.schedule_store.update_job(job.id, _queue_if_pending)
+                    except scheduler.ScheduleError:
+                        pass
             if newly_queued:
                 self.refresh_schedule_indicators()
                 self.notify(
@@ -2096,6 +2108,8 @@ class UnidlApp(App):
                             vault=self.vault,
                             vault_collection=self.vaults,
                             service_registry=self.registry,
+                            remote_services=self.remote_services,
+                            remote_manager=self.remote_service_manager,
                             cancel=job_cancel,
                             on_start=_on_job_start,
                             on_progress=_on_progress,
@@ -2137,7 +2151,7 @@ class UnidlApp(App):
         focus_attention_item = None
         for res in results:
             jid = res.job.id
-            if jid in self._scheduler_dismissed_stops:
+            if jid in self._scheduler_dismissed_stops or res.record.status == "skipped":
                 self._scheduler_dismissed_stops.discard(jid)
                 self._scheduled_dock_items = [
                     it for it in self._scheduled_dock_items if getattr(it, "job_id", "") != jid

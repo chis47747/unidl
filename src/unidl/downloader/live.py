@@ -33,7 +33,7 @@ from .models import SegmentInfo, StreamInfo
 from .parser import parse_source
 from .parsers import parse_dash, parse_hls, parse_json
 from .sabr_ump import SabrUmpError, fetch_sabr_ump_live_segments
-from .utils import WINDOWS_INTERMEDIATE_PATH_LIMIT, safe_temp_root
+from .utils import WINDOWS_INTERMEDIATE_PATH_LIMIT, packed_hls_audio_extension, safe_temp_root
 
 
 @dataclass(slots=True)
@@ -2771,7 +2771,9 @@ def _live_extension(stream: StreamInfo) -> str:
     if extension in {"ts", "mp4", "m4a", "vtt", "ttml", "srt", "aac", "mp3", "webm"}:
         return extension
     if stream.media_type == "audio":
-        return "m4a" if extension == "m4s" else "aac"
+        if extension == "m4s":
+            return "m4a"
+        return packed_hls_audio_extension(getattr(stream, "codecs", None), extension) or "aac"
     if stream.media_type in {"subtitle", "subtitles", "text"}:
         codec = (stream.codecs or "").lower()
         return "ttml" if "ttml" in codec or "stpp" in codec else "vtt"

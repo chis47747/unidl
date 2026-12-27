@@ -551,11 +551,18 @@ class Document:
         return sum(len(entry.keys) for entry in self.entries)
 
     def add(self, entry: Entry) -> None:
-        """Add or replace a title. Same save name means the same title again."""
-        for index, existing in enumerate(self.entries):
-            if existing.save_name and existing.save_name == entry.save_name:
-                self.entries[index] = entry
-                return
+        """Replace retries of the same title/variant, never just a namesake."""
+        title = entry.title
+        if title is not None and title.id and entry.save_name:
+            for index, existing in enumerate(self.entries):
+                other = existing.title
+                if (other is not None and existing.save_name == entry.save_name
+                        and (other.service or self.service) == (title.service or self.service)
+                        and other.kind == title.kind and other.id == title.id
+                        and other.season == title.season and other.episode == title.episode
+                        and other.edition == title.edition and other.air_date == title.air_date):
+                    self.entries[index] = entry
+                    return
         self.entries.append(entry)
 
     def playbacks(self) -> list[Playback]:

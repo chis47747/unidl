@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "unidl"
-version = "3.0.3"
+version = "3.0.4"
 description = "Integrated TUI for browsing streaming services and downloading selected media."
 readme = "README.md"
 license = "MIT"

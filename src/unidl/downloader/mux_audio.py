@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from .models import StreamInfo
-from .selection import _LANGUAGE_ALIASES, _audio_sort_key, _boosted_dialog_audio, _extra_bool, _processed_audio
+from .selection import _LANGUAGE_ALIASES, _audio_quality_key, _boosted_dialog_audio, _extra_bool, _processed_audio
 from .utils import compact_join, pretty_codec
 
 
@@ -103,13 +103,9 @@ def _ordinary(stream: StreamInfo) -> bool:
 
 
 def _best(candidates: list[StreamInfo]) -> StreamInfo:
-    # Same ranking as Audio Best; max retains the first track on exact ties.
-    return max(
-        candidates,
-        key=lambda stream: _audio_sort_key(
-            replace(stream, channels=str(stream.channels)) if stream.channels is not None else stream
-        ),
-    )
+    # Source defaults have already been handled by Auto. Don't let them
+    # override quality for an explicitly requested language. Ties stay stable.
+    return max(candidates, key=_audio_quality_key)
 
 
 @dataclass(frozen=True)

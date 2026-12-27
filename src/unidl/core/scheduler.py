@@ -149,6 +149,10 @@ class ScheduleNotReleased(ScheduleError):
     """Raised when the title or requested episodes are not available yet."""
 
 
+class _StaleJob(ScheduleError):
+    """The stored job no longer belongs to this execution."""
+
+
 class ScheduleCancelled(ScheduleError):
     """Raised when an in-flight scheduled job is stopped by the user or app exit."""
 
@@ -178,9 +182,29 @@ def parse_iso_utc(value: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc).replace(microsecond=0)
 
 
-def default_release_hour_utc(service_id: str = "") -> int:
+def _canonical_platform_id(service_id: str, service_cls: type[Service] | None = None) -> str:
+    """Return the underlying platform slug for a local or remote service ID."""
+    if service_cls is not None:
+        remote_id = str(getattr(service_cls, "REMOTE_SERVICE_ID", "") or "").strip().lower()
+        if remote_id:
+            return remote_id
     key = str(service_id or "").strip().lower()
-    return DEFAULT_PLATFORM_RELEASE_HOURS_UTC.get(key, 8)
+    if key.startswith("remote_"):
+        return key[len("remote_") :]
+    return key
+
+
+def default_release_hour_utc(service_id: str = "") -> int:
+    key = _canonical_platform_id(service_id)
+    if key in DEFAULT_PLATFORM_RELEASE_HOURS_UTC:
+        return DEFAULT_PLATFORM_RELEASE_HOURS_UTC[key]
+    if str(service_id or "").strip().lower().startswith("remote_") and "_" in key:
+        parts = key.split("_")
+        for idx in range(1, len(parts)):
+            cand = "_".join(parts[idx:])
+            if cand in DEFAULT_PLATFORM_RELEASE_HOURS_UTC:
+                return DEFAULT_PLATFORM_RELEASE_HOURS_UTC[cand]
+    return 8
 
 
 def parse_run_at(
@@ -369,6 +393,15 @@ class ScheduledJob:
         ref = (now or utc_now()).astimezone(timezone.utc)
         return due <= ref
 
+    def execution_key(self) -> tuple:
+        """Stable while running; renaming, pausing and retiming are allowed."""
+        return (self.id, self.created_at, self.service_id, self.input_mode, self.target,
+                self.match_year, self.media_kind, self.action, self.selection_mode, self.episode_expr)
+
+    def claim_key(self) -> tuple:
+        return (self.execution_key(), self.enabled, self.status, self.run_at, self.repeat,
+                self.next_attempt_at, self.last_run_at, self.attempts, tuple(self.completed_episodes))
+
     def validate(self) -> list[str]:
         errors: list[str] = []
         if not self.service_id:
@@ -417,6 +450,23 @@ class ScheduledJob:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScheduledJob:
+        enabled = data.get("enabled", True)
+        if isinstance(enabled, str) and enabled.strip().lower() in {"true", "false"}:
+            enabled = enabled.strip().lower() == "true"
+        if not isinstance(enabled, bool):
+            raise ValueError("Invalid enabled flag")
+        for field_name, choices in (
+            ("input_mode", INPUT_MODES), ("media_kind", MEDIA_KINDS), ("selection_mode", SELECTION_MODES),
+            ("action", ACTIONS), ("repeat", REPEAT_MODES), ("status", JOB_STATUSES),
+        ):
+            if field_name in data and data[field_name] not in choices:
+                raise ValueError(f"Invalid {field_name}")
+        if not isinstance(data.get("source_meta", {}), dict):
+            raise ValueError("Invalid source_meta")
+        if not isinstance(data.get("completed_episodes", []), list) or not all(
+            isinstance(ep, str) for ep in data.get("completed_episodes", ())
+        ):
+            raise ValueError("Invalid completed_episodes")
         return cls(
             id=str(data.get("id") or ""),
             name=str(data.get("name") or ""),
@@ -432,7 +482,7 @@ class ScheduledJob:
             repeat=str(data.get("repeat") or "once"),
             retry_window_hours=int(data.get("retry_window_hours", 12)),
             retry_interval_minutes=int(data.get("retry_interval_minutes", 20)),
-            enabled=bool(data.get("enabled", True)),
+            enabled=enabled,
             status=str(data.get("status") or "scheduled"),
             next_attempt_at=str(data.get("next_attempt_at") or ""),
             window_started_at=str(data.get("window_started_at") or ""),
@@ -509,9 +559,12 @@ class ScheduleStore:
         self.path = Path(path)
         self.backup_path = self.path.with_name(self.path.name + ".bak")
         self.last_error: str = ""
+        self._invalid: dict[str, list[Any]] = {}
 
     @staticmethod
-    def _parse_store_text(text: str) -> tuple[list[ScheduledJob], list[ScheduleRunRecord]]:
+    def _parse_store_text(
+        text: str, invalid: dict[str, list[Any]] | None = None,
+    ) -> tuple[list[ScheduledJob], list[ScheduleRunRecord]]:
         try:
             raw = json.loads(text)
         except ValueError as exc:
@@ -519,26 +572,35 @@ class ScheduleStore:
         if not isinstance(raw, dict):
             raise ScheduleError("Root JSON value must be an object.")
         raw_jobs = raw.get("jobs")
-        if raw_jobs is not None and not isinstance(raw_jobs, list):
+        if "jobs" in raw and not isinstance(raw_jobs, list):
             raise ScheduleError("'jobs' field must be a list.")
         raw_history = raw.get("history")
-        if raw_history is not None and not isinstance(raw_history, list):
+        if "history" in raw and not isinstance(raw_history, list):
             raise ScheduleError("'history' field must be a list.")
         jobs: list[ScheduledJob] = []
-        for entry in raw_jobs or ():
-            if isinstance(entry, dict):
-                try:
-                    jobs.append(ScheduledJob.from_dict(entry))
-                except (TypeError, ValueError):
-                    continue
         history: list[ScheduleRunRecord] = []
-        for entry in raw_history or ():
-            if isinstance(entry, dict):
+        for kind, entries in (("jobs", raw_jobs), ("history", raw_history)):
+            for entry in entries or ():
                 try:
-                    history.append(ScheduleRunRecord.from_dict(entry))
-                except (TypeError, ValueError):
-                    continue
+                    if not isinstance(entry, dict) or not str(entry.get("id") or "").strip():
+                        raise ValueError("Invalid schedule row")
+                    if kind == "jobs":
+                        jobs.append(ScheduledJob.from_dict(entry))
+                    else:
+                        if any(not isinstance(entry.get(k, []), list) for k in ("logs", "artifacts", "episodes")):
+                            raise ValueError("Invalid history entry")
+                        history.append(ScheduleRunRecord.from_dict(entry))
+                except (TypeError, ValueError, OverflowError):
+                    if invalid is not None:
+                        invalid.setdefault(kind, []).append(entry)
         return jobs, history[:MAX_HISTORY_RECORDS]
+
+    def _read_rows(self, path: Path) -> tuple[list[ScheduledJob], list[ScheduleRunRecord]]:
+        rows = self._parse_store_text(path.read_text("utf-8"), self._invalid)
+        if self._invalid:
+            count = sum(map(len, self._invalid.values()))
+            self.last_error = f"Skipped {count} invalid schedule row(s); preserved in {path.name} for repair."
+        return rows
 
     def _read_unlocked(
         self,
@@ -546,21 +608,22 @@ class ScheduleStore:
         for_write: bool = False,
     ) -> tuple[list[ScheduledJob], list[ScheduleRunRecord]]:
         self.last_error = ""
+        self._invalid = {}
         if not self.path.is_file():
             if self.backup_path.is_file():
                 try:
-                    return self._parse_store_text(self.backup_path.read_text("utf-8"))
+                    return self._read_rows(self.backup_path)
                 except (OSError, UnicodeError, ScheduleError) as exc:
                     self.last_error = f"Could not read schedules backup {self.backup_path}: {exc}"
                     if for_write:
                         raise ScheduleError(self.last_error) from exc
             return [], []
         try:
-            return self._parse_store_text(self.path.read_text("utf-8"))
+            return self._read_rows(self.path)
         except (OSError, UnicodeError, ScheduleError) as exc:
             if self.backup_path.is_file():
                 try:
-                    restored = self._parse_store_text(self.backup_path.read_text("utf-8"))
+                    restored = self._read_rows(self.backup_path)
                     self.last_error = f"Recovered schedules from backup after read error: {exc}"
                     return restored
                 except (OSError, UnicodeError, ScheduleError):
@@ -580,7 +643,10 @@ class ScheduleStore:
         if self.path.is_file():
             try:
                 previous = self.path.read_text("utf-8")
-                self._parse_store_text(previous)
+                prev_invalid: dict[str, list[Any]] = {}
+                self._parse_store_text(previous, prev_invalid)
+                if prev_invalid:
+                    previous = ""
             except (OSError, UnicodeError, ScheduleError):
                 previous = ""
             if previous:
@@ -591,6 +657,9 @@ class ScheduleStore:
             "jobs": [job.to_dict() for job in jobs],
             "history": [rec.to_dict() for rec in list(history)[:MAX_HISTORY_RECORDS]],
         }
+        # Keep unreadable records outside the runnable list and history retention cap.
+        for kind, invalid in self._invalid.items():
+            payload[kind].extend(invalid)
         atomic_write_text(
             self.path,
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
@@ -1093,12 +1162,35 @@ def _expected_episode_keys(expr: str) -> list[str] | None:
     return keys or None
 
 
+_EPISODE_KEY_RE = re.compile(r"^(?:S(\d+))?E(\d+)$")
+
+
 def _episode_key_satisfied(expected_key: str, completed: set[str]) -> bool:
     if expected_key in completed:
         return True
-    if expected_key.startswith("E"):
-        suffix = expected_key
-        return any(item.startswith("S") and item.endswith(suffix) and item[1 : -len(suffix)].isdigit() for item in completed)
+    match = _EPISODE_KEY_RE.match(expected_key)
+    if not match:
+        return False
+    exp_season, exp_ep = match.group(1), match.group(2)
+    suffix = f"E{exp_ep}"
+    seasons_in_completed: set[str] = set()
+    for item in completed:
+        m = _EPISODE_KEY_RE.match(item)
+        if m and m.group(1) is not None:
+            seasons_in_completed.add(m.group(1))
+    if exp_season is None:
+        # Only bridge seasonless E01 -> SxxE01 when completed tracks at most one season;
+        # otherwise a multi-season ledger could misattribute S01E02 to S02's E02.
+        if len(seasons_in_completed) > 1:
+            return False
+        return any(
+            (m := _EPISODE_KEY_RE.match(item)) is not None and m.group(1) is not None and m.group(2) == exp_ep
+            for item in completed
+        )
+    # Symmetric bridge: SxxE01 matches a previously recorded seasonless E01 only when
+    # completed does not already belong to a different season.
+    if suffix in completed:
+        return not (seasons_in_completed - {exp_season})
     return False
 
 
@@ -1126,11 +1218,35 @@ def _is_season_picker(ask: Pick, enabled: Sequence[Choice]) -> bool:
     return bool(enabled) and season_hits >= max(1, (len(enabled) + 1) // 2)
 
 
+_AUTH_ERROR_PHRASES = (
+    "not signed in",
+    "sign in again",
+    "session expired",
+    "session is invalid",
+    "unauthorized",
+    "invalid token",
+    "cookies needed",
+    "cookie expired",
+    "allow cookie read",
+    "login required",
+    "authentication failed",
+    "http 401",
+    "re-authenticate",
+    "reauthenticate",
+)
+
+
+def _looks_like_auth_error(text: str) -> bool:
+    low = str(text or "").casefold()
+    return any(phrase in low for phrase in _AUTH_ERROR_PHRASES)
+
+
 class _ListSink:
     """Capture service flow logs into a bounded, redacted list."""
 
     def __init__(self, log_fn: Callable[[str], None] | None = None) -> None:
         self.lines: list[str] = []
+        self.problems: list[str] = []
         self._log_fn = log_fn
 
     def log(self, message: str, level: str = "info") -> None:
@@ -1148,6 +1264,8 @@ class _ListSink:
 
     def problem(self, headline: str, detail: str = "", hint: str = "") -> None:
         body = " — ".join(part for part in (headline, detail, hint) if part)
+        if body:
+            self.problems.append(redact(body))
         self.log(body, "error")
 
 
@@ -1163,10 +1281,11 @@ class ScheduledFlowPresenter:
         self.matched_title_label: str = ""
         self.expected_episode_keys: list[str] | None = _expected_episode_keys(job.episode_expr)
         self._picked_season: int | None = None
-        self._partial_range_retry: bool = bool(
-            self.expected_episode_keys
-            and job.completed_episodes
-            and _missing_expected_episodes(self.expected_episode_keys, job.completed_episodes)
+        self.skip_delivered = job.selection_mode == "new_episodes" or bool(
+            job.completed_episodes and (
+                _missing_expected_episodes(self.expected_episode_keys, job.completed_episodes)
+                or (job.selection_mode == "episodes" and not self.expected_episode_keys and job.last_error)
+            )
         )
 
     def _read_entries(self, enabled: Sequence[Choice]) -> list[ranges.Entry]:
@@ -1177,11 +1296,6 @@ class ScheduledFlowPresenter:
                 entry = ranges.Entry(row=entry.row, season=self._picked_season, episode=entry.episode)
             entries.append(entry)
         return entries
-
-    def _already_delivered(self, key: str, completed: set[str]) -> bool:
-        # A bounded expression like E01-E03 may match an episode without a
-        # season in the picker, while the delivered title records S01E01.
-        return _episode_key_satisfied(key, completed) if self._partial_range_retry else key in completed
 
     def present(self, ask: Ask) -> Any:
         if isinstance(ask, Suspend):
@@ -1245,6 +1359,11 @@ class ScheduledFlowPresenter:
         return self._handle_single_pick(ask, enabled)
 
     def _handle_single_pick(self, ask: Pick, enabled: list[Choice]) -> Any:
+        # 0. Auto-acknowledge URSP notice/panel single "Continue" cards without
+        # consuming search disambiguation.
+        if len(enabled) == 1 and enabled[0].value is True:
+            return True
+
         # 1. First title pick in search mode -> conservative disambiguation.
         if not self._search_matched:
             chosen, score, reason = match_search_choice(
@@ -1302,11 +1421,11 @@ class ScheduledFlowPresenter:
                 wanted_rows = sorted(selection.rows(entries))
                 if wanted_rows:
                     done_set = set(self.job.completed_episodes)
-                    if self._partial_range_retry or self.job.selection_mode == "new_episodes":
+                    if self.skip_delivered:
                         wanted_rows = [
                             row
                             for row in wanted_rows
-                            if not self._already_delivered(_episode_ledger_key(entries[row - 1], enabled[row - 1]), done_set)
+                            if not _episode_key_satisfied(_episode_ledger_key(entries[row - 1], enabled[row - 1]), done_set)
                         ]
                         if not wanted_rows:
                             missing = _missing_expected_episodes(
@@ -1335,7 +1454,7 @@ class ScheduledFlowPresenter:
                 done_set = set(self.job.completed_episodes)
                 for entry, choice in zip(entries, enabled, strict=True):
                     key = _episode_ledger_key(entry, choice)
-                    if key not in done_set:
+                    if not _episode_key_satisfied(key, done_set):
                         self.selected_episode_keys.append(key)
                         return choice.value
                 raise ScheduleNotReleased("No new episodes available yet.")
@@ -1360,18 +1479,27 @@ class ScheduledFlowPresenter:
             candidate_indices = [row - 1 for row in wanted_rows if 1 <= row <= len(enabled)]
         elif self.job.selection_mode == "movie":
             if ask.preselected:
-                candidate_indices = [i for i in ask.preselected if 0 <= i < len(enabled)]
+                # Service defaults index the original rows, including disabled/navigation rows.
+                positions = {
+                    original: filtered
+                    for filtered, original in enumerate(
+                        i for i, choice in enumerate(ask.choices) if not choice.disabled and not choice.navigates
+                    )
+                }
+                candidate_indices = [positions[i] for i in dict.fromkeys(ask.preselected) if i in positions]
+                if not candidate_indices:
+                    raise ScheduleNeedsReview("No preselected item is available.")
             else:
                 candidate_indices = [0]
         else:
             candidate_indices = list(range(len(enabled)))
 
-        if self.job.selection_mode == "new_episodes" or self._partial_range_retry:
+        if self.skip_delivered:
             done_set = set(self.job.completed_episodes)
             fresh: list[int] = []
             for idx in candidate_indices:
                 key = _episode_ledger_key(entries[idx], enabled[idx])
-                if not self._already_delivered(key, done_set):
+                if not _episode_key_satisfied(key, done_set):
                     fresh.append(idx)
             if not fresh:
                 if self.job.selection_mode == "new_episodes":
@@ -1422,6 +1550,137 @@ class JobExecutionResult:
     ok: bool = False
 
 
+def schedule_input_mode(service: Any, direct_url: str, *, prefer_url: bool = False) -> str:
+    """Keep title lookup for search results, but never force a URL-only service to search."""
+    if service is not None and getattr(service, "SUPPORTS_URL", True):
+        if (prefer_url and direct_url) or not getattr(service, "SUPPORTS_SEARCH", True):
+            return "url"
+    return "search"
+
+
+def _match_remote_service(
+    classes: Sequence[type[Service]],
+    wanted: str,
+) -> type[Service] | None:
+    for cls in classes:
+        if str(getattr(cls, "ID", "") or "").strip().lower() == wanted:
+            return cls
+    return None
+
+
+def resolve_scheduled_service(
+    service_id: str,
+    *,
+    config: Config,
+    service_registry=default_registry,
+    remote_services: Sequence[type[Service]] | None = None,
+    remote_manager: Any = None,
+    allow_remote_refresh: bool = False,
+) -> type[Service] | None:
+    """Resolve a scheduled ``service_id`` across both local and Remote Services.
+
+    Local services are looked up first via ``service_registry.for_id``. Remote
+    services (for example ``remote_appletv`` or ``remote_<server>_<id>``) are
+    resolved from ``remote_services``, ``remote_manager``, or a zero-network
+    disk-cache :class:`RemoteServiceManager`. When ``allow_remote_refresh`` is
+    enabled (real execution / dry-run), an uncached ``remote_*`` service
+    triggers a single on-demand catalog refresh before giving up.
+    """
+    wanted = str(service_id or "").strip().lower()
+    if not wanted:
+        return None
+    local = service_registry.for_id(wanted)
+    if local is not None:
+        return local
+
+    if remote_services is not None:
+        found = _match_remote_service(remote_services, wanted)
+        if found is not None:
+            return found
+
+    if remote_services is not None and not (allow_remote_refresh and wanted.startswith("remote_") and remote_manager is not None):
+        return None
+
+    mgr = remote_manager
+    if mgr is None:
+        if not wanted.startswith("remote_"):
+            return None
+        try:
+            from .remote_service import RemoteServiceManager
+
+            mgr = RemoteServiceManager(config)
+        except Exception:  # noqa: BLE001
+            return None
+
+    found = _match_remote_service(getattr(mgr, "classes", ()) or (), wanted)
+    if found is not None:
+        return found
+
+    if allow_remote_refresh and wanted.startswith("remote_"):
+        try:
+            loader = getattr(mgr, "load_from_cache", None)
+            if callable(loader):
+                loader()
+            found = _match_remote_service(getattr(mgr, "classes", ()) or (), wanted)
+            if found is not None:
+                return found
+            refresher = getattr(mgr, "refresh_all", None)
+            if callable(refresher):
+                refresher()
+                found = _match_remote_service(getattr(mgr, "classes", ()) or (), wanted)
+                if found is not None:
+                    return found
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _missing_service_message(service_id: str) -> str:
+    wanted = str(service_id or "").strip().lower()
+    if wanted.startswith("remote_"):
+        return (
+            f"Remote service '{service_id}' is unavailable "
+            "(enable or refresh Remote Services in Settings -> Remote UniDL)."
+        )
+    return f"Service '{service_id}' is not installed."
+
+
+def _remote_service_gate(service_cls: type[Service]) -> tuple[str, str] | None:
+    """Enforce client-version and custom-server permission gates for remote services."""
+    if not getattr(service_cls, "IS_REMOTE", False):
+        return None
+    version_checker = getattr(service_cls, "min_client_version_error", None)
+    if callable(version_checker):
+        version_err = version_checker()
+        if version_err:
+            return "error", str(version_err)
+    server = getattr(service_cls, "REMOTE_SERVER_SPEC", None)
+    desc = getattr(service_cls, "REMOTE_DESCRIPTOR", None)
+    if server is not None and desc is not None and server.needs_permission_review(desc):
+        return (
+            "needs_review",
+            f"Review permissions and allowed hosts for '{service_cls.NAME}' in UniDL before scheduling.",
+        )
+    return None
+
+
+def _close_remote_service_session(service: Any) -> None:
+    """Deterministically close any open URSP worker session owned by ``service``."""
+    if service is None or not getattr(service, "IS_REMOTE", False):
+        return
+    client = getattr(service, "_active_client", None)
+    if client is None:
+        return
+    closer = getattr(service, "_close_flow", None)
+    try:
+        if callable(closer):
+            closer(client)
+        else:
+            client.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def preflight_service(
     service_id: str,
     *,
@@ -1429,15 +1688,27 @@ def preflight_service(
     settings_store: SettingsStore,
     globals_scope: Settings,
     service_registry=default_registry,
+    remote_services: Sequence[type[Service]] | None = None,
+    remote_manager: Any = None,
 ) -> tuple[bool, str, str]:
     """Quick, non-mutating readiness summary: ``(ready, status_code, message)``.
 
     ``status_code`` is one of ``ready`` | ``missing_service`` | ``missing_helper``
-    | ``needs_auth``.
+    | ``needs_auth`` | ``needs_review`` | ``error``.
     """
-    service_cls = service_registry.for_id(service_id)
+    service_cls = resolve_scheduled_service(
+        service_id,
+        config=config,
+        service_registry=service_registry,
+        remote_services=remote_services,
+        remote_manager=remote_manager,
+        allow_remote_refresh=False,
+    )
     if service_cls is None:
-        return False, "missing_service", f"Service '{service_id}' is not installed."
+        return False, "missing_service", _missing_service_message(service_id)
+    gate = _remote_service_gate(service_cls)
+    if gate is not None:
+        return False, gate[0], gate[1]
     try:
         service = service_registry.build(
             service_cls, config, settings_store, globals_scope=globals_scope
@@ -1457,7 +1728,16 @@ def preflight_service(
             cdm_label = f"{name} ({level})" if level else name
     except Exception:
         cdm_label = ""
-    detail = f"Ready · {cdm_label}" if cdm_label else "Ready"
+    remote_tag = ""
+    if getattr(service_cls, "IS_REMOTE", False):
+        label_fn = getattr(service_cls, "display_remote_label", None)
+        remote_tag = label_fn() if callable(label_fn) else "Remote"
+    parts = ["Ready"]
+    if remote_tag:
+        parts.append(remote_tag)
+    if cdm_label:
+        parts.append(cdm_label)
+    detail = " · ".join(parts)
     return True, "ready", detail
 
 
@@ -1647,6 +1927,8 @@ def execute_scheduled_job(
     vault: KeyVault | None = None,
     vault_collection=None,
     service_registry=default_registry,
+    remote_services: Sequence[type[Service]] | None = None,
+    remote_manager: Any = None,
     dry_run: bool = False,
     cancel: threading.Event | None = None,
     now: datetime | None = None,
@@ -1706,10 +1988,34 @@ def execute_scheduled_job(
     completed_this_run: list[str] = []
     pending_release: dict[int, Any] = {}
     expected_episodes: list[str] | None = _expected_episode_keys(job.episode_expr)
+    initial_claim = job.claim_key()
+    initial_identity = job.execution_key()
+    # An unsaved editor job can be preflighted but cannot claim a slot.
+    stored = False
+    claimed = False
+    stale = False
     initial_enabled = bool(job.enabled)
     initial_run_at = str(job.run_at or "")
     status = "done"
     summary = ""
+
+    def _update_owned(mutator: Callable[[ScheduledJob], None]) -> ScheduledJob:
+        """Compare and mutate under one file lock; never write into a replacement job."""
+        assert store is not None
+
+        def guarded(current: ScheduledJob) -> None:
+            if claimed:
+                valid = current.execution_key() == initial_identity and current.status in {"running", "paused"}
+            else:
+                valid = current.claim_key() == initial_claim and current.status != "running"
+            if not valid:
+                raise _StaleJob("Job changed before the operation completed.")
+            mutator(current)
+
+        updated = store.update_job(job.id, guarded)
+        if updated is None:
+            raise _StaleJob("Job deleted before the operation completed.")
+        return updated
 
     def _record_completed_keys(keys: Sequence[str]) -> None:
         fresh_keys: list[str] = []
@@ -1725,12 +2031,34 @@ def execute_scheduled_job(
                     if ep and ep not in current.completed_episodes:
                         current.completed_episodes.append(ep)
 
-            store.update_job(job.id, _append_eps)
+            _update_owned(_append_eps)
 
+    service: Service | None = None
     try:
-        service_cls = service_registry.for_id(job.service_id)
+        if not dry_run and store is not None:
+            stored = store.get_job(job.id) is not None
+        _check_cancel(cancel)
+        service_cls = resolve_scheduled_service(
+            job.service_id,
+            config=config,
+            service_registry=service_registry,
+            remote_services=remote_services,
+            remote_manager=remote_manager,
+            allow_remote_refresh=True,
+        )
+        _check_cancel(cancel)
+        if stored and store is not None:
+            current = store.get_job(job.id)
+            if current is None or current.claim_key() != initial_claim:
+                raise _StaleJob("Job changed during service lookup.")
+
         if service_cls is None:
-            raise ScheduleError(f"Service '{job.service_id}' is not installed.")
+            raise ScheduleError(_missing_service_message(job.service_id))
+        gate = _remote_service_gate(service_cls)
+        if gate is not None:
+            if gate[0] == "needs_review":
+                raise ScheduleNeedsReview(gate[1])
+            raise ScheduleError(gate[1])
         if job.input_mode == "url" and not getattr(service_cls, "SUPPORTS_URL", True):
             raise ScheduleError(f"Service '{service_cls.NAME}' does not support direct URL input.")
         if job.input_mode == "search" and not getattr(service_cls, "SUPPORTS_SEARCH", True):
@@ -1749,20 +2077,25 @@ def execute_scheduled_job(
             )
 
         if not dry_run and store is not None:
-            job.status = "running"
+            if not stored:
+                raise _StaleJob("Job is no longer scheduled.")
 
             def _mark_running(current: ScheduledJob) -> None:
+                _check_cancel(cancel)
                 current.status = "running"
 
-            store.update_job(job.id, _mark_running)
-            _emit_progress(stage="lookup")
-            if callable(on_start):
-                try:
-                    on_start()
-                except Exception:
-                    pass
-        else:
-            _emit_progress(stage="lookup")
+            _update_owned(_mark_running)
+            claimed = True
+            job.status = "running"
+
+        _check_cancel(cancel)
+        _emit_progress(stage="lookup")
+        if claimed and callable(on_start):
+            try:
+                on_start()
+            except Exception:
+                pass
+        _check_cancel(cancel)
 
         presenter = ScheduledFlowPresenter(job, log=sink.log)
         expected_episodes = presenter.expected_episode_keys
@@ -1780,9 +2113,35 @@ def execute_scheduled_job(
                 pending_release[id(pb)] = pb
             _check_cancel(cancel)
 
-        playbacks = run_flow(flow, presenter, on_emit=_emitted)
+        try:
+            playbacks = run_flow(flow, presenter, on_emit=_emitted)
+        finally:
+            try:
+                flow.close()
+            except Exception:
+                pass
         if cancel is not None and cancel.is_set():
             raise ScheduleCancelled("Stopped by user.")
+        # Some services emit directly or ignore the picker. A retry must not
+        # deliver the already completed portion of the batch a second time.
+        if presenter.skip_delivered and job.completed_episodes:
+            done = set(job.completed_episodes)
+            playbacks = [
+                pb for pb in playbacks
+                if not _episode_key_satisfied(_delivered_episode_key(pb, presenter), done)
+            ]
+
+        def _check_problems() -> None:
+            if not sink.problems:
+                return
+            prefix = f"Completed {len(completed_this_run)} item(s); " if completed_this_run else ""
+            auth = next((p for p in reversed(sink.problems) if _looks_like_auth_error(p)), None)
+            if auth:
+                raise ScheduleAuthRequired(prefix + auth)
+            raise ScheduleError(prefix + sink.problems[-1])
+
+        if dry_run or not playbacks:
+            _check_problems()
         if not playbacks:
             raise ScheduleNotReleased("No matching playable titles or episodes are available yet.")
 
@@ -1842,6 +2201,7 @@ def execute_scheduled_job(
                 if key:
                     _record_completed_keys([key])
             episodes = list(completed_this_run)
+            _check_problems()
             missing = _missing_expected_episodes(expected_episodes, job.completed_episodes)
             if missing:
                 status = "waiting_release"
@@ -1855,6 +2215,9 @@ def execute_scheduled_job(
                 status = "done"
                 summary = f"Completed {len(playbacks)} item(s) via {service_cls.NAME} ({job.action})."
 
+    except _StaleJob as exc:
+        stale = True
+        status, summary = "skipped", str(exc)
     except ScheduleAuthRequired as exc:
         status = "needs_auth"
         summary = str(exc)
@@ -1892,8 +2255,10 @@ def execute_scheduled_job(
     finally:
         pending_cause = "user" if status in {"done", "dry_run", "paused", "waiting_release"} else "error"
         with playback_outcome_scope(pending_cause, summary):
-            for pb in pending_release.values():
-                _release_scheduled(service, pb, sink.log)
+            if service is not None:
+                for pb in pending_release.values():
+                    _release_scheduled(service, pb, sink.log)
+                _close_remote_service_session(service)
         if owns_vault:
             try:
                 vault_collection.close()
@@ -1916,28 +2281,22 @@ def execute_scheduled_job(
         if status == "done":
             target.last_error = ""
             target.window_started_at = ""
-            if target.repeat == "once":
+            if paused_by_user or target.run_at != initial_run_at:
+                target.attempts = 0
+                target.status = "paused" if paused_by_user else "scheduled"
+                target.next_attempt_at = "" if paused_by_user else target.run_at
+            elif target.repeat == "once":
                 target.attempts += 1
                 target.status = "done"
                 target.enabled = False
                 target.next_attempt_at = ""
             else:
-                if target.run_at == initial_run_at:
-                    next_ts = advance_repeat_time(
-                        target.run_at or format_iso_utc(finished),
-                        target.repeat,
-                        now=finished,
-                    )
-                    target.run_at = next_ts
-                    target.next_attempt_at = next_ts
-                else:
-                    target.next_attempt_at = target.run_at
+                target.run_at = advance_repeat_time(
+                    target.run_at or format_iso_utc(finished), target.repeat, now=finished,
+                )
+                target.next_attempt_at = target.run_at
                 target.attempts = 0
-                if paused_by_user:
-                    target.enabled = False
-                    target.status = "paused"
-                else:
-                    target.status = "scheduled"
+                target.status = "scheduled"
         elif status == "waiting_release":
             target.attempts += 1
             target.last_error = redact(summary)
@@ -1995,13 +2354,15 @@ def execute_scheduled_job(
                 if target.repeat == "once":
                     target.enabled = False
 
-    if not dry_run:
-        if store is not None:
-            merged = store.update_job(job.id, _apply_outcome)
-            if merged is not None:
-                job.__dict__.update(merged.__dict__)
+    if not dry_run and not stale:
+        if stored:
+            try:
+                merged = _update_owned(_apply_outcome)
+            except _StaleJob as exc:
+                stale = True
+                final_status, summary = "skipped", str(exc)
             else:
-                _apply_outcome(job)
+                job.__dict__.update(merged.__dict__)
         else:
             _apply_outcome(job)
         status = final_status
@@ -2018,7 +2379,7 @@ def execute_scheduled_job(
         episodes=episodes,
         logs=sink.lines,
     )
-    if store is not None and not dry_run:
+    if store is not None and stored and not stale:
         store.append_history(record)
 
     if not dry_run and status in {"done", "failed", "needs_auth", "waiting_release"}:
@@ -2066,6 +2427,8 @@ def run_due_jobs(
     job_id: str | None = None,
     dry_run: bool = False,
     service_registry=default_registry,
+    remote_services: Sequence[type[Service]] | None = None,
+    remote_manager: Any = None,
     now: datetime | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> list[JobExecutionResult]:
@@ -2086,6 +2449,20 @@ def run_due_jobs(
             jobs = [target] if target is not None else []
         else:
             jobs = store.due_jobs(now=now)
+        if store.last_error and on_log:
+            on_log(store.last_error)
+        active_remote_mgr = remote_manager
+        if (
+            active_remote_mgr is None
+            and remote_services is None
+            and any(j.service_id.startswith("remote_") for j in jobs)
+        ):
+            try:
+                from .remote_service import RemoteServiceManager
+
+                active_remote_mgr = RemoteServiceManager(config)
+            except Exception:  # noqa: BLE001
+                active_remote_mgr = None
         results: list[JobExecutionResult] = []
         for job in jobs:
             if not job_id:
@@ -2101,6 +2478,8 @@ def run_due_jobs(
                     globals_scope=globals_scope,
                     store=store,
                     service_registry=service_registry,
+                    remote_services=remote_services,
+                    remote_manager=active_remote_mgr,
                     dry_run=dry_run,
                     now=now,
                     on_log=on_log,
@@ -2137,6 +2516,7 @@ __all__ = [
     "parse_iso_utc",
     "parse_run_at",
     "preflight_service",
+    "resolve_scheduled_service",
     "run_due_jobs",
     "schedule_store_path",
     "try_runner_lock",

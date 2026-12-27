@@ -224,6 +224,8 @@ def _schedule(config, args) -> int:
     store = scheduler.ScheduleStore(scheduler.schedule_store_path(config.paths.home))
     if action == "list":
         jobs = store.list_jobs()
+        if store.last_error:
+            print(store.last_error, file=sys.stderr)
         if not jobs:
             print("No scheduled jobs.")
             return 0
@@ -235,10 +237,12 @@ def _schedule(config, args) -> int:
         return 0
 
     from . import services
+    from .core.remote_service import RemoteServiceManager
     from .core.service import registry
 
     config.paths.ensure()
     services.load_all(config)
+    remote_manager = RemoteServiceManager(config)
 
     if action == "run":
         results = scheduler.run_due_jobs(
@@ -246,6 +250,7 @@ def _schedule(config, args) -> int:
             job_id=getattr(args, "job_id", None),
             dry_run=bool(getattr(args, "dry_run", False)),
             service_registry=registry,
+            remote_manager=remote_manager,
             on_log=lambda line: print(line),
         )
         if not results:
@@ -271,13 +276,37 @@ def _schedule(config, args) -> int:
             signal.signal(signal.SIGTERM, _stop)
         print(f"UniDL scheduler daemon running (poll every {interval}s)...")
         while not stopping:
-            results = scheduler.run_due_jobs(
-                config=config,
-                service_registry=registry,
-                on_log=lambda line: print(line),
-            )
-            for item in results:
-                print(f"{item.job.id}  {item.record.status:<16} {item.record.summary}")
+            try:
+                # Never use the preceding account/catalog after a failed reload.
+                if config.source is not None:
+                    if not config.source.is_file():
+                        raise FileNotFoundError
+                    old_cache = config.paths.cache
+                    config.reload()
+                    if config.paths.cache != old_cache:
+                        remote_manager = RemoteServiceManager(config)
+                    else:
+                        remote_manager.load_from_cache()
+            except (OSError, ValueError, TypeError) as exc:
+                print(f"Scheduler configuration unavailable ({type(exc).__name__}); skipping tick.", file=sys.stderr)
+            else:
+                if stopping:
+                    break
+                if remote_manager.needs_periodic_refresh():
+                    try:
+                        remote_manager.refresh_all(periodic=True)
+                    except Exception:
+                        pass
+                if stopping:
+                    break
+                results = scheduler.run_due_jobs(
+                    config=config,
+                    service_registry=registry,
+                    remote_manager=remote_manager,
+                    on_log=lambda line: print(line),
+                )
+                for item in results:
+                    print(f"{item.job.id}  {item.record.status:<16} {item.record.summary}")
             for _ in range(interval):
                 if stopping:
                     break

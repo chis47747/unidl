@@ -445,7 +445,7 @@ def _audio_kbps(stream: StreamInfo) -> int | None:
     if stream.bandwidth:
         return round(stream.bandwidth / 1000)
     blob = _stream_blob(stream)
-    matches = [int(match.group(1)) for match in re.finditer(r"(?:audio|stereo|mono|aac|ac3|ec3|eac3|ddp?)[-_]?(\d{2,4})", blob)]
+    matches = [int(match.group(1)) for match in re.finditer(r"(?:audio|stereo|mono|aach|aacl|aac|ac-?3|ec-?3|eac-?3|ddp?|atm\d*)[-_]?(\d{2,4})", blob)]
     if matches:
         return max(matches)
     return None
@@ -470,11 +470,14 @@ def _audio_codec_priority_score(stream: StreamInfo, priority: list[str]) -> int:
 
 
 def _audio_sort_key(stream: StreamInfo, codec_priority: list[str] | None = None):
-    channels = _channels(stream)
+    return (_audio_primary_score(stream), *_audio_quality_key(stream, codec_priority))
+
+
+def _audio_quality_key(stream: StreamInfo, codec_priority: list[str] | None = None):
+    """Compare renditions after a language/default policy has been applied."""
     return (
-        _audio_primary_score(stream),
         _audio_codec_priority_score(stream, codec_priority or []),
-        channels,
+        _channels(stream),
         _audio_kbps(stream) or 0,
         stream.bandwidth or 0,
     )
@@ -491,6 +494,7 @@ def _audio_primary_score(stream: StreamInfo) -> int:
         or _extra_bool(stream, "is_default")
         or _extra_bool(stream, "isDefault")
         or _extra_bool(stream, "default_track")
+        or _extra_bool(stream, "default")
     ):
         return 2
     return 1
@@ -1043,9 +1047,10 @@ def _combine_buckets(candidates: list[StreamInfo], *bucket_groups: list[list[Str
 
 def _dedupe(streams: Iterable[StreamInfo]) -> list[StreamInfo]:
     result: list[StreamInfo] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for stream in streams:
-        key = stream.url or f"{stream.media_type}:{stream.id}:{stream.group_id}:{stream.language}:{stream.bandwidth}"
+        # One muxed source can expose independent video and audio projections.
+        key = (stream.media_type, stream.url or f"{stream.id}:{stream.group_id}:{stream.language}:{stream.bandwidth}")
         if key in seen:
             continue
         seen.add(key)

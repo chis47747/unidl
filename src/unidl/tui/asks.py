@@ -956,7 +956,6 @@ class TextWidget(ManualStep, AskWidget):
         super().__init__(ask)
         self._cb_stop = threading.Event()
         self._cb_thread: threading.Thread | None = None
-        self._cb_watcher: Any = None
         if self.manual:
             # the same card as the waiting panel: this is the same step, and the
             # only difference is that its answer arrives here
@@ -1082,7 +1081,6 @@ class TextWidget(ManualStep, AskWidget):
                     if callable(factory)
                     else BrowserCallbackWatcher(spec, cache_dir=cache_dir)
                 )
-                self._cb_watcher = watcher
                 if self._cb_stop.is_set() or self._answered:
                     return
                 if needs_scheme_setup:
@@ -1142,20 +1140,15 @@ class TextWidget(ManualStep, AskWidget):
                         watcher.close()
                     except Exception:
                         pass
-                self._cb_watcher = None
 
-        thread = threading.Thread(target=_watch, name="unidl-callback-watch", daemon=True)
+        # The polling thread owns the receiver through rollback. Never run
+        # platform registration tools on Textual's event loop or race poll().
+        thread = threading.Thread(target=_watch, name="unidl-callback-watch", daemon=not needs_scheme_setup)
         self._cb_thread = thread
         thread.start()
 
     def _stop_callback_watcher(self) -> None:
         self._cb_stop.set()
-        watcher = self._cb_watcher
-        if watcher is not None:
-            try:
-                watcher.close()
-            except Exception:
-                pass
 
     def answer(self, value: Any) -> None:
         self._stop_callback_watcher()

@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.0.4] - 2026-12-27
+
+### Scheduled downloads and Radar
+
+- Allowed scheduled jobs and Upcoming Radar to run directly against Remote Services, complete with `(Remote)` badges, release-hour matching, and periodic remote catalog refreshes in the schedule daemon.
+- Kept background job runs from overwriting edits, pauses, deletions, or dry-run tests made in the UI while a run was already underway.
+- Preserved unreadable rows in `schedules.json` with a warning instead of dropping them, caught explicit auth and service failures during partial episode batches, and avoided re-downloading episodes already marked done.
+- Opened URL-only services from JustWatch and Radar in URL mode without clobbering custom URLs when switching services in the schedule editor.
+
+### Browser sign-in
+
+- Tightened temporary custom-scheme OAuth handling on macOS, Windows, and Linux so cleanup only restores or removes handlers UniDL itself registered, and moved setup onto the background polling thread.
+- Reset PKCE verifiers and the local loopback listener cleanly whenever you reopen or retry the Remote UniDL browser login prompt.
+
+### Downloads, audio, and key vault
+
+- Mapped packed `.es` HLS audio files and normalized codec names (`AC-3`, `E-AC-3`, `HE-AAC`) consistently across standard downloads, live streams, and SAMPLE-AES decryption.
+- Fixed explicit-language audio picking so a `default` flag no longer outranks higher-bitrate or Atmos tracks, while still honoring `default` in Auto mode and keeping muxed video/audio entries separate.
+- Kept exported keys for same-named releases from overwriting each other when their title ID, episode, edition, or air date differs, and added around 60 more streaming platforms to the Add Keys service picker.
+
 ## [3.0.3] - 2026-12-26
 
 ### Browser sign-in
