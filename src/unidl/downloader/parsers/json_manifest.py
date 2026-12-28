@@ -321,7 +321,7 @@ def _apply_track_metadata(stream, record):
         "audio_atmos", "muxed_audio", "is_original", "original_language", "is_default",
         "muxed_audio_codec", "muxed_audio_channels", "muxed_audio_bitrate", "audio_language",
         "audio_id", "video_id", "subtitle_id", "group_ids", "audio_ids",
-        "default", "autoselect", "channels_raw", "forced", "sdh", "cc",
+        "default", "autoselect", "channels_raw", "forced", "sdh", "cc", "dub", "commentary",
         "closed_captions", "characteristics", "actual_bitrate", "dash_full_base_url_mode",
         "hls_instream_id", "hls_caption_source", "closed_caption_ids",
         "video_layout", "apple_hls_append_asset_ids", "apple_hls_feature_asset_id",
@@ -329,7 +329,7 @@ def _apply_track_metadata(stream, record):
         if field in record:
             stream.extra[field] = record[field]
     public_raw = {
-        key: record[key] for key in ("profile", "kind", "forced", "sdh", "descriptive")
+        key: record[key] for key in ("profile", "kind", "forced", "sdh", "dub", "commentary", "descriptive")
         if key in record
     }
     if public_raw:
@@ -644,6 +644,7 @@ def _subtitle_stream(uri: str, title: dict[str, Any], item: dict[str, Any], titl
         id=_track_id(item),
         group_id=_str_or_none(item.get("group_id") or item.get("groupId")),
         language=_language(item),
+        name=_str_or_none(item.get("name") or item.get("title") or item.get("label")),
         role=_subtitle_role(item),
         codecs=codec,
         extension=_extension(item, url, "subtitle"),
@@ -673,6 +674,22 @@ def _parse_generic_url_tracks(uri: str, data: Any) -> list[StreamInfo]:
         width = _int_or_none(item.get("width"))
         height = _int_or_none(item.get("height"))
         segments = _track_segments_from_item(item, full_url, encrypted, scheme, kid, size_bytes)
+        generic_extra: dict[str, Any] = {"source": "json", "raw": _compact_raw(item)}
+        for extra_key in (
+            "forced",
+            "sdh",
+            "cc",
+            "dub",
+            "dubtitle",
+            "commentary",
+            "subtitle_kind",
+            "is_original",
+            "original",
+            "descriptive",
+            "audio_atmos",
+        ):
+            if item.get(extra_key) is not None:
+                generic_extra[extra_key] = item[extra_key]
         streams.append(
             StreamInfo(
                 manifest_type="json",
@@ -681,6 +698,7 @@ def _parse_generic_url_tracks(uri: str, data: Any) -> list[StreamInfo]:
                 original_url=uri,
                 id=_track_id(item) or str(index),
                 language=_language(item),
+                name=_str_or_none(item.get("name") or item.get("title") or item.get("label")),
                 role=(
                     _audio_role(item)
                     if media_type == "audio"
@@ -701,7 +719,7 @@ def _parse_generic_url_tracks(uri: str, data: Any) -> list[StreamInfo]:
                 encrypted=encrypted,
                 encryption_scheme=scheme,
                 segments=segments,
-                extra={"source": "json", "raw": _compact_raw(item)},
+                extra=generic_extra,
             )
         )
     return streams
@@ -1418,6 +1436,12 @@ def _extra(title_meta: dict[str, Any], item: dict[str, Any], *, dvr_sequence: di
         "hls_caption_source",
         "closed_caption_ids",
         "closed_captions",
+        "forced",
+        "sdh",
+        "cc",
+        "dub",
+        "dubtitle",
+        "commentary",
         "subtitle_kind",
         "dash_full_base_url_mode",
         "media_sequence",
@@ -1542,6 +1566,10 @@ def _subtitle_role(item: dict[str, Any]) -> str | None:
         roles.append("Forced")
     if _bool(item.get("sdh") or item.get("cc")):
         roles.append("SDH")
+    if _bool(item.get("dub") or item.get("dubtitle")):
+        roles.append("Dubbing")
+    if _bool(item.get("commentary")):
+        roles.append("Commentary")
     if _bool(item.get("is_original") or item.get("original")):
         roles.append("Original")
     return " ".join(roles) or _str_or_none(item.get("role"))

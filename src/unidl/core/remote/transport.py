@@ -216,6 +216,38 @@ def _rnet_available() -> bool:
         return False
 
 
+_RNET_DNS_CONNECT_MARKERS: tuple[str, ...] = (
+    "resolveerror",
+    "noconnections",
+    "dns error",
+    "dnsresolvererror",
+    'connecterror("dns error"',
+    "is_builder error",
+)
+
+
+def _is_rnet_dns_connect_error(exc: BaseException) -> bool:
+    """Detect rnet/hickory-dns pre-send resolver failures that OS getaddrinfo handles cleanly."""
+    try:
+        from rnet import exceptions as rnet_exc
+
+        dns_cls = getattr(rnet_exc, "DNSResolverError", None)
+        if isinstance(dns_cls, type) and isinstance(exc, dns_cls):
+            return True
+    except Exception:
+        pass
+    text = str(exc or "").lower()
+    if (
+        not text
+        or "certificate_verify_failed" in text
+        or "certificate verify failed" in text
+        or "timed out" in text
+        or "timeout" in text
+    ):
+        return False
+    return any(marker in text for marker in _RNET_DNS_CONNECT_MARKERS)
+
+
 def _resolve_rnet_impersonate_target(requested: str) -> Any:
     """Resolve an OkHttp / rnet TLS impersonation target if requested."""
     raw = str(requested or "").strip().lower()
@@ -668,6 +700,17 @@ class ProviderTransport:
             self._rnet_pool = pool
         return pool
 
+    def _get_rnet_disabled_proxies(self) -> set[str]:
+        disabled = getattr(self, "_rnet_disabled_proxies", None)
+        if disabled is None:
+            disabled = set()
+            self._rnet_disabled_proxies = disabled
+        return disabled
+
+    def _mark_rnet_dns_broken(self, proxy_url: str | None) -> None:
+        with self._get_rnet_lock():
+            self._get_rnet_disabled_proxies().add(str(proxy_url or "").strip())
+
     def _evict_rnet_session(self, session: Any) -> None:
         pool_key = getattr(session, "_unidl_pool_key", None)
         if not pool_key:
@@ -705,6 +748,7 @@ class ProviderTransport:
         http_client: str = "",
         http2: bool | None = None,
         extra_ssl_ctx: ssl.SSLContext | None = None,
+        allow_rnet: bool = True,
     ) -> Any:
         if self._provider_factory is not None:
             return self._provider_factory()
@@ -715,29 +759,37 @@ class ProviderTransport:
                 cookie_svc_id,
                 cookie_profile or self.service.ctx.cookie_profile(),
             )
+        proxy_url = str(self.service.ctx.proxy or "").strip() or None
         rnet_target = _resolve_rnet_impersonate_target(impersonate) if impersonate else None
+        rnet_skipped_for_dns = False
         if rnet_target is not None:
-            try:
-                proxy_url = str(self.service.ctx.proxy or "").strip() or None
-                cookie_hdr = ""
-                if jar is not None:
-                    cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in jar if c.name)
-                pool_key = (str(rnet_target), proxy_url or "", cookie_hdr)
-                with self._get_rnet_lock():
-                    pool = self._get_rnet_pool()
-                    adapter = pool.get(pool_key)
-                    if adapter is None:
-                        adapter = _RnetSessionAdapter(
-                            rnet_target, proxy=proxy_url, cookie_header=cookie_hdr
-                        )
-                        adapter._unidl_pool_key = pool_key  # type: ignore[attr-defined]
-                        if len(pool) >= 8:
-                            pool.clear()
-                        pool[pool_key] = adapter
-                    return adapter
-            except Exception:
-                LOG.debug("rnet impersonate=%s unavailable; falling back", impersonate)
+            with self._get_rnet_lock():
+                rnet_disabled = (proxy_url or "") in self._get_rnet_disabled_proxies()
+            if not allow_rnet or rnet_disabled:
+                rnet_skipped_for_dns = True
+            else:
+                try:
+                    cookie_hdr = ""
+                    if jar is not None:
+                        cookie_hdr = "; ".join(f"{c.name}={c.value}" for c in jar if c.name)
+                    pool_key = (str(rnet_target), proxy_url or "", cookie_hdr)
+                    with self._get_rnet_lock():
+                        pool = self._get_rnet_pool()
+                        adapter = pool.get(pool_key)
+                        if adapter is None:
+                            adapter = _RnetSessionAdapter(
+                                rnet_target, proxy=proxy_url, cookie_header=cookie_hdr
+                            )
+                            adapter._unidl_pool_key = pool_key  # type: ignore[attr-defined]
+                            if len(pool) >= 8:
+                                pool.clear()
+                            pool[pool_key] = adapter
+                        return adapter
+                except Exception:
+                    LOG.debug("rnet impersonate=%s unavailable; falling back", impersonate)
         target = _resolve_impersonate_target(impersonate) if impersonate else ""
+        if not target and rnet_skipped_for_dns:
+            target = _resolve_impersonate_target("chrome")
         if target:
             try:
                 from curl_cffi import CurlHttpVersion
@@ -900,17 +952,58 @@ class ProviderTransport:
                             allow_redirects=False, **options,
                         )
                 except Exception as exc:
-                    if recorder is not None:
-                        recorder.record_response(
-                            method,
-                            traced_url,
-                            None,
-                            request_body=req_payload,
-                            elapsed=time.monotonic() - started,
-                            error=exc,
+                    if (
+                        isinstance(session, _RnetSessionAdapter)
+                        and hop == 0
+                        and self._provider_factory is None
+                        and _is_rnet_dns_connect_error(exc)
+                    ):
+                        self._evict_rnet_session(session)
+                        self._mark_rnet_dns_broken(self.service.ctx.proxy)
+                        LOG.debug(
+                            "rnet hickory-dns failed (%s); falling back to system-DNS transport",
+                            exc,
                         )
-                    self._evict_rnet_session(session)
-                    raise
+                        session = self._build_provider_session(
+                            use_cookies=use_cookies,
+                            cookie_profile=cookie_profile,
+                            impersonate=eff_impersonate,
+                            http_client=eff_client,
+                            http2=http2,
+                            extra_ssl_ctx=extra_ssl_ctx,
+                            allow_rnet=False,
+                        )
+                        if extra_ssl_ctx is not None and isinstance(session, requests.Session):
+                            _apply_extra_ca_context(session, extra_ssl_ctx)
+                        started = time.monotonic()
+                        try:
+                            response = session.request(
+                                method, current, headers=headers, params=params,
+                                timeout=timeout, allow_redirects=False, **options,
+                            )
+                        except Exception as retry_exc:
+                            if recorder is not None:
+                                recorder.record_response(
+                                    method,
+                                    traced_url,
+                                    None,
+                                    request_body=req_payload,
+                                    elapsed=time.monotonic() - started,
+                                    error=retry_exc,
+                                )
+                            raise
+                    else:
+                        if recorder is not None:
+                            recorder.record_response(
+                                method,
+                                traced_url,
+                                None,
+                                request_body=req_payload,
+                                elapsed=time.monotonic() - started,
+                                error=exc,
+                            )
+                        self._evict_rnet_session(session)
+                        raise
                 try:
                     code = response.status_code
                     if not max_hops or code not in {301, 302, 303, 307, 308}:

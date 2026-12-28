@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 from urllib.parse import parse_qsl, urlparse
@@ -38,6 +39,10 @@ def vault_key_map(drm_info: Any) -> dict[str, str]:
         key = clean_sample_aes_hex(key_raw)
         if kid and key and key != "0" * 32:
             found.setdefault(kid, key)
+    for kid, key in list(found.items()):
+        alias = uuid.UUID(hex=kid).bytes_le.hex()
+        if alias != kid:
+            found.setdefault(alias, key)
     return found
 
 

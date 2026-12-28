@@ -10,8 +10,8 @@ UniDL has two deliberately separate export paths:
 * **Third-party exports** are adapted into Core's neutral playback model and are
   always delivered by the generic downloader. The adapter recognises the shared
   `kind: mediaexport` v1 format, current Unshackle v2 files, and the legacy track
-  and series schemas described below. It is intentionally named
-  `third_party_exports.py` so other downloader formats can be added without
+  and series schemas described below. Cross-tool reading and writing live in
+  `mediaexport.py` so other downloader formats can be added without
   weakening the native reader.
 
 ## Security and ownership boundary

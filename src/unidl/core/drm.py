@@ -600,7 +600,7 @@ def _collect_widevine_keys(exchange: Exchange, get_one: Callable[[str], list[str
     """One unchanged PSSH per exchange; stop when selected coverage is complete."""
     if exchange.drm.context.get("license_inventory_mode") != "selected":
         return get_one(exchange.init_data)
-    from .vault import normalize_hex, split_pair
+    from .vault import normalize_hex, playready_kid_alias, split_pair
 
     scope_widevine_init_data(exchange.drm)
     values = _distinct([exchange.drm.pssh, *(exchange.drm.context.get("pssh_values") or [])])
@@ -613,6 +613,11 @@ def _collect_widevine_keys(exchange: Exchange, get_one: Callable[[str], list[str
         pair = split_pair(str(value))
         if pair:
             keys.setdefault(*pair)
+    for target_kid in wanted:
+        if target_kid not in keys:
+            alias = playready_kid_alias(target_kid)
+            if alias and alias in keys:
+                keys[target_kid] = keys[alias]
     original = exchange.drm.pssh
     failures = []
     try:
@@ -620,6 +625,11 @@ def _collect_widevine_keys(exchange: Exchange, get_one: Callable[[str], list[str
             if coverage_known and wanted and wanted <= keys.keys():
                 break
             kids = widevine_kids(value)
+            for pssh_kid in kids:
+                if pssh_kid not in keys:
+                    alias = playready_kid_alias(pssh_kid)
+                    if alias and alias in keys:
+                        keys[pssh_kid] = keys[alias]
             if kids and kids <= keys.keys():
                 continue
             exchange.drm.pssh = value
@@ -835,13 +845,19 @@ def _collect_playready_keys(
     # same coverage map as freshly licensed keys so a header for an already
     # covered KID is skipped, while a header carrying another KID still goes to
     # the service's own license endpoint.
-    from .vault import split_pair
+    from .vault import playready_kid_alias, split_pair
 
     keys: dict[str, str] = {}
     for value in drm.context.get("vault_keys") or []:
         pair = split_pair(str(value))
         if pair:
-            keys.setdefault(*pair)
+            kid = playready.canonical_kid(pair[0]) or pair[0]
+            keys.setdefault(kid, pair[1])
+    for target_kid in wanted:
+        if target_kid not in keys:
+            alias = playready_kid_alias(target_kid)
+            if alias and alias in keys:
+                keys[target_kid] = keys[alias]
     original = drm.wrm_header
     cached_count = len(keys)
     failures: list[Exception] = []
@@ -852,6 +868,11 @@ def _collect_playready_keys(
             if wanted and wanted <= set(keys):
                 break
             kids = playready.key_ids_from_header(header)
+            for hdr_kid in kids:
+                if hdr_kid not in keys:
+                    alias = playready_kid_alias(hdr_kid)
+                    if alias and alias in keys:
+                        keys[hdr_kid] = keys[alias]
             if kids and all(kid in keys for kid in kids):
                 exchange.log(
                     f"PlayReady: header {index}/{len(headers)} is already answered, "

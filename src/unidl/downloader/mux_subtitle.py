@@ -70,7 +70,7 @@ def source_default_subtitle(stream: StreamInfo) -> bool:
 
 def _ordinary(stream: StreamInfo) -> bool:
     kinds = _subtitle_kinds(stream)
-    return not kinds.intersection({"forced", "sdh", "commentary", "audio_description"})
+    return not kinds.intersection({"forced", "sdh", "dub", "commentary", "audio_description"})
 
 
 def _best(candidates: list[StreamInfo]) -> StreamInfo:

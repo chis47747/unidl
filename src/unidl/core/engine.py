@@ -79,7 +79,7 @@ from .playback import Playback, inspectable_key_rows, normalize_live_record_limi
 from .redact import redact
 from .secureio import atomic_write_bytes, atomic_write_text, locked_path, private_directory, private_file, safe_filename
 from .settings import Settings, license_action, normalize_drop_video_pattern
-from .vault import KeyVault, normalize_hex, split_pair, vault_service_id
+from .vault import KeyVault, normalize_hex, playready_kid_alias, split_pair, vault_service_id
 
 LineSink = Callable[[str], None]
 FrameSink = Callable[[list[str]], None]
@@ -1675,6 +1675,10 @@ class Engine:
         use_local, use_remote, *_targets = Engine.vault_targets(settings)
         return use_local or use_remote
 
+    def _vault_reads_enabled(self, settings: Settings | None) -> bool:
+        """Whether user vaults or an always-active managed vault (e.g. Remote UniDL) can answer reads."""
+        return self.vault_reads(settings) or self.vaults.has_managed_vault(for_read=True)
+
     @staticmethod
     def _drm_key_ids(playback: Playback) -> list[str]:
         """KIDs discovered in DRM init data in addition to track metadata."""
@@ -1796,6 +1800,118 @@ class Engine:
                 )
                 if kid:
                     needed.add(kid)
+        return needed
+
+    def _probe_master_legacy_sample_aes_kids(
+        self,
+        playback: Playback,
+        tracks: TrackSet | None,
+        service,
+        candidate_kids: Sequence[str],
+    ) -> set[str]:
+        """Verify master-only FairPlay HLS ladders before allowing a bare KID:KEY vault shortcut."""
+        drm = getattr(playback, "drm", None)
+        if (
+            tracks is None
+            or drm is None
+            or drm.hls_decryptor is not None
+            or getattr(drm, "hls_sample_aes", ())
+        ):
+            return set()
+        svc_tag = vault_service_id(service, playback.title.service).lower()
+        # Apple Music whole-sample CBC audio requires CKC IV material even on fMP4 HLS.
+        if svc_tag in {"applemusic", "am"}:
+            return set(candidate_kids)
+        if not (
+            getattr(service, "FAIRPLAY_SUPPORTS_LEGACY_SAMPLE_AES", False)
+            or getattr(service, "IS_REMOTE", False)
+        ):
+            return set()
+        encrypted_hls = [
+            stream
+            for stream in tracks.streams
+            if stream.encrypted and getattr(stream, "manifest_type", "") == "hls"
+        ]
+        if not encrypted_hls:
+            return set()
+        unparsed = [stream for stream in encrypted_hls if not (getattr(stream, "segments", ()) or ())]
+        if not unparsed:
+            return set()
+
+        from ..downloader.parsers.hls import parse_hls
+
+        # Sample at most one representative stream per media_type to avoid full-ladder scans.
+        best_by_media: dict[str, StreamInfo] = {}
+        for stream in unparsed:
+            mt = str(getattr(stream, "media_type", "") or "")
+            cur = best_by_media.get(mt)
+            if cur is None or int(getattr(stream, "bandwidth", 0) or 0) > int(
+                getattr(cur, "bandwidth", 0) or 0
+            ):
+                best_by_media[mt] = stream
+        sampled = list(best_by_media.values()) or unparsed[:2]
+
+        base_url = str(playback.manifest_url or playback.manifest_base_url or "")
+        client_session = getattr(drm.context.get("client"), "session", None)
+        fetcher = getattr(client_session, "get", None)
+        proxies = {"http": playback.proxy, "https": playback.proxy} if playback.proxy else None
+        seen_urls: set[str] = set()
+        probed_any = False
+        needed: set[str] = set()
+
+        for stream in sampled:
+            raw_url = str(getattr(stream, "url", "") or getattr(stream, "original_url", "") or "").strip()
+            abs_url = urljoin(base_url, raw_url) if raw_url else base_url
+            if not abs_url or abs_url in seen_urls or not abs_url.startswith(("http://", "https://")):
+                continue
+            seen_urls.add(abs_url)
+            media_text = ""
+            for attempt in range(2):
+                try:
+                    if callable(fetcher):
+                        resp = fetcher(abs_url, headers=dict(playback.headers), timeout=20)
+                    else:
+                        resp = network_get(abs_url, headers=dict(playback.headers), proxies=proxies, timeout=20)
+                    resp.raise_for_status()
+                    media_text = bytes(resp.content).decode("utf-8", errors="replace")
+                    break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.4)
+                        continue
+                    media_text = ""
+                    break
+            if not media_text or "#EXT-X-STREAM-INF:" in media_text:
+                continue
+            probed_any = True
+            stream_vars = (getattr(stream, "extra", None) or {}).get("hls_variables")
+            parsed_streams = parse_hls(
+                abs_url,
+                media_text,
+                variables=stream_vars if isinstance(stream_vars, dict) else None,
+            )
+            for parsed_stream in parsed_streams:
+                if not uses_legacy_sample_aes(parsed_stream):
+                    continue
+                for seg in getattr(parsed_stream, "segments", ()) or ():
+                    if not getattr(seg, "encrypted", False) or getattr(seg, "key_iv", None) is not None:
+                        continue
+                    kid = normalize_hex(getattr(seg, "key_id", None)) or extract_sample_aes_kid(
+                        str(getattr(seg, "key_uri", "") or "")
+                    )
+                    if kid:
+                        needed.add(kid)
+                if not needed:
+                    extra = getattr(stream, "extra", None) or {}
+                    for raw_kid in extra.get("key_ids") or ():
+                        if cleaned := normalize_hex(raw_kid):
+                            needed.add(cleaned)
+                    if not needed and len(candidate_kids) == 1:
+                        needed.add(candidate_kids[0])
+
+        if not probed_any and seen_urls:
+            # Do not silently skip licensing when master-only legacy eligibility could not be checked.
+            return set(candidate_kids)
         return needed
 
     def _populate_fairplay_init_kids(self, playback: Playback, tracks: TrackSet) -> None:
@@ -1993,6 +2109,8 @@ class Engine:
             backfill_local_names=write_local,
             **tracking,
         )
+        if is_fairplay and found and not any(kid not in found or kid in legacy_iv_kids for kid in kids):
+            legacy_iv_kids.update(self._probe_master_legacy_sample_aes_kids(playback, tracks, service, kids))
         if checking:
             verified_hits = (
                 {kid: key for kid, key in found.items() if kid not in legacy_iv_kids}
@@ -2092,7 +2210,14 @@ class Engine:
                 return found
         return str(getattr(getattr(service, "ctx", None), "device_name", "") or "")
 
-    def store_keys(self, playback: Playback, service, settings: Settings | None = None) -> int:
+    def store_keys(
+        self,
+        playback: Playback,
+        service,
+        settings: Settings | None = None,
+        *,
+        pairs: Sequence[str] | None = None,
+    ) -> int:
         """Record freshly acquired keys with where they came from.
 
         A **selected local** write happens whatever the local-read switch says:
@@ -2110,7 +2235,8 @@ class Engine:
             if playback.drm is not None
             else True
         )
-        pairs = list(playback.keys)
+        explicit_pairs = pairs is not None
+        pairs = list(pairs) if pairs is not None else list(playback.keys)
         if not pairs and not allow_local_vault and playback.display_keys:
             pairs = [
                 str(k).strip()
@@ -2119,14 +2245,14 @@ class Engine:
             ]
         if not pairs:
             return 0
-        if key_verification.enabled(playback, settings):
+        if not explicit_pairs and key_verification.enabled(playback, settings):
             pairs = key_verification.verified_writes(playback)
             if not pairs:
                 return 0
         _use_local, _use_remote, _read_local, _read_remote, write_local, write_remote = (
             self.vault_targets(settings)
         )
-        if key_verification.enabled(playback, settings):
+        if not explicit_pairs and key_verification.enabled(playback, settings):
             sources = key_verification.state(playback).sources
             remote_pairs = {
                 pair[0]: pair[1] for value in pairs
@@ -2229,6 +2355,40 @@ class Engine:
         local = [report.added for report in accepted if not report.remote]
         remote = [report.added for report in accepted if report.remote]
         return max(local or remote or [0])
+
+    def _store_prepared_keys(
+        self,
+        playback: Playback,
+        service,
+        settings: Settings | None,
+    ) -> int:
+        """Store acquired KID:KEY pairs from service-managed FairPlay/Nagra/Custom Remote DRM playbacks."""
+        if getattr(playback, "from_export", False):
+            return 0
+        if playback.keys:
+            return self.store_keys(playback, service, settings)
+        drm_sys = drm_registry.get(playback.drm.system) if (playback.drm and playback.drm.system) else None
+        is_custom_or_fp = bool(
+            playback.drm is not None
+            and (
+                playback.drm.system == drm_registry.FAIRPLAY
+                or (drm_sys is not None and drm_sys.is_custom_remote)
+            )
+        )
+        if (
+            is_custom_or_fp
+            and playback.display_keys
+            and not getattr(playback.drm, "hls_sample_aes", ())
+            and not key_verification.enabled(playback, settings)
+        ):
+            display_pairs = [
+                value
+                for value in playback.display_keys
+                if split_pair(str(value)) is not None
+            ]
+            if display_pairs:
+                return self.store_keys(playback, service, settings, pairs=display_pairs)
+        return 0
 
     def verify_selected_keys(self, playback, tracks, settings, *, service=None, cancel=None) -> None:
         """Check only finalized VOD output; key acquisition never probes media."""
@@ -2484,10 +2644,14 @@ class Engine:
         """
         if tracks is None:
             return []
-        held = {
-            str(pair).partition(":")[0].strip().lower().replace("-", "")
-            for pair in playback.keys
-        }
+        held: set[str] = set()
+        for pair in playback.keys:
+            kid = normalize_hex(str(pair).partition(":")[0])
+            if not kid:
+                continue
+            held.add(kid)
+            if alias := playready_kid_alias(kid):
+                held.add(alias)
         inventory = [stream for stream in tracks.streams if stream.encrypted]
         wanted = [
             str(kid).strip().lower().replace("-", "")
@@ -2672,7 +2836,7 @@ class Engine:
             # The service keeps ownership of its challenge/licence endpoint; the
             # core vault is only a source of already-known KID:key pairs. This
             # applies to local-only policies as well as remote-enabled ones.
-            if inventory_tracks is not None and settings is not None and self.vault_reads(settings):
+            if inventory_tracks is not None and settings is not None and self._vault_reads_enabled(settings):
                 # A self-owned service may leave init data empty until the
                 # manifest is read before the service exchange. Give
                 # the registry extractor one chance to populate KIDs before the
@@ -2749,7 +2913,38 @@ class Engine:
         if system is None:
             system = drm_registry.register_custom_remote(drm.system)
         if system.service_managed and callable(system.prepare_playback):
+            already_prepared = bool(playback.keys or drm.hls_decryptor is not None)
             if (
+                not already_prepared
+                and not getattr(playback, "from_export", False)
+                and inventory_tracks is not None
+                and settings is not None
+                and self._vault_reads_enabled(settings)
+            ):
+                if (
+                    system.id == drm_registry.FAIRPLAY
+                    and not drm.context.get("license_track_kids")
+                    and not self._fairplay_inventory_kids(playback, inventory_tracks)
+                ):
+                    try:
+                        self._populate_fairplay_init_kids(playback, inventory_tracks)
+                    except Exception as exc:  # noqa: BLE001 - remote/service owns fallback scan
+                        self.log(f"vault: FairPlay init-data probe skipped ({exc})")
+                if drm.clear:
+                    playback.keys = []
+                    return playback.keys
+                cached = self.vault_lookup(playback, inventory_tracks, service, settings)
+                if cached:
+                    self.log(
+                        f"{getattr(service, 'NAME', service.ID)} keys served from the vault; "
+                        "skipping the service license request"
+                    )
+                    playback.keys = self._format_keys(service, playback, cached)
+                    for key in playback.keys:
+                        self.log(f"key {key}")
+                    self.warn_uncovered(playback, inventory_tracks)
+                    return playback.keys
+            elif (
                 system.id == drm_registry.FAIRPLAY
                 and inventory_tracks is not None
                 and not getattr(playback, "from_export", False)
@@ -2764,13 +2959,40 @@ class Engine:
                     playback.keys = []
                     return playback.keys
             resolved = list(system.prepare_playback(playback, service, inventory_tracks, self.log) or [])
-            if resolved:
+            vault_keys = list(drm.context.get("vault_keys") or [])
+            if (
+                not already_prepared
+                and vault_keys
+                and (
+                    resolved
+                    or (
+                        drm.hls_decryptor is None
+                        and not getattr(drm, "hls_sample_aes", ())
+                        and not self._legacy_implicit_iv_kids(playback, inventory_tracks)
+                    )
+                )
+            ):
+                fresh_kids = {
+                    pair[0] for item in resolved if (pair := split_pair(str(item))) is not None
+                }
+                vault_kids = {
+                    pair[0] for item in vault_keys if (pair := split_pair(str(item))) is not None
+                }
+                merged = (
+                    self._merge_key_pairs(resolved, vault_keys)
+                    if vault_kids and fresh_kids >= vault_kids
+                    else self._merge_key_pairs(vault_keys, resolved)
+                )
+                playback.keys = self._format_keys(service, playback, merged)
+            elif resolved:
                 playback.keys = self._format_keys(service, playback, resolved)
             shown = list(dict.fromkeys([*(playback.display_keys or ()), *(playback.keys or ())]))
             for key in shown:
                 self.log(f"key {key}")
-            if not getattr(playback, "from_export", False) and shown:
-                self.store_keys(playback, service, settings)
+            if not already_prepared and not drm.clear and service is not None:
+                self._store_prepared_keys(playback, service, settings)
+            if playback.keys:
+                self.warn_uncovered(playback, inventory_tracks)
             return playback.keys
         if inventory_tracks is not None:
             prepare = getattr(service, "prepare_drm", None)
@@ -3726,6 +3948,8 @@ class Engine:
             options.audio_codec_priority = str(settings.get("audio_codec_priority", "") or "").strip() or None
 
         sub_langs = str(settings.get("sub_langs", "") or "").strip()
+        dub_subtitles = str(settings.get("dub_subtitles", "all") or "all").strip().lower()
+        dub_audio_langs = str(settings.get("audio_langs", "") or "").strip() or None
         if "subtitle" in selected_types and (
             (sub_langs and sub_langs != "none")
             or selected_types == {"subtitle"}
@@ -3739,9 +3963,13 @@ class Engine:
                 subtitle_parts.append(f"kind={subtitle_kinds}")
             subtitle_parts.append(f"for={subtitle_selection}")
             options.select_subtitle = ":".join(subtitle_parts)
+            options.dub_subtitles = dub_subtitles if dub_subtitles != "all" else None
+            options.dub_subtitle_langs = dub_audio_langs
             options.require_subtitles = bool(settings.get("require_subtitles", False))
             options.subtitle_type_priority = str(settings.get("subtitle_type_priority", "") or "").strip() or None
         elif "subtitle" in selected_types and bool(settings.get("require_subtitles", False)):
+            options.dub_subtitles = dub_subtitles if dub_subtitles != "all" else None
+            options.dub_subtitle_langs = dub_audio_langs
             options.require_subtitles = True
             options.subtitle_type_priority = str(settings.get("subtitle_type_priority", "") or "").strip() or None
 
@@ -5142,6 +5370,7 @@ class Engine:
         settings: Settings | None = None,
         service_id: str = "",
         service_name: str = "",
+        service_tag: str = "",
         path: Path | None = None,
         export_manifest_type: str = exports.MASTER_MANIFEST,
         batch: bool = False,
@@ -5225,6 +5454,7 @@ class Engine:
             return exports.Document(
                 service=service,
                 service_name=service_name or service,
+                service_tag=service_tag,
                 app=f"unidl {__version__}",
             )
 

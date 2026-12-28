@@ -26,6 +26,8 @@ class SelectionOptions:
     audio_channels: str | None = None
     subtitle_kind: str | None = None
     subtitle_selection: str | None = None
+    dub_subtitles: str | None = None
+    dub_subtitle_langs: str | None = None
     select_video: str | None = None
     select_audio: str | None = None
     select_subtitle: str | None = None
@@ -55,6 +57,7 @@ class SelectionOptions:
                 self.audio_channels,
                 self.subtitle_kind,
                 self.subtitle_selection,
+                _normalize_dub_subtitles_mode(self.dub_subtitles) != "all",
                 self.select_video,
                 self.select_audio,
                 self.select_subtitle,
@@ -98,7 +101,7 @@ def select_streams_detailed(streams: list[StreamInfo], options: SelectionOptions
         selected.extend(video_selected)
         if video_candidates and not video_selected:
             unmatched.append(_video_constraint_text(options))
-    if (
+    audio_selection_attempted = bool(
         options.audio
         or options.audio_lang
         or options.audio_type
@@ -109,7 +112,8 @@ def select_streams_detailed(streams: list[StreamInfo], options: SelectionOptions
         or options.audio_channels
         or options.select_audio
         or options.require_audio
-    ):
+    )
+    if audio_selection_attempted:
         audio_selected = _select_audio(audio_candidates, options)
         selected.extend(audio_selected)
         if audio_candidates and not audio_selected:
@@ -121,10 +125,17 @@ def select_streams_detailed(streams: list[StreamInfo], options: SelectionOptions
         or options.select_subtitle
         or options.require_subtitles
     ):
-        subtitle_selected = _select_subtitle(subtitle_candidates, options)
+        subtitle_selected, dub_excluded_all = _select_subtitle_detailed(
+            subtitle_candidates,
+            options,
+            audio_selected=audio_selected,
+            audio_candidates=audio_candidates,
+            audio_selection_attempted=audio_selection_attempted,
+        )
         selected.extend(subtitle_selected)
         if subtitle_candidates and not subtitle_selected:
-            unmatched.append(_subtitle_constraint_text(options))
+            if not (dub_excluded_all and selected and not options.require_subtitles):
+                unmatched.append(_subtitle_constraint_text(options))
 
     unmatched.extend(
         _check_strict_requirements(
@@ -234,12 +245,57 @@ def _select_audio(candidates: list[StreamInfo], options: SelectionOptions) -> li
     return _top_n(_prefer_ordinary_audio(candidates), 1, key=sort_key)
 
 
-def _select_subtitle(candidates: list[StreamInfo], options: SelectionOptions) -> list[StreamInfo]:
+def _select_subtitle(
+    candidates: list[StreamInfo],
+    options: SelectionOptions,
+    *,
+    audio_selected: list[StreamInfo] | None = None,
+    audio_candidates: list[StreamInfo] | None = None,
+    audio_selection_attempted: bool = False,
+) -> list[StreamInfo]:
+    selected, _ = _select_subtitle_detailed(
+        candidates,
+        options,
+        audio_selected=audio_selected,
+        audio_candidates=audio_candidates,
+        audio_selection_attempted=audio_selection_attempted,
+    )
+    return selected
+
+
+def _select_subtitle_detailed(
+    candidates: list[StreamInfo],
+    options: SelectionOptions,
+    *,
+    audio_selected: list[StreamInfo] | None = None,
+    audio_candidates: list[StreamInfo] | None = None,
+    audio_selection_attempted: bool = False,
+) -> tuple[list[StreamInfo], bool]:
     expr = _parse_filter_expr(options.select_subtitle)
     candidates = _apply_common_expr(candidates, expr)
     candidates = _filter_language(candidates, options.subtitle_lang or expr.get("lang"))
     candidates = _filter_subtitle_kind(candidates, options.subtitle_kind or expr.get("kind"))
-    type_priority = _tokens(options.subtitle_type_priority)
+
+    dub_mode = _normalize_dub_subtitles_mode(options.dub_subtitles or expr.get("dub"))
+    had_pre_dub = bool(candidates)
+    if dub_mode != "all":
+        audio_expr = _parse_filter_expr(options.select_audio)
+        requested_audio_langs = (
+            options.audio_lang
+            or audio_expr.get("lang")
+            or options.dub_subtitle_langs
+        )
+        candidates = _filter_dub_subtitles(
+            candidates,
+            dub_mode,
+            audio_selected=audio_selected or [],
+            audio_candidates=audio_candidates or [],
+            audio_selection_attempted=audio_selection_attempted,
+            requested_audio_langs=requested_audio_langs,
+        )
+    dub_excluded_all = had_pre_dub and not candidates and dub_mode != "all"
+
+    type_priority = [_normalize_subtitle_kind(tok) for tok in _tokens(options.subtitle_type_priority)]
 
     def sub_key(stream: StreamInfo):
         return _subtitle_sort_key(stream, type_priority)
@@ -252,8 +308,8 @@ def _select_subtitle(candidates: list[StreamInfo], options: SelectionOptions) ->
         selected: list[StreamInfo] = []
         for bucket in buckets:
             selected.extend(_top_n(bucket, _best_count(mode), key=sub_key))
-        return selected
-    return sorted(candidates, key=sub_key, reverse=True) if type_priority else candidates
+        return selected, dub_excluded_all
+    return (sorted(candidates, key=sub_key, reverse=True) if type_priority else candidates), dub_excluded_all
 
 
 def _parse_filter_expr(value: str | None) -> dict[str, str]:
@@ -350,11 +406,133 @@ def _filter_channels(candidates: list[StreamInfo], value: str | None) -> list[St
     return [stream for stream in candidates if _channel_count(stream.channels) in wanted]
 
 
-def _filter_subtitle_kind(candidates: list[StreamInfo], value: str | None) -> list[StreamInfo]:
-    values = _tokens(value)
-    if not values or "all" in values or "any" in values:
+def _normalize_subtitle_kind(value: str) -> str:
+    token = str(value or "").strip().lower().replace("-", "_")
+    if token in {"dub", "dubbing", "dubtitle", "dubtitles", "dubbed"}:
+        return "dub"
+    return token
+
+
+def _normalize_dub_subtitles_mode(value: str | None) -> str:
+    token = str(value or "").strip().lower().replace("-", "_")
+    if token in {"", "all", "include", "any"}:
+        return "all"
+    if token in {"audio", "audio_langs", "audio_only", "selected_audio", "match_audio"}:
+        return "audio"
+    if token in {"none", "exclude", "off", "false", "0"}:
+        return "none"
+    return "all"
+
+
+def _language_compatible(left: str | None, right: str | None) -> bool:
+    left_tag = _language_tag(left)
+    right_tag = _language_tag(right)
+    if not left_tag or left_tag == "und" or not right_tag or right_tag == "und":
+        return False
+    if left_tag == right_tag:
+        return True
+    if "-" not in left_tag and right_tag.partition("-")[0] == left_tag:
+        return True
+    if "-" not in right_tag and left_tag.partition("-")[0] == right_tag:
+        return True
+    return False
+
+
+def _filter_dub_subtitles(
+    candidates: list[StreamInfo],
+    mode: str,
+    *,
+    audio_selected: list[StreamInfo],
+    audio_candidates: list[StreamInfo],
+    audio_selection_attempted: bool,
+    requested_audio_langs: str | None,
+) -> list[StreamInfo]:
+    if mode == "all" or not candidates:
         return candidates
-    return [stream for stream in candidates if _subtitle_kinds(stream) & set(values)]
+    if mode == "none":
+        return [stream for stream in candidates if "dub" not in _subtitle_kinds(stream)]
+    if mode != "audio":
+        return candidates
+
+    req_tokens = _tokens(requested_audio_langs)
+    if audio_selected:
+        # If the user requested a bare primary tag (e.g. "en" in "original,en")
+        # and at least one selected audio track matched it (e.g. "en-US"),
+        # allow sibling variants like "en-GB" dubbing subtitles while keeping
+        # explicit regional requests (e.g. "es-419") strict.
+        matched_bare_langs = [
+            token
+            for token in dict.fromkeys(req_tokens)
+            if token not in {"original", "all", "any", "none", "*"}
+            and "-" not in _language_tag(token)
+            and any(_language_matches(aud.language, [token]) for aud in audio_selected)
+        ]
+
+        def _allowed_dub(stream: StreamInfo) -> bool:
+            if any(_language_compatible(stream.language, aud.language) for aud in audio_selected):
+                return True
+            if matched_bare_langs and _language_matches(stream.language, matched_bare_langs):
+                return True
+            return False
+    elif audio_selection_attempted and audio_candidates:
+        def _allowed_dub(stream: StreamInfo) -> bool:
+            return False
+    else:
+        if not req_tokens or any(tok in {"*", "all", "any"} for tok in req_tokens):
+            return candidates
+        explicit_langs = [
+            tok for tok in req_tokens if tok not in {"original", "none", "all", "any"}
+        ]
+        original_audio_langs = [
+            aud.language for aud in audio_candidates if _original_stream(aud)
+        ]
+
+        def _allowed_dub(stream: StreamInfo) -> bool:
+            if explicit_langs and _language_matches(stream.language, explicit_langs):
+                return True
+            if "original" in req_tokens:
+                if _original_stream(stream):
+                    return True
+                if any(_language_compatible(stream.language, lang) for lang in original_audio_langs):
+                    return True
+            return False
+
+    return [
+        stream
+        for stream in candidates
+        if "dub" not in _subtitle_kinds(stream) or _allowed_dub(stream)
+    ]
+
+
+def _filter_subtitle_kind(candidates: list[StreamInfo], value: str | None) -> list[StreamInfo]:
+    raw_tokens = _tokens(value)
+    if not raw_tokens:
+        return candidates
+    include: set[str] = set()
+    exclude: set[str] = set()
+    include_all = False
+    for raw in raw_tokens:
+        if raw.startswith(("-", "!")):
+            norm = _normalize_subtitle_kind(raw[1:])
+            if norm:
+                exclude.add(norm)
+        else:
+            norm = _normalize_subtitle_kind(raw)
+            if norm in {"all", "any"}:
+                include_all = True
+            elif norm:
+                include.add(norm)
+    if not include and not exclude:
+        return candidates
+    result: list[StreamInfo] = []
+    for stream in candidates:
+        kinds = _subtitle_kinds(stream)
+        if exclude and (kinds & exclude):
+            continue
+        if include and not include_all and not (kinds & include):
+            continue
+        result.append(stream)
+    return result
 
 
 def _filter_codecs(candidates: list[StreamInfo], value: str | None) -> list[StreamInfo]:
@@ -753,24 +931,63 @@ def _prefer_ordinary_audio(candidates: list[StreamInfo]) -> list[StreamInfo]:
     return ordinary or candidates
 
 
+_DUB_SUBTITLE_RE = re.compile(
+    r"\b(?:dubtitle|dubtitles|dubbing|dubbed)\b|\(\s*dub\s*\)|\[\s*dub\s*\]",
+    re.IGNORECASE,
+)
+
+
+def _is_dub_subtitle(stream: StreamInfo) -> bool:
+    extra = stream.extra if isinstance(stream.extra, dict) else {}
+    raw = extra.get("raw")
+    if _extra_bool(stream, "dub") or _extra_bool(stream, "dubtitle"):
+        return True
+    if isinstance(raw, dict) and (_flag_is_true(raw.get("dub")) or _flag_is_true(raw.get("dubtitle"))):
+        return True
+    declared_kind = _normalize_subtitle_kind(str(extra.get("subtitle_kind") or ""))
+    if declared_kind == "dub":
+        return True
+    # Inspect descriptive metadata only (never stream.url, which can contain
+    # CDN location codes like dub001 for Dublin).
+    meta_text = " ".join(
+        str(item or "")
+        for item in (stream.id, stream.name, stream.role, stream.group_id, extra.get("characteristics"))
+    ).replace("-", " ").replace("_", " ")
+    return bool(_DUB_SUBTITLE_RE.search(meta_text))
+
+
 def _subtitle_kinds(stream: StreamInfo) -> set[str]:
     extra = stream.extra if isinstance(stream.extra, dict) else {}
     text = _stream_blob(stream).replace("-", " ").replace("_", " ")
     compact = re.sub(r"[^a-z0-9]+", "", text)
+    declared_kind = _normalize_subtitle_kind(str(extra.get("subtitle_kind") or ""))
     kinds: set[str] = set()
-    if _extra_bool(stream, "forced") or _extra_bool(stream, "forced_track") or "forced" in compact:
+    if (
+        _extra_bool(stream, "forced")
+        or _extra_bool(stream, "forced_track")
+        or declared_kind == "forced"
+        or "forced" in compact
+    ):
         kinds.add("forced")
     if (
         _extra_bool(stream, "sdh")
         or _extra_bool(stream, "cc")
         or _extra_bool(stream, "closed_captions")
-        or any(marker in compact for marker in ("sdh", "closedcaption", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
-        or "accessibility" in str(extra.get("characteristics") or "").lower()
+        or declared_kind in {"sdh", "cc"}
+        or (
+            extra.get("sdh") is not False
+            and (
+                any(marker in compact for marker in ("sdh", "closedcaption", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
+                or "accessibility" in str(extra.get("characteristics") or "").lower()
+            )
+        )
     ):
         kinds.add("sdh")
-    if "commentary" in compact:
+    if _is_dub_subtitle(stream):
+        kinds.add("dub")
+    if _extra_bool(stream, "commentary") or declared_kind == "commentary" or "commentary" in compact:
         kinds.add("commentary")
-    if "audiodescription" in compact or "descriptive" in compact:
+    if "audiodescription" in compact or "descriptive" in compact or declared_kind == "audio_description":
         kinds.add("audio_description")
     if not kinds:
         kinds.add("normal")
@@ -787,8 +1004,14 @@ def _subtitle_sort_key(stream: StreamInfo, type_priority: list[str] | None = Non
         )
     else:
         # Prefer a normal full subtitle when the user asks for one best track, then
-        # forced, SDH/CC and service-specific alternatives.
-        priority = 4 if "normal" in kinds else 3 if "forced" in kinds else 2 if "sdh" in kinds else 1
+        # forced, SDH/CC, dubbing and service-specific alternatives.
+        priority = (
+            5 if "normal" in kinds
+            else 4 if "forced" in kinds
+            else 3 if "sdh" in kinds
+            else 2 if "dub" in kinds
+            else 1
+        )
     return (priority, _extra_bool(stream, "default"), stream.name or "")
 
 
@@ -916,10 +1139,13 @@ def _subtitle_constraint_text(options: SelectionOptions) -> str:
     bits = []
     language = options.subtitle_lang or expr.get("lang")
     kind = options.subtitle_kind or expr.get("kind")
+    dub = _normalize_dub_subtitles_mode(options.dub_subtitles or expr.get("dub"))
     if language:
         bits.append(f"language={language}")
     if kind:
         bits.append(f"kind={kind}")
+    if dub != "all":
+        bits.append(f"dub={dub}")
     return "subtitle (" + ", ".join(bits or ["requested selection"]) + ")"
 
 

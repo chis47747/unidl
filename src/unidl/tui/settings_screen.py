@@ -1097,6 +1097,7 @@ _TRACK_SETTING_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "subtitle_output",
             "sub_langs",
             "subtitle_kinds",
+            "dub_subtitles",
             "subtitle_selection",
             "subtitle_type_priority",
             "default_subtitle",

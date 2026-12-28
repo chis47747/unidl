@@ -1884,7 +1884,18 @@ TRACK_SETTINGS: list[Setting] = [
         "Subtitle types",
         "text",
         default="normal,forced",
-        help="Comma separated: normal, forced, sdh, commentary, audio_description, or all.",
+        help="Comma separated: normal, forced, sdh, dub, commentary, audio_description, or all. Prefix with - to exclude (e.g. all,-dub).",
+    ),
+    _choice(
+        "dub_subtitles",
+        "Dubbing subtitles",
+        [
+            ("all", "Include all matching"),
+            ("audio", "Selected audio languages only"),
+            ("none", "Exclude all"),
+        ],
+        "all",
+        "Filter dubbing (dubtitle) subtitles during track selection. Selected audio languages only keeps dubbing subtitles matching your selected audio languages and unchecks them for other languages.",
     ),
     _choice(
         "subtitle_selection",
@@ -1905,7 +1916,7 @@ TRACK_SETTINGS: list[Setting] = [
         "Subtitle type priority",
         "text",
         default="",
-        help="Optional comma-separated subtitle kind preference when picking best subtitle, e.g. normal,forced,sdh.",
+        help="Optional comma-separated subtitle kind preference when picking best subtitle, e.g. normal,forced,sdh,dub.",
     ),
     Setting(
         "merge_video",

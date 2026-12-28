@@ -719,6 +719,8 @@ class NativeDownloaderBackend:
             "forced",
             "sdh",
             "cc",
+            "dub",
+            "commentary",
             "closed_captions",
             "hls_instream_id",
             "hls_caption_source",
@@ -737,7 +739,7 @@ class NativeDownloaderBackend:
         if stream.extra.get("source_metadata"):
             record["source_metadata"] = merge_source_metadata(stream.extra["source_metadata"])
         if isinstance(raw, dict):
-            for key in ("profile", "kind", "forced", "sdh", "descriptive"):
+            for key in ("profile", "kind", "forced", "sdh", "dub", "commentary", "descriptive"):
                 if isinstance(raw.get(key), (str, bool)):
                     record[key] = raw[key]
         if stream.media_type == "audio":

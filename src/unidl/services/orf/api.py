@@ -22,6 +22,12 @@ PROFILE_API_BASE_URL = "https://konto-api.orf.at/"
 OIDC_DEVICE_URL = "https://anmeldung.orf.at/connect/deviceauthorization"
 OIDC_TOKEN_URL = "https://anmeldung.orf.at/connect/token"
 OIDC_USERINFO_URL = "https://anmeldung.orf.at/connect/userinfo"
+_BEARER_AUTH_HOSTS = frozenset(
+    {
+        str(urlparse(PROFILE_API_BASE_URL).hostname or "").lower(),
+        str(urlparse(OIDC_USERINFO_URL).hostname or "").lower(),
+    }
+)
 
 OIDC_CLIENT_ID = "orf-mediathek-production-device"
 OIDC_SCOPE = "openid profile email profile.read profile.write offline_access"
@@ -691,9 +697,10 @@ class OrfApi:
         parsed = urlparse(path_or_url)
         base = PROFILE_API_BASE_URL if profile_api else API_BASE_URL
         url = path_or_url if parsed.scheme else urljoin(base, path_or_url)
+        uses_bearer = self._uses_bearer_auth(url, profile_api=profile_api)
         headers = {
             "Accept": "application/json",
-            "Authorization": self.authorization_header(),
+            "Authorization": self.authorization_header(url=url, profile_api=profile_api),
         }
         try:
             response = self.http.request(
@@ -706,7 +713,7 @@ class OrfApi:
             )
         except requests.RequestException as exc:
             raise OrfError(f"Could not reach ORF: {exc}") from exc
-        if response.status_code == 401 and retry and self.login_mode == "tv":
+        if response.status_code == 401 and retry and uses_bearer:
             self.state.access_token = ""
             self.refresh()
             return self._request(
@@ -721,8 +728,18 @@ class OrfApi:
             raise self._error(response, "ORF request")
         return self._payload(response)
 
-    def authorization_header(self) -> str:
+    def _uses_bearer_auth(self, url: str, *, profile_api: bool = False) -> bool:
+        if self.login_mode != "tv":
+            return False
+        if profile_api:
+            return True
+        host = str(urlparse(url).hostname or "").lower()
+        return host in _BEARER_AUTH_HOSTS
+
+    def authorization_header(self, *, url: str = "", profile_api: bool = False) -> str:
         if self.login_mode == "anonymous":
+            return f"Basic {ANONYMOUS_BASIC_TOKEN}"
+        if url and not self._uses_bearer_auth(url, profile_api=profile_api):
             return f"Basic {ANONYMOUS_BASIC_TOKEN}"
         self.ensure_session()
         return f"Bearer {self.state.access_token}"

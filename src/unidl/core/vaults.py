@@ -668,6 +668,25 @@ class DecryptLabsVault(_ServiceScopedVault):
             for start in range(0, len(pssh_list), _KEYVAULT_MAX_BATCH):
                 chunk = pssh_list[start : start + _KEYVAULT_MAX_BATCH]
                 found.update(self._query_batch(tag, (), chunk))
+        if wanted:
+            alias_to_orig: dict[str, str] = {}
+            for kid in wanted:
+                if kid in found:
+                    continue
+                alias = playready_kid_alias(kid)
+                if alias and alias in found:
+                    found[kid] = found[alias]
+                elif alias:
+                    alias_to_orig.setdefault(alias, kid)
+            if alias_to_orig:
+                aliases = tuple(alias_to_orig)
+                for start in range(0, len(aliases), _KEYVAULT_MAX_BATCH):
+                    chunk = aliases[start : start + _KEYVAULT_MAX_BATCH]
+                    alias_hits = self._query_batch(tag, chunk, ())
+                    for alias_kid, key in alias_hits.items():
+                        orig_kid = alias_to_orig.get(alias_kid)
+                        if orig_kid and orig_kid not in found:
+                            found[orig_kid] = key
         return found
 
     def search_keys(

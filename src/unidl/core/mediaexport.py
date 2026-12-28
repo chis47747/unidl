@@ -1,27 +1,1316 @@
-"""Adapters from third-party export documents to UniDL's neutral import model.
+"""Shared ``mediaexport`` v1 writer and third-party export adapters.
 
-Third-party files are data, never service sessions.  An adapter may retain the
-source service name for output naming, but it must not instantiate that service,
-load its account state, or turn an incomplete export into a new licence request.
-The TUI enforces that boundary from :attr:`Document.source_format`.
+This module owns both directions of cross-tool export interoperability:
 
-Add future formats to :func:`load` as another narrow detector and converter.  Do
-not make UniDL's native v1 reader progressively looser: two unrelated schemas
-that both happen to contain ``service`` and ``titles`` are not the same format.
+1. **Writer** (``build_mediaexport_document``, ``track_rows_from_streams``):
+   Serializes UniDL exports as standard ``mediaexport`` v1 JSON with unique
+   track IDs, per-track ``kids``, normalized codecs/ranges, shareable
+   ``manifests[]``, side-loaded subtitles, and a lossless ``x-unidl`` block for
+   UniDL's own native round-trip.
+2. **Reader / third-party adapters** (``load``):
+   Converts foreign export files (shared ``mediaexport`` v1, Unshackle v2, and
+   legacy Unshackle track/series schemas) into UniDL's inert neutral playback
+   model delivered strictly by the generic downloader without touching any
+   installed service session or CDM.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from .chapters import Chapter
+from .manifest_sources import BUNDLE_MARKER
 from .naming import save_name_for
 from .titles import Title, TitleKind
+
+# ---------------------------------------------------------------------------
+# mediaexport v1 writer (UniDL -> shared mediaexport v1 + lossless x-unidl)
+# ---------------------------------------------------------------------------
+
+MEDIAEXPORT_KIND = "mediaexport"
+MEDIAEXPORT_VERSION = 1
+
+_HEX_128_RE = re.compile(r"^[0-9a-f]{32}$")
+_CDN_HEADERS = frozenset({"user-agent", "referer", "origin", "accept", "accept-language"})
+_SHARED_DRM_SYSTEMS = frozenset({"widevine", "playready", "clearkey"})
+_MANIFEST_URL_SUFFIXES = (".mpd", ".m3u8", ".m3u", ".ism", ".isml")
+
+_VIDEO_RFC6381_PREFIXES = frozenset(
+    {
+        "avc1", "avc2", "avc3", "dva1", "dvav",
+        "hev1", "hev2", "hev3", "hvc1", "hvc2", "hvc3",
+        "dvh1", "dvhe", "lhv1", "lhe1",
+        "vc-1", "vp08", "vp8", "vp09", "vp9", "av01", "lvc1",
+    }
+)
+_AUDIO_RFC6381_PREFIXES = frozenset(
+    {
+        "mp4a", "ac-3", "ec-3", "ac-4", "opus",
+        "dtsx", "dtsy", "dtsc", "dtsh", "dtsl", "dtse",
+        "mha1", "mha2", "mhm1", "mhm2", "av3a", "alac", "flac",
+    }
+)
+
+# Short uppercase service tags used by Unshackle (and shared with Service.TAG).
+_SERVICE_TAGS: dict[str, str] = {
+    "abc": "ABC",
+    "abciview": "iview",
+    "abema": "ABMA",
+    "acorntv": "ACORN",
+    "adn": "ADN",
+    "aha": "AHA",
+    "all4": "ALL4",
+    "amazon": "AMZN",
+    "amazonmusic": "AMUS",
+    "amc": "AMCP",
+    "angel": "ANGL",
+    "apple": "ATV",
+    "applemusic": "AM",
+    "appletv": "ATV",
+    "ard": "ARD",
+    "arte": "ARTE",
+    "astrogo": "ATGO",
+    "atresplayer": "ATRP",
+    "audible": "ADBL",
+    "bahamut": "BAHA",
+    "bbc": "iP",
+    "bbciplayer": "iP",
+    "bilibili": "BILI",
+    "binge": "BNGE",
+    "britbox": "BRIT",
+    "canalplus": "CANALPLUS",
+    "catchplay": "CTPL",
+    "cbcgem": "GEM",
+    "cbs": "CBS",
+    "cctv": "CCTV",
+    "channel4": "ALL4",
+    "channel5": "MY5",
+    "clarotv": "CLTV",
+    "clarovideo": "CLVI",
+    "coupangplay": "CPLAY",
+    "crave": "CRAV",
+    "criterion": "CRIT",
+    "crunchyroll": "CR",
+    "ctv": "CTV",
+    "dazn": "DAZN",
+    "discoveryplus": "DSCP",
+    "disney": "DSNP",
+    "disneynow": "DNOW",
+    "disneyplus": "DSNP",
+    "espn": "ESPN",
+    "fandango": "VUDU",
+    "francetv": "FTV",
+    "friday": "FRDY",
+    "globoplay": "GLBP",
+    "hami": "HAMI",
+    "hbomax": "HMAX",
+    "hoopla": "HPLA",
+    "hulu": "HULU",
+    "iqiyi": "iQ",
+    "itv": "ITVX",
+    "itvx": "ITVX",
+    "ivi": "IVI",
+    "jiohotstar": "JHS",
+    "joyn": "JOYN",
+    "kanopy": "KNPY",
+    "kayo": "KAYO",
+    "kinopoisk": "KP",
+    "m6": "M6",
+    "magentatv": "MGTV",
+    "max": "HMAX",
+    "mediaset_es": "MSET",
+    "meliplay": "MELI",
+    "mgm": "MGM",
+    "molotov": "MLTV",
+    "moviesanywhere": "MA",
+    "movistar": "MVST",
+    "mubi": "MUBI",
+    "my5": "MY5",
+    "myvideo": "MYVD",
+    "nbc": "NBC",
+    "netflix": "NF",
+    "nine": "9NOW",
+    "nlziet": "NLZ",
+    "novela": "NVLA",
+    "novelaplay": "NVLA",
+    "nowplayer": "NOWP",
+    "nowtv": "NOW",
+    "npo": "NPO",
+    "okko": "OKKO",
+    "osn": "OSN",
+    "paramount": "PMTP",
+    "paramountplus": "PMTP",
+    "peacock": "PCOK",
+    "plutotv": "PLUTO",
+    "ptsplus": "PTSP",
+    "raiplay": "RAI",
+    "roku": "ROKU",
+    "rtlplus": "RTL",
+    "rtve": "RTVE",
+    "sbs": "SBS",
+    "sevenplus": "7PLUS",
+    "shahid": "SHHD",
+    "shudder": "SHDR",
+    "skyshowtime": "SKST",
+    "sling": "SLING",
+    "sonyliv": "SLIV",
+    "sooka": "SOOKA",
+    "spotify": "SPOT",
+    "stan": "STAN",
+    "starz": "STRZ",
+    "stctv": "STCTV",
+    "tenplay": "10P",
+    "tf1": "TF1",
+    "tod": "TOD",
+    "tubi": "TUBI",
+    "tving": "TVING",
+    "tvnz": "TVNZ",
+    "udemy": "UDEMY",
+    "unext": "UNEXT",
+    "viaplay": "VPLY",
+    "videoland": "VDL",
+    "viki": "VIKI",
+    "viu": "VIU",
+    "vix": "VIX",
+    "voyo": "VOYO",
+    "vudu": "VUDU",
+    "wavve": "WAVVE",
+    "wetv": "WETV",
+    "wowow": "WOWOW",
+    "yango": "YANGO",
+    "youku": "YK",
+    "ysp": "YSP",
+    "zdf": "ZDF",
+    "zee5": "ZEE5",
+}
+
+
+def resolve_service_tag(service: str, explicit_tag: str = "") -> str:
+    """Resolve a canonical non-empty service tag for ``mediaexport``."""
+    if explicit_tag and explicit_tag.strip():
+        return explicit_tag.strip()
+    raw = str(service or "").strip()
+    lowered = raw.casefold()
+    base = lowered.removeprefix("remote_")
+    if base in _SERVICE_TAGS:
+        return _SERVICE_TAGS[base]
+    try:
+        from .. import services as _services
+
+        for candidate in (raw, base):
+            if not candidate:
+                continue
+            cls = _services.registry.for_id(candidate)
+            if cls is not None:
+                tag = str(getattr(cls, "TAG", "") or "").strip()
+                if tag:
+                    return tag
+    except Exception:  # noqa: BLE001 - registry lookup is optional
+        pass
+    return (base or lowered or "unidl").upper()
+
+
+def _http_url(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    scheme = urlsplit(text).scheme.lower()
+    return text if scheme in {"http", "https"} else ""
+
+
+def _cdn_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
+    """Keep only allowlisted CDN headers per the ``mediaexport`` specification."""
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in headers.items()
+        if v is not None and str(k).casefold() in _CDN_HEADERS
+    }
+
+
+def _normalize_kid(value: Any) -> str:
+    text = str(value or "").strip().strip("{}").replace("-", "").lower()
+    if _HEX_128_RE.fullmatch(text) and text.strip("0"):
+        return text
+    return ""
+
+
+def _normalize_key(value: Any) -> str:
+    text = str(value or "").strip().replace("-", "").lower()
+    return text if _HEX_128_RE.fullmatch(text) else ""
+
+
+def _normalize_kids(values: Any) -> list[str]:
+    if not values:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, Iterable):
+        return []
+    out: list[str] = []
+    for item in values:
+        kid = _normalize_kid(item)
+        if kid and kid not in out:
+            out.append(kid)
+    return out
+
+
+def _guess_manifest_type(url: str, hint: str = "") -> str:
+    normalized_hint = str(hint or "").strip().lower()
+    if normalized_hint in {"dash", "hls", "ism"}:
+        return normalized_hint
+    path = url.split("?", 1)[0].lower()
+    if path.endswith(".mpd"):
+        return "dash"
+    if path.endswith((".m3u8", ".m3u")):
+        return "hls"
+    if path.endswith((".ism", ".isml", "/manifest")) or ".ism/" in path:
+        return "ism"
+    return ""
+
+
+def _is_manifest_url(url: str) -> bool:
+    path = url.split("?", 1)[0].lower()
+    return path.endswith(_MANIFEST_URL_SUFFIXES) or ".ism/" in path or path.endswith("/manifest")
+
+
+def _positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    try:
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _positive_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _parse_dimensions(resolution: Any, width: Any = None, height: Any = None) -> tuple[int | None, int | None]:
+    w = _positive_int(width)
+    h = _positive_int(height)
+    if (w is None or h is None) and isinstance(resolution, str) and "x" in resolution.lower():
+        raw_w, _, raw_h = resolution.lower().partition("x")
+        w = w or _positive_int(raw_w)
+        h = h or _positive_int(raw_h)
+    return w, h
+
+
+def _normalize_codec(raw: Any, media_type: str, extension: str = "") -> str:
+    text = str(raw or "").strip()
+    ext = str(extension or "").strip().lstrip(".").lower()
+    if media_type == "video":
+        if not text:
+            return ""
+        prefix = text.split(".", 1)[0].lower()
+        if prefix in _VIDEO_RFC6381_PREFIXES:
+            return text
+        compact = re.sub(r"[^a-z0-9]+", "", text.lower())
+        return {
+            "hevc": "hevc",
+            "h265": "hevc",
+            "avc": "avc",
+            "h264": "avc",
+            "vvc": "vvc",
+            "h266": "vvc",
+            "vvc1": "vvc",
+            "vvi1": "vvc",
+            "av1": "av1",
+            "vp9": "vp9",
+            "vp8": "vp8",
+            "vc1": "vc1",
+            "lcevc": "lcevc",
+        }.get(compact, text)
+    if media_type == "audio":
+        if not text:
+            return ""
+        prefix = text.split(".", 1)[0].lower()
+        if prefix in _AUDIO_RFC6381_PREFIXES:
+            return text
+        compact = re.sub(r"[^a-z0-9+]+", "", text.lower())
+        return {
+            "eac3": "ec3",
+            "ec3": "ec3",
+            "dd+": "ec3",
+            "ddp": "ec3",
+            "ddplus": "ec3",
+            "dolbydigitalplus": "ec3",
+            "ac3": "ac3",
+            "dd": "ac3",
+            "dolbydigital": "ac3",
+            "ac4": "ac4",
+            "aac": "aac",
+            "aaclc": "aac",
+            "heaac": "aac",
+            "xheaac": "aac",
+            "usac": "aac",
+            "opus": "opus",
+            "vorbis": "ogg",
+            "ogg": "ogg",
+            "flac": "flac",
+            "alac": "alac",
+            "mp3": "mp3",
+            "pcm": "pcm",
+            "lpcm": "pcm",
+            "dtshd": "dtshd",
+            "dtshdma": "dtshd",
+            "dtsx": "dtsx",
+            "dts": "dts",
+            "mpegh": "mpegh",
+            "av3a": "av3a",
+            "audiovivid": "av3a",
+        }.get(compact, text)
+    if media_type == "subtitle":
+        for candidate in (text, ext):
+            if not candidate:
+                continue
+            low = candidate.lower().strip()
+            if low.startswith("stpp"):
+                return "stpp"
+            if low.startswith("wvtt"):
+                return "wvtt"
+            compact = re.sub(r"[^a-z0-9+]+", "", low)
+            mapped = {
+                "srt": "srt",
+                "subrip": "srt",
+                "vtt": "vtt",
+                "webvtt": "vtt",
+                "ttml": "ttml",
+                "ttml+xml": "ttml",
+                "dfxp": "ttml",
+                "imsc1": "ttml",
+                "xml": "ttml",
+                "ass": "ass",
+                "ssa": "ssa",
+                "smi": "smi",
+                "sami": "smi",
+                "scc": "scc",
+                "xscc": "scc",
+                "sub": "sub",
+                "microdvd": "sub",
+                "mpl2": "mpl2",
+                "tmp": "tmp",
+            }.get(compact)
+            if mapped:
+                return mapped
+        return text or ext
+    return text
+
+
+def _normalize_range(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    compact = re.sub(r"[^a-z0-9+]+", "", text)
+    return {
+        "sdr": "sdr",
+        "hlg": "hlg",
+        "hdr": "hdr10",
+        "hdr10": "hdr10",
+        "pq": "hdr10",
+        "hdr10+": "hdr10p",
+        "hdr10p": "hdr10p",
+        "hdr10plus": "hdr10p",
+        "hdrvivid": "vivid",
+        "vivid": "vivid",
+        "dv": "dv",
+        "dovi": "dv",
+        "dolbyvision": "dv",
+        "hybrid": "hybrid",
+    }.get(compact, "")
+
+
+def _unique_track_id(
+    candidates: Iterable[Any],
+    media_type: str,
+    seed_parts: Sequence[Any],
+    seen: set[str],
+) -> str:
+    """Return a guaranteed non-empty, unique, stable track ID within a title."""
+    base = ""
+    for candidate in candidates:
+        text = str(candidate or "").strip()
+        if text:
+            base = text
+            break
+    if not base:
+        material = "\0".join(str(part or "") for part in seed_parts).encode("utf-8", errors="replace")
+        prefix = {"video": "vid", "audio": "aud", "subtitle": "sub"}.get(media_type, "trk")
+        base = f"{prefix}-{sha256(material).hexdigest()[:10]}"
+    track_id = base
+    suffix = 2
+    while track_id in seen:
+        track_id = f"{base}-{suffix}"
+        suffix += 1
+    seen.add(track_id)
+    return track_id
+
+
+def _canonical_media_type(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in {"video", "vid"}:
+        return "video"
+    if raw in {"audio", "aud"}:
+        return "audio"
+    if raw in {"subtitle", "subtitles", "sub", "text"}:
+        return "subtitle"
+    return ""
+
+
+def _subtitle_flags(stream: Any) -> tuple[bool, bool, bool]:
+    extra = stream.extra if isinstance(getattr(stream, "extra", None), dict) else {}
+    raw = extra.get("raw") if isinstance(extra.get("raw"), dict) else {}
+    kind = str(extra.get("subtitle_kind") or "").strip().lower()
+    role_blob = " ".join(
+        str(item or "")
+        for item in (getattr(stream, "role", None), getattr(stream, "name", None), extra.get("characteristics"))
+    ).lower()
+    sdh = bool(
+        extra.get("sdh")
+        or raw.get("sdh")
+        or kind == "sdh"
+        or (extra.get("sdh") is not False and ("sdh" in role_blob or "hearing impaired" in role_blob))
+    )
+    cc = bool(
+        extra.get("cc")
+        or extra.get("closed_captions")
+        or raw.get("cc")
+        or kind == "cc"
+        or "closed caption" in role_blob
+    )
+    forced = bool(
+        extra.get("forced")
+        or extra.get("forced_track")
+        or raw.get("forced")
+        or kind == "forced"
+        or "forced" in role_blob
+    )
+    return sdh, forced, cc
+
+
+def _audio_descriptive(stream: Any) -> bool:
+    extra = stream.extra if isinstance(getattr(stream, "extra", None), dict) else {}
+    raw = extra.get("raw") if isinstance(extra.get("raw"), dict) else {}
+    if any(
+        bool(extra.get(k) or raw.get(k))
+        for k in ("descriptive", "description", "audio_description")
+    ):
+        return True
+    role_blob = " ".join(
+        str(item or "")
+        for item in (getattr(stream, "role", None), getattr(stream, "name", None))
+    ).lower()
+    return "description" in role_blob or "descriptive" in role_blob
+
+
+def _stream_is_whole_file(stream: Any) -> bool:
+    if getattr(stream, "is_live", False):
+        return False
+    url = _http_url(getattr(stream, "url", ""))
+    if not url or _is_manifest_url(url):
+        return False
+    if getattr(stream, "manifest_type", "") not in {"json", "direct", "file", "service"}:
+        return False
+    segments = getattr(stream, "segments", None) or []
+    if not segments:
+        return True
+    if len(segments) != 1:
+        return False
+    seg = segments[0]
+    return (
+        str(getattr(seg, "url", "") or "") == url
+        and getattr(seg, "index", 0) in (0, None)
+        and not getattr(seg, "byte_range", None)
+    )
+
+
+def track_rows_from_streams(
+    streams: Sequence[Any],
+    *,
+    selected_ids: set[int] | None = None,
+    default_headers: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build structured ``mediaexport`` track rows with unique IDs from ``StreamInfo`` objects."""
+    from ..downloader import api as dl_api
+
+    selected = selected_ids or set()
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for stream in streams:
+        media_type = _canonical_media_type(getattr(stream, "media_type", ""))
+        if not media_type:
+            continue
+        extra = stream.extra if isinstance(getattr(stream, "extra", None), dict) else {}
+        raw = extra.get("raw") if isinstance(extra.get("raw"), dict) else {}
+        url = _http_url(extra.get("subtitle_reference_url") or getattr(stream, "url", ""))
+        url_base = url.split("?", 1)[0] if url else ""
+        is_sidecar = media_type == "subtitle" and bool(
+            extra.get("service_sidecar") == "subtitle"
+            or extra.get("subtitle_reference_url")
+            or extra.get("portable_subtitle_reference")
+        )
+        is_direct_file = _stream_is_whole_file(stream)
+
+        raw_id = getattr(stream, "id", None) or raw.get("id")
+        group_id = getattr(stream, "group_id", None)
+        track_id = _unique_track_id(
+            (raw_id, group_id),
+            media_type,
+            (
+                media_type,
+                getattr(stream, "language", ""),
+                getattr(stream, "codecs", ""),
+                getattr(stream, "resolution", ""),
+                getattr(stream, "bandwidth", ""),
+                getattr(stream, "channels", ""),
+                getattr(stream, "role", ""),
+                url_base,
+            ),
+            seen,
+        )
+
+        codec = _normalize_codec(
+            getattr(stream, "codecs", None) or raw.get("codec") or raw.get("codecs") or raw.get("format"),
+            media_type,
+            extension=str(getattr(stream, "extension", "") or ""),
+        )
+        language = str(getattr(stream, "language", "") or "").strip()
+        if language.casefold() == "und":
+            language = ""
+        bitrate = _positive_int(getattr(stream, "bandwidth", None) or raw.get("bitrate"))
+
+        try:
+            kids = _normalize_kids(dl_api.stream_key_ids(stream))
+        except Exception:  # noqa: BLE001
+            kids = _normalize_kids(extra.get("key_ids") or ([extra.get("kid")] if extra.get("kid") else []))
+
+        row: dict[str, Any] = {
+            "id": track_id,
+            "type": media_type,
+        }
+        if codec:
+            row["codec"] = codec
+        if language:
+            row["language"] = language
+        if bitrate is not None:
+            row["bitrate"] = bitrate
+
+        if media_type == "video":
+            width, height = _parse_dimensions(
+                getattr(stream, "resolution", None),
+                raw.get("width"),
+                raw.get("height"),
+            )
+            if width is not None:
+                row["width"] = width
+            if height is not None:
+                row["height"] = height
+            fps = _positive_float(getattr(stream, "frame_rate", None) or raw.get("fps"))
+            if fps is not None:
+                row["fps"] = fps
+            vrange = _normalize_range(getattr(stream, "video_range", None) or raw.get("video_range") or raw.get("range"))
+            if vrange:
+                row["range"] = vrange
+            if getattr(stream, "is_3d", False):
+                row["stereo"] = True
+        elif media_type == "audio":
+            channels = str(getattr(stream, "channels", "") or raw.get("channels") or "").strip()
+            if channels:
+                row["channels"] = channels
+            if extra.get("audio_atmos") or raw.get("audio_atmos") or raw.get("atmos"):
+                row["atmos"] = True
+            if _audio_descriptive(stream):
+                row["descriptive"] = True
+        elif media_type == "subtitle":
+            sdh, forced, cc = _subtitle_flags(stream)
+            if sdh:
+                row["sdh"] = True
+            if forced:
+                row["forced"] = True
+            if cc:
+                row["cc"] = True
+
+        if id(stream) in selected:
+            row["selected"] = True
+        if kids:
+            row["kids"] = kids
+
+        # Preserve direct/sidecar metadata internally via non-serialized helpers
+        # so finalize_mediaexport_tracks can emit ``url`` only where valid.
+        merged_headers = _cdn_headers(default_headers)
+        for hdr_source in (raw.get("headers"), extra.get("_unidl_source_headers"), extra.get("_unidl_subtitle_headers")):
+            if isinstance(hdr_source, Mapping):
+                merged_headers.update(_cdn_headers(hdr_source))
+
+        row["_meta"] = {
+            "url": url,
+            "sidecar": is_sidecar,
+            "direct_file": is_direct_file,
+            "encrypted": bool(getattr(stream, "encrypted", False)),
+            "original": bool(
+                extra.get("is_original")
+                or extra.get("original")
+                or extra.get("subtitle_original")
+                or raw.get("is_original")
+            ),
+            "headers": merged_headers,
+        }
+        rows.append(row)
+    return rows
+
+
+def _json_track_is_whole_file(tr: Mapping[str, Any]) -> bool:
+    if tr.get("is_live"):
+        return False
+    url = _http_url(tr.get("url"))
+    if not url or _is_manifest_url(url):
+        return False
+    segments = tr.get("segments") or []
+    if not segments:
+        return True
+    if not isinstance(segments, list) or len(segments) != 1 or not isinstance(segments[0], Mapping):
+        return False
+    seg = segments[0]
+    return (
+        str(seg.get("url") or "") == url
+        and seg.get("index") in (0, None)
+        and not seg.get("byte_range")
+        and not seg.get("key_uri")
+        and not seg.get("data_base64")
+    )
+
+
+def _rows_from_json_document(
+    document: Mapping[str, Any],
+    *,
+    default_headers: Mapping[str, Any] | None,
+    seen: set[str],
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    if depth >= 10 or not isinstance(document, Mapping):
+        return []
+    rows: list[dict[str, Any]] = []
+    if BUNDLE_MARKER in document:
+        for source in document.get("sources") or []:
+            if not isinstance(source, Mapping):
+                continue
+            if source.get("type") == "json" and isinstance(source.get("document"), Mapping):
+                src_headers = {**dict(default_headers or {}), **(source.get("headers") or {})}
+                rows.extend(
+                    _rows_from_json_document(
+                        source["document"],
+                        default_headers=src_headers,
+                        seen=seen,
+                        depth=depth + 1,
+                    )
+                )
+        for sub in document.get("subtitle_sources") or []:
+            if not isinstance(sub, Mapping):
+                continue
+            row = _row_from_subtitle_source(sub, default_headers=default_headers, seen=seen)
+            if row is not None:
+                rows.append(row)
+        return rows
+
+    typed_groups: list[tuple[str, Any]] = [
+        ("video", document.get("video_tracks")),
+        ("audio", document.get("audio_tracks")),
+        ("subtitle", document.get("subtitle_tracks")),
+    ]
+    if isinstance(document.get("tracks"), list):
+        for item in document["tracks"]:
+            if isinstance(item, Mapping):
+                kind = _canonical_media_type(item.get("kind") or item.get("type") or item.get("media_type"))
+                if kind:
+                    typed_groups.append((kind, [item]))
+
+    for media_type, group in typed_groups:
+        if not isinstance(group, list):
+            continue
+        for tr in group:
+            if not isinstance(tr, Mapping):
+                continue
+            url = _http_url(tr.get("url"))
+            url_base = url.split("?", 1)[0] if url else ""
+            track_id = _unique_track_id(
+                (tr.get("id"), tr.get("group_id")),
+                media_type,
+                (
+                    media_type,
+                    tr.get("language"),
+                    tr.get("codec") or tr.get("codecs"),
+                    tr.get("resolution") or f"{tr.get('width') or ''}x{tr.get('height') or ''}",
+                    tr.get("bitrate") or tr.get("bandwidth"),
+                    tr.get("channels"),
+                    url_base,
+                ),
+                seen,
+            )
+            codec = _normalize_codec(
+                tr.get("codecs") or tr.get("codec") or tr.get("format"),
+                media_type,
+                extension=str(tr.get("extension") or ""),
+            )
+            language = str(tr.get("language") or "").strip()
+            if language.casefold() == "und":
+                language = ""
+            bitrate = _positive_int(tr.get("bandwidth") or tr.get("bitrate"))
+            kids = _normalize_kids(
+                tr.get("key_ids")
+                or tr.get("kids")
+                or ([tr["kid"]] if tr.get("kid") else [])
+                or ([tr["key_id"]] if tr.get("key_id") else [])
+            )
+
+            row: dict[str, Any] = {"id": track_id, "type": media_type}
+            if codec:
+                row["codec"] = codec
+            if language:
+                row["language"] = language
+            if bitrate is not None:
+                row["bitrate"] = bitrate
+
+            if media_type == "video":
+                width, height = _parse_dimensions(tr.get("resolution"), tr.get("width"), tr.get("height"))
+                if width is not None:
+                    row["width"] = width
+                if height is not None:
+                    row["height"] = height
+                fps = _positive_float(tr.get("frame_rate") or tr.get("fps"))
+                if fps is not None:
+                    row["fps"] = fps
+                vrange = _normalize_range(tr.get("video_range") or tr.get("range"))
+                if vrange:
+                    row["range"] = vrange
+                if tr.get("is_3d") or tr.get("stereo"):
+                    row["stereo"] = True
+            elif media_type == "audio":
+                channels = str(tr.get("channels") or "").strip()
+                if channels:
+                    row["channels"] = channels
+                if tr.get("audio_atmos") or tr.get("atmos"):
+                    row["atmos"] = True
+                if tr.get("descriptive") or tr.get("audio_description"):
+                    row["descriptive"] = True
+            elif media_type == "subtitle":
+                kind_label = str(tr.get("subtitle_kind") or tr.get("kind") or "").lower()
+                if tr.get("sdh") or kind_label == "sdh":
+                    row["sdh"] = True
+                if tr.get("forced") or tr.get("forced_track") or kind_label == "forced":
+                    row["forced"] = True
+                if tr.get("cc") or tr.get("closed_captions") or kind_label == "cc":
+                    row["cc"] = True
+
+            if kids:
+                row["kids"] = kids
+
+            headers = _cdn_headers(default_headers)
+            if isinstance(tr.get("headers"), Mapping):
+                headers.update(_cdn_headers(tr["headers"]))
+            row["_meta"] = {
+                "url": url,
+                "sidecar": media_type == "subtitle" and bool(url) and not _is_manifest_url(url),
+                "direct_file": _json_track_is_whole_file(tr),
+                "encrypted": bool(tr.get("encrypted") or kids),
+                "original": bool(tr.get("is_original") or tr.get("original") or tr.get("subtitle_original")),
+                "headers": headers,
+            }
+            rows.append(row)
+    return rows
+
+
+def _row_from_subtitle_source(
+    sub: Mapping[str, Any],
+    *,
+    default_headers: Mapping[str, Any] | None,
+    seen: set[str],
+) -> dict[str, Any] | None:
+    url = _http_url(sub.get("url"))
+    if not url or _is_manifest_url(url):
+        return None
+    language = str(sub.get("language") or "").strip()
+    if language.casefold() == "und":
+        language = ""
+    kind_label = str(sub.get("kind") or "normal").strip().lower()
+    suffix = Path(urlsplit(url).path).suffix.lower().lstrip(".")
+    codec = _normalize_codec(sub.get("format") or suffix, "subtitle", extension=suffix)
+    track_id = _unique_track_id(
+        (sub.get("id"),),
+        "subtitle",
+        ("subtitle", language, kind_label, url.split("?", 1)[0]),
+        seen,
+    )
+    row: dict[str, Any] = {"id": track_id, "type": "subtitle"}
+    if codec:
+        row["codec"] = codec
+    if language:
+        row["language"] = language
+    if kind_label == "sdh":
+        row["sdh"] = True
+    elif kind_label == "forced":
+        row["forced"] = True
+    elif kind_label == "cc":
+        row["cc"] = True
+    if sub.get("selected"):
+        row["selected"] = True
+    headers = _cdn_headers(default_headers)
+    if isinstance(sub.get("headers"), Mapping):
+        headers.update(_cdn_headers(sub["headers"]))
+    row["_meta"] = {
+        "url": url,
+        "sidecar": True,
+        "direct_file": True,
+        "encrypted": False,
+        "original": bool(sub.get("original")),
+        "headers": headers,
+    }
+    return row
+
+
+def _collect_bundle_sources(
+    document: Mapping[str, Any],
+    default_headers: Mapping[str, Any],
+    *,
+    references: list[tuple[str, dict[str, str], str]],
+    subtitle_sources: list[Mapping[str, Any]],
+    depth: int = 0,
+) -> None:
+    if depth >= 10 or not isinstance(document, Mapping):
+        return
+    if BUNDLE_MARKER not in document:
+        return
+    for sub in document.get("subtitle_sources") or []:
+        if isinstance(sub, Mapping):
+            subtitle_sources.append(sub)
+    for record in document.get("sources") or []:
+        if not isinstance(record, Mapping):
+            continue
+        rec_type = str(record.get("type") or "").strip().lower()
+        rec_headers = {**dict(default_headers), **(record.get("headers") or {})}
+        if rec_type == "reference":
+            url = _http_url(record.get("url"))
+            if url:
+                references.append((url, _cdn_headers(rec_headers), ""))
+        elif rec_type == "json" and isinstance(record.get("document"), Mapping):
+            _collect_bundle_sources(
+                record["document"],
+                rec_headers,
+                references=references,
+                subtitle_sources=subtitle_sources,
+                depth=depth + 1,
+            )
+
+
+def _extract_manifests(entry: Any) -> tuple[list[dict[str, Any]], list[Mapping[str, Any]]]:
+    """Extract shareable ``mediaexport`` manifest objects and sidecar subtitle sources."""
+    raw_refs: list[tuple[str, dict[str, str], str]] = []
+    subtitle_sources: list[Mapping[str, Any]] = []
+    entry_cdn = _cdn_headers(getattr(entry, "headers", None))
+
+    primary_url = str(getattr(entry, "manifest_url", "") or "").strip()
+    base_url = _http_url(getattr(entry, "manifest_base_url", ""))
+    if primary_url:
+        shareable = _http_url(primary_url) or base_url
+        if shareable:
+            raw_refs.append((shareable, entry_cdn, ""))
+        for alt in getattr(entry, "alternate_manifest_urls", ()) or ():
+            alt_url = _http_url(alt)
+            if alt_url:
+                raw_refs.append((alt_url, entry_cdn, ""))
+    elif isinstance(getattr(entry, "json_manifest", None), Mapping):
+        jm = entry.json_manifest
+        if BUNDLE_MARKER in jm:
+            _collect_bundle_sources(
+                jm,
+                getattr(entry, "headers", None) or {},
+                references=raw_refs,
+                subtitle_sources=subtitle_sources,
+            )
+
+    manifests: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for url, headers, hint in raw_refs:
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        item: dict[str, Any] = {"url": url}
+        mtype = _guess_manifest_type(url, hint)
+        if mtype:
+            item["type"] = mtype
+        item["role"] = "primary" if not manifests else "extra"
+        if headers:
+            item["headers"] = dict(headers)
+        manifests.append(item)
+    return manifests, subtitle_sources
+
+
+def _mediaexport_title_kind(title: Any) -> str:
+    kind_val = (
+        title.kind.value
+        if isinstance(getattr(title, "kind", None), TitleKind)
+        else str(getattr(title, "kind", "") or "movie")
+    ).strip().lower()
+    if kind_val in {"movie", "episode", "song", "clip"}:
+        return kind_val
+    if kind_val == "track":
+        return "song"
+    if kind_val == "extra":
+        return "clip"
+    return "movie"
+
+
+def _infer_title_language(title: Any, raw_rows: Sequence[Mapping[str, Any]]) -> str:
+    explicit = str(getattr(title, "language", "") or "").strip()
+    if explicit and explicit.casefold() != "und":
+        return explicit
+    # Fall back to an original-language track, or an audio/video track, so
+    # Unshackle's manifest parsers have a valid Title.language without ever
+    # mislabelling a title from an arbitrary alphabetical subtitle track.
+    candidates: list[tuple[int, str]] = []
+    for row in raw_rows:
+        lang = str(row.get("language") or "").strip()
+        if not lang or lang.casefold() == "und":
+            continue
+        meta = row.get("_meta") if isinstance(row.get("_meta"), Mapping) else {}
+        media_type = row.get("type")
+        is_orig = bool(meta.get("original"))
+        if media_type == "audio" and is_orig:
+            priority = 0
+        elif media_type == "video" and is_orig:
+            priority = 1
+        elif media_type == "subtitle" and is_orig:
+            priority = 2
+        elif media_type == "audio":
+            priority = 3
+        elif media_type == "video":
+            priority = 4
+        else:
+            continue
+        candidates.append((priority, lang))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def _finalize_tracks(
+    raw_rows: list[dict[str, Any]],
+    subtitle_sources: list[Mapping[str, Any]],
+    *,
+    has_manifests: bool,
+    keys_map: dict[str, str],
+    default_headers: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    seen_ids: set[str] = set()
+    existing_sidecar_urls: set[str] = set()
+    normalized_rows: list[dict[str, Any]] = []
+
+    for row in raw_rows:
+        has_meta = isinstance(row.get("_meta"), Mapping)
+        meta = row.get("_meta") if has_meta else {}
+        media_type = _canonical_media_type(row.get("type"))
+        if not media_type:
+            continue
+        clean = {k: v for k, v in row.items() if k != "_meta" and v not in (None, "", [], {})}
+        track_id = _unique_track_id(
+            (clean.get("id"),),
+            media_type,
+            (media_type, clean.get("language"), clean.get("codec"), meta.get("url") or clean.get("url")),
+            seen_ids,
+        )
+        clean["id"] = track_id
+        clean["type"] = media_type
+        if "kids" in clean:
+            kids = _normalize_kids(clean["kids"])
+            if kids:
+                clean["kids"] = kids
+            else:
+                clean.pop("kids", None)
+
+        url = _http_url(meta.get("url") or clean.get("url"))
+        is_sidecar = bool(meta.get("sidecar")) if has_meta else bool(url and not _is_manifest_url(url) and has_manifests)
+        is_direct = bool(meta.get("direct_file")) if has_meta else bool(url and not _is_manifest_url(url) and not has_manifests)
+        headers = _cdn_headers(meta.get("headers") or clean.get("headers"))
+
+        if has_manifests:
+            # In mediaexport v1, a row with ``url`` alongside ``manifests[]`` is
+            # a side-load. Keep ``url`` only on true sidecars, never manifest tracks.
+            clean.pop("url", None)
+            clean.pop("headers", None)
+            if is_sidecar and url and not _is_manifest_url(url):
+                clean["url"] = url
+                existing_sidecar_urls.add(url)
+                if headers:
+                    clean["headers"] = headers
+        else:
+            # No top-level manifest: only whole-file URL rows are playable.
+            if not (url and (is_direct or is_sidecar) and not _is_manifest_url(url)):
+                clean.pop("url", None)
+                clean.pop("headers", None)
+            else:
+                clean["url"] = url
+                if bool(meta.get("encrypted")):
+                    clean["encrypted"] = True
+                if is_sidecar:
+                    existing_sidecar_urls.add(url)
+                if headers:
+                    clean["headers"] = headers
+
+        normalized_rows.append(
+            {
+                "_encrypted": bool(meta.get("encrypted")),
+                "row": clean,
+            }
+        )
+
+    # Append any subtitle_sources not already represented as sidecar rows.
+    for sub in subtitle_sources:
+        url = _http_url(sub.get("url"))
+        if not url or url in existing_sidecar_urls:
+            continue
+        row = _row_from_subtitle_source(sub, default_headers=default_headers, seen=seen_ids)
+        if row is None:
+            continue
+        meta = row.pop("_meta", {})
+        clean = {k: v for k, v in row.items() if v not in (None, "", [], {})}
+        clean["url"] = url
+        headers = _cdn_headers(meta.get("headers"))
+        if headers:
+            clean["headers"] = headers
+        existing_sidecar_urls.add(url)
+        normalized_rows.append({"_encrypted": False, "row": clean})
+
+    # Unshackle's ImportService treats any direct-file Video/Audio row without
+    # ``kids`` as clear whenever ANY other row in the title lists ``kids``.
+    # Ensure encrypted direct-file video/audio rows never drop their encryption.
+    if not has_manifests and keys_map:
+        direct_rows = [item for item in normalized_rows if item["row"].get("url")]
+        any_row_kids = any(item["row"].get("kids") for item in direct_rows)
+        if any_row_kids:
+            title_kids = list(keys_map.keys())
+            for item in direct_rows:
+                row = item["row"]
+                if (
+                    item["_encrypted"]
+                    and row.get("type") in {"video", "audio"}
+                    and not row.get("kids")
+                ):
+                    row["kids"] = list(title_kids)
+
+    return [item["row"] for item in normalized_rows]
+
+
+def _parse_generator(app: str) -> dict[str, str]:
+    text = str(app or "").strip()
+    if not text:
+        return {"app": "unidl"}
+    parts = text.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "unidl":
+        return {"app": "unidl", "version": parts[1].strip()}
+    return {"app": text}
+
+
+def _entry_keys_map(entry: Any, global_keys: dict[str, str]) -> dict[str, str]:
+    keys_map: dict[str, str] = {}
+    for pair in getattr(entry, "keys", ()) or ():
+        raw_kid, sep, raw_key = str(pair).partition(":")
+        if not sep:
+            continue
+        kid = _normalize_kid(raw_kid)
+        key = _normalize_key(raw_key)
+        if not kid or not key:
+            continue
+        existing = global_keys.get(kid)
+        if existing is not None and existing != key:
+            continue
+        global_keys.setdefault(kid, key)
+        keys_map.setdefault(kid, key)
+    return keys_map
+
+
+def _entry_drm_list(entry: Any) -> list[dict[str, Any]]:
+    system = str(getattr(entry, "drm_system", "") or "").strip().lower()
+    if system == "clearkeycenc":
+        system = "clearkey"
+    if system not in _SHARED_DRM_SYSTEMS:
+        return []
+    item: dict[str, Any] = {"system": system}
+    pssh = str(getattr(entry, "pssh", "") or "").strip()
+    wrm = str(getattr(entry, "wrm_header", "") or "").strip()
+    if pssh:
+        item["pssh"] = pssh
+    if wrm:
+        item["wrm_header"] = wrm
+    return [item]
+
+
+def _entry_chapters(entry: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for chapter in getattr(entry, "chapters", ()) or ():
+        doc = chapter.as_document()
+        start = doc.get("start_ms")
+        if start is None:
+            continue
+        try:
+            row: dict[str, Any] = {"start_ms": int(start)}
+        except (TypeError, ValueError):
+            continue
+        if doc.get("end_ms") is not None:
+            try:
+                row["end_ms"] = int(doc["end_ms"])
+            except (TypeError, ValueError):
+                pass
+        if doc.get("title"):
+            row["title"] = str(doc["title"])
+        if doc.get("kind"):
+            row["kind"] = str(doc["kind"])
+        out.append(row)
+    return out
+
+
+def build_mediaexport_document(document: Any, *, native_version: int) -> dict[str, Any]:
+    """Serialize a UniDL ``Document`` as a ``mediaexport`` v1 JSON object."""
+    service_id = str(getattr(document, "service", "") or "").strip()
+    service_name = str(getattr(document, "service_name", "") or "").strip()
+    service_tag = resolve_service_tag(service_id, str(getattr(document, "service_tag", "") or ""))
+    created = str(getattr(document, "created", "") or "").strip() or datetime.now().isoformat(timespec="seconds")
+    app = str(getattr(document, "app", "") or "").strip()
+
+    global_keys: dict[str, str] = {}
+    seen_title_ids: set[str] = set()
+    titles_out: list[dict[str, Any]] = []
+
+    for index, entry in enumerate(getattr(document, "entries", ()) or (), start=1):
+        # Validate and construct the lossless UniDL entry payload first so
+        # source_manifest() enforces all UniDL export invariants before writing.
+        native_entry_doc = entry.as_document()
+        x_unidl: dict[str, Any] = {
+            "version": native_version,
+            **({"service": service_id} if service_id else {}),
+            **({"service_name": service_name} if service_name else {}),
+            **({"app": app} if app else {}),
+            **native_entry_doc,
+        }
+
+        title = getattr(entry, "title", None)
+        raw_tid = str(getattr(title, "id", "") or "").strip() if title is not None else ""
+        base_tid = raw_tid or f"title-{index}"
+        tid = base_tid
+        suffix = 2
+        while tid in seen_title_ids:
+            tid = f"{base_tid}-{suffix}"
+            suffix += 1
+        seen_title_ids.add(tid)
+
+        kind = _mediaexport_title_kind(title) if title is not None else "movie"
+        title_name = str(getattr(title, "name", "") or "").strip() if title is not None else ""
+        episode_name = str(getattr(title, "episode_name", "") or "").strip() if title is not None else ""
+        save_name = str(getattr(entry, "save_name", "") or "").strip()
+
+        manifests, bundle_subtitles = _extract_manifests(entry)
+        keys_map = _entry_keys_map(entry, global_keys)
+        drm_list = _entry_drm_list(entry)
+        chapters = _entry_chapters(entry)
+
+        if getattr(entry, "track_rows", None):
+            raw_rows = [dict(row) for row in entry.track_rows]
+        elif isinstance(getattr(entry, "json_manifest", None), Mapping):
+            raw_rows = _rows_from_json_document(
+                entry.json_manifest,
+                default_headers=getattr(entry, "headers", None),
+                seen=set(),
+            )
+        else:
+            raw_rows = []
+
+        language = _infer_title_language(title, raw_rows)
+        final_tracks = _finalize_tracks(
+            raw_rows,
+            bundle_subtitles,
+            has_manifests=bool(manifests),
+            keys_map=keys_map,
+            default_headers=getattr(entry, "headers", None),
+        )
+
+        title_doc: dict[str, Any] = {
+            "id": tid,
+            "kind": kind,
+            "title": (episode_name or title_name or save_name or tid) if kind == "episode" else (title_name or save_name or tid),
+        }
+        if kind == "episode" and title_name:
+            title_doc["series"] = title_name
+        if title is not None:
+            if isinstance(getattr(title, "season", None), int):
+                title_doc["season"] = title.season
+            if isinstance(getattr(title, "episode", None), int):
+                title_doc["episode"] = title.episode
+            year_int = _positive_int(getattr(title, "year", None))
+            if year_int is not None:
+                title_doc["year"] = year_int
+            if language:
+                title_doc["language"] = language
+            if getattr(title, "artist", None):
+                title_doc["artist"] = str(title.artist)
+            if getattr(title, "album", None):
+                title_doc["album"] = str(title.album)
+            if isinstance(getattr(title, "track_number", None), int):
+                title_doc["track_number"] = title.track_number
+        elif language:
+            title_doc["language"] = language
+
+        if save_name:
+            title_doc["release_name"] = save_name
+        if manifests:
+            title_doc["manifests"] = manifests
+        if drm_list:
+            title_doc["drm"] = drm_list
+        if keys_map:
+            title_doc["keys"] = keys_map
+        if chapters:
+            title_doc["chapters"] = chapters
+        if final_tracks:
+            title_doc["tracks"] = final_tracks
+        if not manifests and not any(row.get("url") for row in final_tracks):
+            # Inline-only manifest (for example, UniDL media-manifest export mode
+            # without remote URLs). Mark with ``crit`` so mediaexport/Unshackle
+            # skips it cleanly instead of failing the file, while UniDL restores
+            # the full native entry from ``x-unidl``.
+            title_doc["crit"] = ["inline-manifests"]
+        title_doc["x-unidl"] = x_unidl
+        titles_out.append(title_doc)
+
+    service_obj: dict[str, str] = {"tag": service_tag}
+    if service_name:
+        service_obj["name"] = service_name
+    return {
+        "kind": MEDIAEXPORT_KIND,
+        "version": MEDIAEXPORT_VERSION,
+        "generator": _parse_generator(app),
+        "created": created,
+        "service": service_obj,
+        "titles": titles_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Third-party export readers (mediaexport v1, Unshackle v2, legacy schemas)
+# ---------------------------------------------------------------------------
 
 UNSHACKLE_V2 = "unshackle-v2"
 UNSHACKLE_LEGACY_TRACKS = "unshackle-legacy-tracks"
@@ -1204,7 +2493,8 @@ def _json_track(
 
     keys = track.get("keys") or {}
     drm = track.get("drm") or []
-    result["encrypted"] = bool(keys or drm or _flag(track.get("encrypted")))
+    raw_kids = track.get("kids") or []
+    result["encrypted"] = bool(keys or drm or raw_kids or _flag(track.get("encrypted")))
     if isinstance(keys, Mapping) and keys:
         kids = [_kid(value) for value in keys]
         kid = kids[0]
@@ -1215,6 +2505,14 @@ def _json_track(
         result["key_id"] = kid
         if len(kids) > 1:
             result["key_ids"] = list(dict.fromkeys(kids))
+    elif isinstance(raw_kids, list) and raw_kids:
+        normalized_kids = [_kid(value) for value in raw_kids if value]
+        if normalized_kids:
+            kid = normalized_kids[0]
+            result["kid"] = kid
+            result["key_id"] = kid
+            if len(normalized_kids) > 1:
+                result["key_ids"] = list(dict.fromkeys(normalized_kids))
     elif isinstance(drm, list):
         for item in drm:
             if not isinstance(item, Mapping):
@@ -1363,8 +2661,14 @@ def _flag(value: Any) -> bool:
 
 
 __all__ = [
+    "MEDIAEXPORT",
+    "MEDIAEXPORT_KIND",
+    "MEDIAEXPORT_VERSION",
     "UNSHACKLE_LEGACY_SERIES",
     "UNSHACKLE_LEGACY_TRACKS",
     "UNSHACKLE_V2",
+    "build_mediaexport_document",
     "load",
+    "resolve_service_tag",
+    "track_rows_from_streams",
 ]

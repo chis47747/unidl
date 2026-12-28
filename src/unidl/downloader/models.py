@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -219,6 +220,12 @@ class StreamInfo:
             display_name = provider_name if provider_name not in {self.group_id, self.id} else None
             subtitle_kind = _subtitle_kind_label(self)
             descriptor_text = str(descriptor or "").casefold()
+            if display_name:
+                name_fold = display_name.casefold()
+                if name_fold == descriptor_text or name_fold == subtitle_kind.casefold():
+                    display_name = None
+                elif descriptor_text and re.search(rf"\b{re.escape(name_fold)}\b", descriptor_text):
+                    display_name = None
             parts = [
                 self.group_id or self.id,
                 self.language,
@@ -227,7 +234,8 @@ class StreamInfo:
                 pretty_codec(self.codecs, self.media_type),
                 *common_tail,
             ]
-            if subtitle_kind.casefold() not in descriptor_text:
+            kind_tokens = [tok.strip().casefold() for tok in subtitle_kind.split("+") if tok.strip()]
+            if not (descriptor_text and kind_tokens and all(tok in descriptor_text for tok in kind_tokens)):
                 parts.append(subtitle_kind)
         else:
             actual_bitrate = self.extra.get("actual_bitrate")
@@ -309,19 +317,33 @@ def _subtitle_kind_label(stream: StreamInfo) -> str:
         for item in (stream.id, stream.group_id, stream.name, stream.role, extra.get("characteristics"))
     ).casefold().replace("-", " ").replace("_", " ")
     compact = "".join(text.split())
+    declared_kind = str(extra.get("subtitle_kind") or "").strip().casefold()
     labels: list[str] = []
-    if extra.get("forced") or extra.get("forced_track") or "forced" in compact:
+    if extra.get("forced") or extra.get("forced_track") or declared_kind == "forced" or "forced" in compact:
         labels.append("Forced")
     if (
         extra.get("sdh")
         or extra.get("cc")
         or extra.get("closed_captions")
-        or any(marker in compact for marker in ("sdh", "closedcaption", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
-        or "accessibility" in text
+        or declared_kind in {"sdh", "cc"}
+        or (
+            extra.get("sdh") is not False
+            and (
+                any(marker in compact for marker in ("sdh", "closedcaption", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
+                or "accessibility" in text
+            )
+        )
     ):
         labels.append("SDH")
-    if "commentary" in compact:
+    if (
+        extra.get("dub")
+        or extra.get("dubtitle")
+        or declared_kind in {"dub", "dubbing", "dubtitle", "dubtitles", "dubbed"}
+        or re.search(r"\b(?:dubtitle|dubtitles|dubbing|dubbed)\b|\(\s*dub\s*\)|\[\s*dub\s*\]", text)
+    ):
+        labels.append("Dubbing")
+    if extra.get("commentary") or declared_kind == "commentary" or "commentary" in compact:
         labels.append("Commentary")
-    if "audiodescription" in compact or "descriptive" in compact:
+    if "audiodescription" in compact or "descriptive" in compact or declared_kind == "audio_description":
         labels.append("Audio Description")
     return " + ".join(labels) if labels else "Normal"

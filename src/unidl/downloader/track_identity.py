@@ -9,7 +9,7 @@ from typing import Any
 
 # Only descriptive hints may reach StreamInfo.extra. Network, filesystem,
 # segment, credential and service-ownership fields are always parser-owned.
-_FLAGS = frozenset({"audio_atmos", "subtitle_original", "sdh", "forced", "cc", "descriptive"})
+_FLAGS = frozenset({"audio_atmos", "subtitle_original", "sdh", "forced", "cc", "dub", "commentary", "descriptive"})
 _TEXT = frozenset({"subtitle_kind", "audio_descriptor"})
 _LABELS = ("language", "role", "name")
 
@@ -89,6 +89,7 @@ def rendition_features(stream) -> tuple:
         return (
             str(extra.get("subtitle_kind") or "").casefold(), bool(extra.get("subtitle_original")),
             bool(extra.get("forced")), bool(extra.get("sdh")), bool(extra.get("cc")),
+            bool(extra.get("dub")), bool(extra.get("commentary")),
             str(extra.get("hls_instream_id") or ""),
         )
     return ()

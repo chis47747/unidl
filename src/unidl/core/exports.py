@@ -59,6 +59,12 @@ from .manifest_sources import (
     validate_bundle,
     with_subtitle_sources,
 )
+from .mediaexport import (
+    MEDIAEXPORT_KIND,
+    MEDIAEXPORT_VERSION,
+    build_mediaexport_document,
+    track_rows_from_streams,
+)
 from .naming import clean_part
 from .output_paths import safe_folder_component
 from .playback import DrmInfo, Playback, SubtitleReference
@@ -240,6 +246,8 @@ class Entry:
     keys: list[str] = field(default_factory=list)
     #: the ladder as it stood, each row marked taken or left
     tracks: list[str] = field(default_factory=list)
+    #: structured mediaexport track rows (id, type, codec, kids, url, ...)
+    track_rows: list[dict[str, Any]] = field(default_factory=list)
     summary: str = ""
     #: Optional service/API chapter timeline.  This is additive within export
     #: version 1: older readers ignore the field and newer readers retain it.
@@ -534,6 +542,7 @@ class Document:
 
     service: str = ""
     service_name: str = ""
+    service_tag: str = ""
     created: str = ""
     app: str = ""
     entries: list[Entry] = field(default_factory=list)
@@ -587,6 +596,10 @@ class Document:
             "app": self.app,
             "titles": [entry.as_document() for entry in self.entries],
         }
+
+    def as_mediaexport(self) -> dict[str, Any]:
+        """Serialize in the shared ``mediaexport`` v1 format with lossless ``x-unidl``."""
+        return build_mediaexport_document(self, native_version=VERSION)
 
 
 def _playback_metadata(playback: Playback) -> dict[str, str]:
@@ -728,6 +741,7 @@ def entry_for(
     """
     drm = playback.drm
     rows: list[str] = []
+    structured_tracks: list[dict[str, Any]] = []
     summary = ""
     manifest_url = _text(playback.manifest_url)
     json_manifest = playback.json_manifest
@@ -742,9 +756,15 @@ def entry_for(
     merge_manifests = bool(alternate_manifest_urls)
     if tracks is not None:
         chosen = {id(stream) for stream in (tracks.selected or [])}
-        for stream in [*tracks.streams, *getattr(tracks, "sidecars", [])]:
+        all_streams = [*tracks.streams, *getattr(tracks, "sidecars", [])]
+        for stream in all_streams:
             mark = TAKEN if id(stream) in chosen else LEFT
             rows.append(f"{mark} {stream.format_line()}")
+        structured_tracks = track_rows_from_streams(
+            all_streams,
+            selected_ids=chosen,
+            default_headers=playback.headers,
+        )
         summary = tracks.summary()
         parsed = getattr(tracks, "manifest", None)
         request = getattr(parsed, "request", None)
@@ -871,6 +891,7 @@ def entry_for(
         custom_drm_materials=exported_custom_drm,
         keys=merged_keys,
         tracks=rows,
+        track_rows=structured_tracks,
         summary=summary,
         chapters=list(playback.chapters),
         attachments=list(playback.attachments),
@@ -898,9 +919,9 @@ def _bounded_json(document: dict[str, Any], *, pretty: bool) -> str:
 
 
 def dumps(document: Document) -> str:
-    """Source manifests only, bounded before an atomic file replacement."""
+    """Write shared ``mediaexport`` v1 with lossless ``x-unidl``, bounded before replacement."""
     try:
-        raw = document.as_document()
+        raw = document.as_mediaexport()
         try:
             return _bounded_json(raw, pretty=True)
         except ExportError:
@@ -916,6 +937,77 @@ def dumps(document: Document) -> str:
         raise ExportError("Export contains unsupported JSON data; no export file was written or replaced.") from exc
 
 
+def _is_native_mediaexport(raw: dict[str, Any]) -> bool:
+    if _text(raw.get("kind")) != MEDIAEXPORT_KIND:
+        return False
+    gen = raw.get("generator")
+    if not isinstance(gen, dict) or not _text(gen.get("app")).strip().casefold().startswith("unidl"):
+        return False
+    titles = raw.get("titles")
+    if not isinstance(titles, list) or not titles:
+        return False
+    return all(
+        isinstance(item, dict)
+        and isinstance(item.get("x-unidl"), dict)
+        and type(item["x-unidl"].get("version")) is int
+        for item in titles
+    )
+
+
+def _load_native_mediaexport(raw: dict[str, Any]) -> Document:
+    version = raw.get("version")
+    if type(version) is not int or version < 1 or version > MEDIAEXPORT_VERSION:
+        raise ExportError(
+            f"mediaexport version {version!r} is not supported by this build ({MEDIAEXPORT_VERSION})"
+        )
+    svc = raw.get("service")
+    if not isinstance(svc, dict) or not _text(svc.get("tag")).strip():
+        raise ExportError("does not say which service it came from")
+    titles = raw.get("titles")
+    if not isinstance(titles, list) or not titles:
+        raise ExportError("has no titles in it")
+
+    first_ext = titles[0]["x-unidl"]
+    service_tag = _text(svc.get("tag")).strip()
+    service = _text(first_ext.get("service")).strip() or service_tag.lower()
+    service_name = _text(first_ext.get("service_name")).strip() or _text(svc.get("name")).strip() or service
+    gen = raw.get("generator") if isinstance(raw.get("generator"), dict) else {}
+    app = _text(first_ext.get("app")).strip()
+    if not app and gen.get("app"):
+        app = f"{gen['app']} {gen['version']}".strip() if gen.get("version") else _text(gen["app"])
+
+    entries: list[Entry] = []
+    for title_doc in titles:
+        ext = title_doc["x-unidl"]
+        native_version = ext.get("version")
+        if type(native_version) is not int or native_version not in {1, 2, VERSION}:
+            raise ExportError(
+                f"made by a different version of the format ({native_version!r}, this build reads {VERSION})"
+            )
+        entry = _entry_from(ext)
+        raw_rows = title_doc.get("tracks")
+        if isinstance(raw_rows, list):
+            entry.track_rows = [dict(row) for row in raw_rows if isinstance(row, dict)]
+        if native_version == VERSION and entry.json_manifest is not None:
+            try:
+                source_manifest(entry.json_manifest)
+                if BUNDLE_MARKER in entry.json_manifest:
+                    validate_bundle(entry.json_manifest)
+            except ManifestSourceError as exc:
+                raise ExportError(str(exc)) from exc
+        entries.append(entry)
+
+    return Document(
+        service=service,
+        service_name=service_name,
+        service_tag=service_tag,
+        created=_text(raw.get("created")),
+        app=app,
+        entries=entries,
+        source_format=KIND,
+    )
+
+
 def loads(text: str) -> Document:
     """Read a document, or say exactly why it cannot be read."""
     try:
@@ -924,11 +1016,14 @@ def loads(text: str) -> Document:
         raise ExportError(f"not valid JSON ({exc})") from exc
     if not isinstance(raw, dict):
         raise ExportError("not an export: the file does not describe one")
-    if _text(raw.get("kind")) != KIND:
+    kind = _text(raw.get("kind"))
+    if kind == MEDIAEXPORT_KIND and _is_native_mediaexport(raw):
+        return _load_native_mediaexport(raw)
+    if kind != KIND:
         # Keep foreign schemas outside this module. A converter returns the same
         # neutral Document model consumed by the TUI and native downloader, while
         # source_format prevents an installed service from being entered.
-        from .third_party_exports import load as load_third_party
+        from .mediaexport import load as load_third_party
 
         return load_third_party(raw)
     version = raw.get("version")
@@ -1163,6 +1258,8 @@ def file_name(document: Document, when: datetime | None = None, *, batch: bool =
 __all__ = [
     "KIND",
     "LEFT",
+    "MEDIAEXPORT_KIND",
+    "MEDIAEXPORT_VERSION",
     "TAKEN",
     "VERSION",
     "Document",

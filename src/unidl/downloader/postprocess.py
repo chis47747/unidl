@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 import zlib
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -2807,7 +2808,12 @@ def _ensure_matching_keys(keys: list[RawKey], expected_kids: Iterable[str | None
     if any(key.kid is None for key in keys):
         return
     provided = _normalized_kids(key.kid for key in keys)
-    if expected.intersection(provided):
+    provided_with_aliases = set(provided)
+    for kid in provided:
+        alias = uuid.UUID(hex=kid).bytes_le.hex()
+        if alias != kid:
+            provided_with_aliases.add(alias)
+    if expected.intersection(provided_with_aliases):
         return
     expected_text = ", ".join(sorted(expected))
     provided_text = ", ".join(sorted(provided)) if provided else "none"

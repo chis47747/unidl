@@ -6,6 +6,7 @@ import shutil
 import struct
 import tempfile
 import threading
+import uuid
 from bisect import bisect_right
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -2003,6 +2004,10 @@ def _fragment_key_map(keys: Iterable[object], expected_kids: Iterable[str | None
             key_map[kid] = key_bytes
         elif raw_fallback_key is None:
             raw_fallback_key = key_bytes
+    for kid, key_bytes in list(key_map.items()):
+        alias = uuid.UUID(hex=kid).bytes_le.hex()
+        if alias != kid:
+            key_map.setdefault(alias, key_bytes)
     return key_map, raw_fallback_key
 
 

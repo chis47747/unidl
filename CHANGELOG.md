@@ -1,5 +1,26 @@
 # Changelog
 
+## [3.0.5] - 2026-12-28
+
+### Track selection and subtitles
+
+- Added a **Dubbing subtitles** track setting so you can keep all dubtitles, keep only languages matching your picked audio, or drop dubtitles altogether without breaking downloads.
+- Updated subtitle filtering and labels to recognize `dub` and `commentary` tracks cleanly, support `-dub` exclusions in **Subtitle types**, ignore CDN path noise such as `dub001`, and omit duplicate kind tags from track names.
+
+### Exports and interoperability
+
+- Switched UniDL exports to the shared `mediaexport` v1 JSON format with per-track KIDs and structured track rows alongside the lossless `x-unidl` block, while consolidating export readers and writers into `mediaexport.py`.
+
+### DRM, vaults, and decryption
+
+- Handled both standard and byte-swapped PlayReady KID forms across vault lookups, init-data matching, and fMP4 fragment decryption so cached keys match cleanly without extra license requests.
+- Checked active key vaults before service-managed FairPlay and custom-remote license calls (after verifying master HLS playlists aren't legacy sample-AES), merged cached keys with fresh license keys, and saved acquired keys automatically.
+
+### Networking and services
+
+- Fell back from `rnet` to system-DNS transport whenever `rnet`'s DNS resolver fails before connecting, remembering the workaround per proxy route.
+- Scoped ORF TV-login Bearer auth strictly to ORF account/userinfo endpoints so regular catalog calls stay on Basic auth without triggering false 401 refresh loops.
+
 ## [3.0.4] - 2026-12-27
 
 ### Scheduled downloads and Radar
