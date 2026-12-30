@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.0.6] - 2026-12-30
+
+### Networking
+
+- Added RFC 8305 Happy Eyeballs racing when opening HTTP connections so multi-record CDNs fail over cleanly between IPv6 and IPv4 instead of burning a full connect timeout on each unreachable address.
+- Checked active cancellation state while racing parallel sockets and used `poll` on POSIX alongside `select` on Windows so dead routes don't hold up cancels.
+
+### Remote CDM and services
+
+- Added `typed_keys` and `key_types` filtering for remote CDMs (using `get_keys/ALL` with fallback to `get_keys`), allowing services that need non-`CONTENT` key types to ask for them explicitly while still skipping `SIGNING` keys by default.
+- Exposed `cdm_parse_key_types` in Remote Service sessions and returned `typed_keys` when requested across local and remote Widevine and PlayReady handlers.
+
 ## [3.0.5] - 2026-12-28
 
 ### Track selection and subtitles

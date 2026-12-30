@@ -796,6 +796,7 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
             "http_client_cert": True,
             "request_gzip": True,
             "cdm_op": True,
+            "cdm_parse_key_types": True,
             "drm_op": True,
             "cleanup_op": True,
             "ws_op": _ws_library_available() or self._ws_factory is not None,
@@ -1155,12 +1156,25 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
             handle = self._cdm_handles.get(ref)
             if handle is None:
                 raise UrspProtocolError("Unknown CDM session_ref", code="cdm_session_not_found")
+            raw_types = effect.get("key_types")
+            allowed_types = (
+                {str(t).strip().upper() for t in raw_types if str(t).strip()}
+                if isinstance(raw_types, (list, tuple)) and raw_types
+                else None
+            )
+            allow_all = bool(allowed_types and "ALL" in allowed_types)
             if handle.remote_cdm is not None:
                 if handle.system == "playready":
                     handle.remote_cdm.parse_license(str(effect.get("license_soap") or ""))
                 else:
                     lic = base64.b64decode(str(effect.get("license_b64") or ""))
                     handle.remote_cdm.parse_license(lic)
+                if allowed_types:
+                    typed = handle.remote_cdm.typed_keys(key_types=allowed_types)
+                    return {
+                        "keys": [f"{item['kid']}:{item['key']}" for item in typed],
+                        "typed_keys": typed,
+                    }
                 return {"keys": list(handle.remote_cdm.keys())}
 
             assert handle.local_cdm is not None
@@ -1172,15 +1186,33 @@ class RemoteServiceSessionClient(ProviderTransport, WebSocketTransport, LocalPro
                     f"{k.key_id.hex}:{k.key.hex()}"
                     for k in handle.local_cdm.get_keys(handle.session_id)
                 ]
+                if allowed_types:
+                    typed = [
+                        {"kid": k.key_id.hex, "key": k.key.hex(), "type": "CONTENT"}
+                        for k in handle.local_cdm.get_keys(handle.session_id)
+                    ]
+                    return {"keys": keys, "typed_keys": typed}
+                return {"keys": keys}
             else:
                 lic = base64.b64decode(str(effect.get("license_b64") or ""))
                 handle.local_cdm.parse_license(handle.session_id, lic)
+                raw_keys = list(handle.local_cdm.get_keys(handle.session_id))
+                if allowed_types:
+                    typed = []
+                    for k in raw_keys:
+                        ktype = str(getattr(k, "type", "CONTENT")).upper()
+                        if allow_all or ktype in allowed_types:
+                            typed.append({"kid": k.kid.hex, "key": k.key.hex(), "type": ktype})
+                    return {
+                        "keys": [f"{item['kid']}:{item['key']}" for item in typed],
+                        "typed_keys": typed,
+                    }
                 keys = [
                     f"{k.kid.hex}:{k.key.hex()}"
-                    for k in handle.local_cdm.get_keys(handle.session_id)
+                    for k in raw_keys
                     if str(getattr(k, "type", "CONTENT")).upper() == "CONTENT"
                 ]
-            return {"keys": keys}
+                return {"keys": keys}
 
         raise UrspSandboxError(f"Unsupported cdm_op '{op}'")
 

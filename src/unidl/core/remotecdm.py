@@ -134,6 +134,61 @@ def parse_service_map(value: Any) -> tuple[tuple[str, str], ...]:
     return tuple(pairs.items())
 
 
+def parse_typed_keys_payload(
+    raw_keys: Any, *, key_types: Iterable[str] | None = None
+) -> list[dict[str, str]]:
+    """Parse key payloads preserving optional Widevine/PlayReady key ``type`` labels."""
+    allowed = (
+        {str(t).strip().upper() for t in key_types if str(t).strip()}
+        if key_types is not None
+        else None
+    )
+    allow_all = bool(allowed and "ALL" in allowed)
+    found: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(kid_raw: Any, key_raw: Any, ktype_raw: Any = "") -> None:
+        kid = _HEX.sub("", str(kid_raw or "")).lower()
+        key = _HEX.sub("", str(key_raw or "")).lower()
+        ktype = str(ktype_raw or "").strip().upper() or "CONTENT"
+        if allowed is not None and not allow_all and ktype not in allowed:
+            return
+        if len(kid) == 32 and len(key) == 32 and key != "0" * 32:
+            ident = (kid, key, ktype)
+            if ident not in seen:
+                seen.add(ident)
+                found.append({"kid": kid, "key": key, "type": ktype})
+
+    if isinstance(raw_keys, dict):
+        for kid_raw, key_raw in raw_keys.items():
+            add(kid_raw, key_raw)
+        return found
+
+    entries: Iterable[Any]
+    if isinstance(raw_keys, str):
+        entries = raw_keys.splitlines()
+    elif isinstance(raw_keys, (list, tuple, set)):
+        entries = raw_keys
+    else:
+        return found
+
+    for entry in entries:
+        if isinstance(entry, dict):
+            ktype_raw = entry.get("type") or entry.get("key_type") or ""
+            if allowed is None and str(ktype_raw).upper() == "SIGNING":
+                continue
+            add(entry.get("kid") or entry.get("key_id"), entry.get("key"), ktype_raw)
+            continue
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        text = re.sub(r"^(?:--key|-k)\s+", "", text, flags=re.IGNORECASE).strip()
+        if ":" in text:
+            kid_raw, _, key_raw = text.partition(":")
+            add(kid_raw, key_raw)
+    return found
+
+
 def parse_keys_payload(raw_keys: Any) -> list[str]:
     """Parse ``--key kid:key`` text, ``kid:key`` lines, dict lists, or KID maps."""
     found: list[str] = []
@@ -710,6 +765,19 @@ class RemoteCdm:
             raise CdmError(
                 f"remote CDM {self.config.name}: the license was accepted but "
                 "no content keys came back"
+            )
+        return found
+
+    def typed_keys(self, *, key_types: Iterable[str] | None = None) -> list[dict[str, str]]:
+        """Return parsed keys preserving ``type`` metadata (supports non-CONTENT key types)."""
+        if self.config.is_keyxtractor:
+            return parse_typed_keys_payload(self._kx_keys, key_types=key_types)
+        data = self._first(("get_keys/ALL", "get_keys"), {"session_id": self.open()}, "keys")
+        found = parse_typed_keys_payload(data.get("keys"), key_types=key_types)
+        if not found:
+            raise CdmError(
+                f"remote CDM {self.config.name}: the license was accepted but "
+                "no matching keys came back"
             )
         return found
 

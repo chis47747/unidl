@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import os
+import select
 import socket
 import ssl
+import sys
 import threading
 import time
 import warnings
@@ -22,6 +25,23 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.serialization import pkcs7
 from requests.adapters import HTTPAdapter, TimeoutSauce
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util import connection as _urllib3_connection
+
+_ORIG_URLLIB3_CREATE_CONNECTION = _urllib3_connection.create_connection
+_HAPPY_EYEBALLS_STAGGER = 0.25
+_HAPPY_EYEBALLS_MAX_INFLIGHT = 6
+_CONNECT_IN_PROGRESS_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EINPROGRESS", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "EAGAIN", None),
+        10035,  # WSAEWOULDBLOCK (Windows)
+        10036,  # WSAEINPROGRESS (Windows)
+    )
+    if code is not None
+)
 
 _active: ContextVar[tuple[NetworkCancellation, ...]] = ContextVar("unidl_network_cancellation", default=())
 _cleanup_deadline: ContextVar[float | None] = ContextVar("unidl_cleanup_deadline", default=None)
@@ -208,6 +228,203 @@ class SocketLease:
         self.close()
 
 
+def _interleave_addrinfos(
+    infos: Sequence[tuple[Any, ...]],
+) -> list[tuple[Any, ...]]:
+    """Interleave IPv6 and IPv4 candidates per RFC 8305, preserving OS family preference."""
+    if len(infos) <= 1:
+        return list(infos)
+    first_family = infos[0][0]
+    primary: list[tuple[Any, ...]] = []
+    secondary: list[tuple[Any, ...]] = []
+    for info in infos:
+        if info[0] == first_family:
+            primary.append(info)
+        else:
+            secondary.append(info)
+    if not secondary:
+        return primary
+    ordered: list[tuple[Any, ...]] = []
+    for idx in range(max(len(primary), len(secondary))):
+        if idx < len(primary):
+            ordered.append(primary[idx])
+        if idx < len(secondary):
+            ordered.append(secondary[idx])
+    return ordered
+
+
+def _wait_connect_ready(pending: list[socket.socket], wait_seconds: float) -> list[socket.socket]:
+    """Wait until any non-blocking connecting socket succeeds or fails (Windows + POSIX safe)."""
+    if not pending:
+        return []
+    timeout = max(0.0, float(wait_seconds))
+    if sys.platform != "win32" and hasattr(select, "poll"):
+        poller = select.poll()
+        by_fd: dict[int, socket.socket] = {}
+        mask = select.POLLOUT | select.POLLERR | select.POLLHUP
+        for sock in pending:
+            fd = sock.fileno()
+            if fd < 0:
+                continue
+            by_fd[fd] = sock
+            poller.register(fd, mask)
+        if not by_fd:
+            return []
+        events = poller.poll(int(timeout * 1000))
+        return [by_fd[fd] for fd, _ev in events if fd in by_fd]
+    _, writable, exceptional = select.select([], pending, pending, timeout)
+    ready: list[socket.socket] = []
+    seen: set[int] = set()
+    for sock in (*writable, *exceptional):
+        sid = id(sock)
+        if sid not in seen:
+            seen.add(sid)
+            ready.append(sock)
+    return ready
+
+
+def _happy_eyeballs_create_connection(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+    socket_options: Sequence[tuple[int, int, int]] | None = None,
+    *,
+    stagger: float = _HAPPY_EYEBALLS_STAGGER,
+) -> socket.socket:
+    """Connect using RFC 8305 Happy Eyeballs with a bounded total connect timeout.
+
+    Prevents broken IPv6 routes on multi-AAAA CDNs (e.g. CloudFront's 8 AAAA + 4 A
+    records) from multiplying the per-address connect timeout across every dead IP.
+    """
+    host, port = address
+    if host.startswith("["):
+        host = host.strip("[]")
+    family = _urllib3_connection.allowed_gai_family()
+    infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+    if not infos:
+        raise socket.gaierror("getaddrinfo returns an empty list")
+
+    # Fast path for single-IP hosts (localhost, literal IPs, single-A records).
+    if len(infos) == 1:
+        return _ORIG_URLLIB3_CREATE_CONNECTION(
+            address,
+            timeout=timeout,
+            source_address=source_address,
+            socket_options=socket_options,
+        )
+
+    ordered = _interleave_addrinfos(infos)
+    has_numeric_timeout = isinstance(timeout, (int, float))
+    total_timeout = float(timeout) if has_numeric_timeout else None
+    if total_timeout is not None and total_timeout <= 0:
+        raise TimeoutError("timed out")
+    deadline = (time.monotonic() + total_timeout) if total_timeout is not None else None
+    stagger_s = max(0.01, float(stagger))
+
+    pending: list[socket.socket] = []
+    next_idx = 0
+    next_launch = 0.0
+    last_err: OSError | None = None
+
+    def _finish_winner(winner: socket.socket) -> socket.socket:
+        if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+            winner.settimeout(socket.getdefaulttimeout())
+        else:
+            winner.settimeout(timeout)
+        return winner
+
+    def _start_next() -> socket.socket | None:
+        nonlocal next_idx, next_launch, last_err
+        while next_idx < len(ordered) and len(pending) < _HAPPY_EYEBALLS_MAX_INFLIGHT:
+            af, socktype, proto, _canon, sa = ordered[next_idx]
+            next_idx += 1
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                _urllib3_connection._set_socket_options(sock, socket_options)
+                if source_address:
+                    sock.bind(source_address)
+                sock.setblocking(False)
+                err = sock.connect_ex(sa)
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                continue
+            if err == 0:
+                return _finish_winner(sock)
+            if err in _CONNECT_IN_PROGRESS_ERRNOS:
+                pending.append(sock)
+                next_launch = time.monotonic() + stagger_s
+                return None
+            last_err = OSError(err, os.strerror(err))
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return None
+
+    try:
+        while True:
+            network_checkpoint()
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError("timed out")
+
+            if (not pending or now >= next_launch) and next_idx < len(ordered):
+                winner = _start_next()
+                if winner is not None:
+                    return winner
+
+            if not pending:
+                if next_idx >= len(ordered):
+                    if last_err is not None:
+                        raise last_err
+                    raise OSError("Failed to establish a new connection")
+                continue
+
+            now = time.monotonic()
+            wait_s = 0.05
+            if deadline is not None:
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise TimeoutError("timed out")
+                wait_s = min(wait_s, remaining)
+            if next_idx < len(ordered) and len(pending) < _HAPPY_EYEBALLS_MAX_INFLIGHT:
+                stagger_rem = next_launch - now
+                if stagger_rem > 0:
+                    wait_s = min(wait_s, stagger_rem)
+                else:
+                    wait_s = 0.0
+
+            ready = _wait_connect_ready(pending, wait_s)
+            for sock in ready:
+                if sock in pending:
+                    pending.remove(sock)
+                try:
+                    so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError as exc:
+                    so_err = exc.errno or errno.ECONNRESET
+                if so_err == 0:
+                    return _finish_winner(sock)
+                last_err = OSError(so_err, os.strerror(so_err))
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                # Immediate failover on error without waiting for the stagger delay.
+                next_launch = 0.0
+    finally:
+        for sock in pending:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class _ConnectionMixin:
     """Lease a urllib3 connection through headers and streamed response body."""
 
@@ -225,7 +442,30 @@ class _ConnectionMixin:
 
     def _new_conn(self):
         network_checkpoint()
-        sock = super()._new_conn()
+        if _urllib3_connection.create_connection is not _ORIG_URLLIB3_CREATE_CONNECTION:
+            sock = super()._new_conn()
+        else:
+            try:
+                sock = _happy_eyeballs_create_connection(
+                    (self._dns_host, self.port),
+                    self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except NetworkStopped:
+                raise
+            except socket.gaierror as e:
+                raise NameResolutionError(self.host, self, e) from e
+            except TimeoutError as e:
+                raise ConnectTimeoutError(
+                    self,
+                    f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+                ) from e
+            except OSError as e:
+                raise NewConnectionError(
+                    self, f"Failed to establish a new connection: {e}"
+                ) from e
+            sys.audit("http.client.connect", self, self.host, self.port)
         try:
             self._watch(sock, duplicate=True)
         except BaseException:
