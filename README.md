@@ -192,4 +192,4 @@ Never commit credentials, cookies, tokens, CDM devices, vault keys, TMDB API key
 
 UniDL is released under the [MIT License](LICENSE). Third-party components listed in [`docs/downloader/legal/THIRD_PARTY_NOTICES`](docs/downloader/legal/THIRD_PARTY_NOTICES) remain governed by their respective licenses.
 
-Copyright © 2026 Chris20
+Copyright © 2026-2027 Chris20

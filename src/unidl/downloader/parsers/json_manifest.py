@@ -194,7 +194,13 @@ def _parse_source_record(uri, record, headers, probe_direct, fetch_child_playlis
     details = fetch_child_playlists and record.get("details", True)
     if kind == "reference":
         reference = join_uri(uri, record["url"])
-        if "export_entry" in record:
+        if "content_periods" in record:
+            resource = load_text(reference, headers=current_headers)
+            streams = parse_dash(
+                record.get("base_url") or resource.uri, resource.text or "",
+                content_periods=record["content_periods"],
+            )
+        elif "export_entry" in record:
             # Legacy exports are read from their existing file, not copied into
             # a newly generated segment snapshot.
             raw = json.loads(load_text(reference, headers=current_headers).text or "")
@@ -1593,6 +1599,8 @@ def _video_range(item: dict[str, Any], codec: str | None) -> str | None:
     ).lower()
     has_dv = any(token in text for token in ("dolby", "dovi", "dvhe", "dvh1"))
     inferred = _infer_video_range_from_text(text)
+    if explicit and explicit.startswith("DV+"):
+        return explicit
     if has_dv:
         if explicit and explicit not in {"SDR", "DV"}:
             return f"DV+{explicit}"

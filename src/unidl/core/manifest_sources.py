@@ -258,6 +258,11 @@ def validate_bundle(document: Mapping[str, Any]) -> None:
         kind = record["type"]
         if kind == "reference" and (not isinstance(record.get("url"), str) or not record["url"].strip()):
             raise ManifestSourceError("A manifest reference needs a source URL/path.")
+        if "content_periods" in record:
+            periods = record["content_periods"]
+            if (kind != "reference" or not isinstance(periods, list) or not periods
+                    or not all(isinstance(p, str) and p.strip() for p in periods)):
+                raise ManifestSourceError("Invalid DASH content periods.")
         if kind == "json" and not isinstance(record.get("document"), dict):
             raise ManifestSourceError("A JSON manifest source needs its original document.")
         if kind in {"hls", "dash", "ism"} and (not isinstance(record.get("text"), str) or not record["text"].strip()):

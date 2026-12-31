@@ -2674,6 +2674,8 @@ class SessionController:
         search that would need the account this file exists to avoid is an invitation
         to a failure.
         """
+        for _, reason in getattr(document, "refused", ()):
+            ctx.log(f"Skipped: {reason}")
         ctx.log(
             f"importing {len(document.entries)} title(s) from an export"
             f"{f' made by {document.app}' if document.app else ''}"

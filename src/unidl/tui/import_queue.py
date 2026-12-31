@@ -487,7 +487,12 @@ class ImportQueueController(SessionController):
     def _replay(self, ctx, document):
         del document
         ctx.log(tr("import.queue.running", count=len(self.items)))
+        reported = set()
         for slot, item in enumerate(self.items):
+            if item.source not in reported:
+                reported.add(item.source)
+                for _, reason in getattr(item.document, "refused", ()):
+                    ctx.log(f"Skipped: {reason}")
             if self.aborted or self.leaving or self.batch_cancelled:
                 return
             # Download preparation, naming and probing must not mutate the

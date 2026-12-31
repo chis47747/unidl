@@ -1,5 +1,26 @@
 # Changelog
 
+## [3.0.7] - 2027-01-01
+
+### Networking and sign-in
+
+- Added a bounded background DNS timeout with cancellation checks inside Happy Eyeballs connects so slow OS resolvers can't hold up cancels, and evicted stalled sockets when the in-flight pool fills so remaining IPs still get tried.
+- Queued completed PKCE browser sign-in results until the auth modal returns to the top of the screen, and updated the remaining modal copy buttons from `copy_to_clipboard` to `app.copy_text`.
+
+### Exports, imports, and video metadata
+
+- Kept each imported manifest paired with its own CDN headers and DASH `content_periods` (preserving timeline offsets and falling back cleanly if period IDs change) instead of collapsing everything under primary headers.
+- Tightened native `mediaexport` v1 checks to one service and `unidl` generator per file, skipped unsupported `crit`-gated entries without failing the rest of an import batch, and required real video or audio track URLs on inline exports.
+- Fixed HLG base signaling on `DV+HLG` streams (`db4h` / `arib-std-b67`), kept FFmpeg MP4 and QuickTime caption copy flags strictly on output arguments, and preserved Dolby Vision `dvcC`/`dvvC` boxes after concatenation or repackaging.
+
+### Scheduling and track selection
+
+- Restricted single-season `E01`/`SxxE01` completion matching so multi-season schedules don't skip episodes by mistake, kept in-flight run time or repeat edits made in the UI, added `--strict` exit checks for `unidl schedule run`, and stopped default `-dub` filters from failing downloads when every subtitle is a dubtitle.
+
+### Interface
+
+- Updated the home banner, README, and license copyright notices to `2026-2027`.
+
 ## [3.0.6] - 2026-12-30
 
 ### Networking

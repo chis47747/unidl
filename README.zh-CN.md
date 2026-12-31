@@ -192,4 +192,4 @@ python -m compileall -q src
 
 UniDL 基于 [MIT License](LICENSE) 开源发布。[`docs/downloader/legal/THIRD_PARTY_NOTICES`](docs/downloader/legal/THIRD_PARTY_NOTICES) 中列出的第三方组件仍遵循各自原有许可协议。
 
-Copyright © 2026 Chris20
+Copyright © 2026-2027 Chris20

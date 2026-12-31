@@ -309,41 +309,61 @@ class StreamInfo:
         return data
 
 
-def _subtitle_kind_label(stream: StreamInfo) -> str:
-    """Display normalized subtitle classes without discarding provider metadata."""
-    extra = stream.extra if isinstance(stream.extra, dict) else {}
+def subtitle_flags(stream: StreamInfo) -> set[str]:
+    """Shared classification for display, selection, muxing and export. Never inspect URLs."""
+    extra = getattr(stream, "extra", None) or {}
+    raw = extra.get("raw") if isinstance(extra.get("raw"), dict) else {}
+
+    def flag(key: str) -> bool | None:
+        value = extra.get(key, raw.get(key))
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip().casefold() in {"true", "yes", "1", "on", "y"}
+        return bool(value)
+
+    role = str(getattr(stream, "role", "") or "").strip().casefold()
     text = " ".join(
-        str(item or "")
-        for item in (stream.id, stream.group_id, stream.name, stream.role, extra.get("characteristics"))
+        str(item) for item in (
+            getattr(stream, "id", ""), getattr(stream, "group_id", ""), getattr(stream, "name", ""),
+            role, extra.get("characteristics"),
+        ) if item and "://" not in str(item)
     ).casefold().replace("-", " ").replace("_", " ")
-    compact = "".join(text.split())
-    declared_kind = str(extra.get("subtitle_kind") or "").strip().casefold()
-    labels: list[str] = []
-    if extra.get("forced") or extra.get("forced_track") or declared_kind == "forced" or "forced" in compact:
-        labels.append("Forced")
-    if (
-        extra.get("sdh")
-        or extra.get("cc")
-        or extra.get("closed_captions")
-        or declared_kind in {"sdh", "cc"}
-        or (
-            extra.get("sdh") is not False
-            and (
-                any(marker in compact for marker in ("sdh", "closedcaption", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
-                or "accessibility" in text
-            )
-        )
-    ):
-        labels.append("SDH")
-    if (
-        extra.get("dub")
-        or extra.get("dubtitle")
-        or declared_kind in {"dub", "dubbing", "dubtitle", "dubtitles", "dubbed"}
-        or re.search(r"\b(?:dubtitle|dubtitles|dubbing|dubbed)\b|\(\s*dub\s*\)|\[\s*dub\s*\]", text)
-    ):
-        labels.append("Dubbing")
-    if extra.get("commentary") or declared_kind == "commentary" or "commentary" in compact:
-        labels.append("Commentary")
-    if "audiodescription" in compact or "descriptive" in compact or declared_kind == "audio_description":
-        labels.append("Audio Description")
-    return " + ".join(labels) if labels else "Normal"
+    compact = re.sub(r"[^a-z0-9]+", "", text)
+    kind = str(extra.get("subtitle_kind") or "").strip().casefold().replace("-", "_")
+    flags = set()
+    if flag("forced") or flag("forced_track") or kind == "forced" or "forced" in compact:
+        flags.add("forced")
+    if flag("cc") or flag("closed_captions") or kind == "cc" or "closedcaption" in compact:
+        flags.add("cc")
+    if flag("sdh") or kind == "sdh" or (flag("sdh") is not False and (
+        any(marker in compact for marker in ("sdh", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
+        or "accessibility" in text
+    )):
+        flags.add("sdh")
+    if (flag("dub") or flag("dubtitle") or role == "dub"
+            or kind in {"dub", "dubbing", "dubtitle", "dubtitles", "dubbed"}
+            or re.search(r"\b(?:dubtitle|dubtitles|dubbing|dubbed)\b|\(\s*dub\s*\)|\[\s*dub\s*\]", text)):
+        flags.add("dub")
+    if flag("commentary") or kind == "commentary" or "commentary" in compact:
+        flags.add("commentary")
+    if "audiodescription" in compact or "descriptive" in compact or kind == "audio_description":
+        flags.add("audio_description")
+    return flags
+
+
+def subtitle_kinds(stream: StreamInfo) -> set[str]:
+    kinds = subtitle_flags(stream)
+    if "cc" in kinds:
+        kinds.remove("cc")
+        kinds.add("sdh")
+    return kinds or {"normal"}
+
+
+def _subtitle_kind_label(stream: StreamInfo) -> str:
+    kinds = subtitle_kinds(stream)
+    labels = (
+        ("forced", "Forced"), ("sdh", "SDH"), ("dub", "Dubbing"),
+        ("commentary", "Commentary"), ("audio_description", "Audio Description"),
+    )
+    return " + ".join(label for key, label in labels if key in kinds) or "Normal"

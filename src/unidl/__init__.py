@@ -2,7 +2,7 @@
 
 from .core.binaries import configure_binary_path
 
-__version__ = "3.0.6"
+__version__ = "3.0.7"
 
 # Keep system installations first while making project-local tools available to
 # every existing subprocess lookup and to child processes spawned by the

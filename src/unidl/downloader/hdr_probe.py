@@ -15,6 +15,7 @@ from typing import Any
 
 from ..core.network import NetworkStopped, network_checkpoint, network_get
 from .embedding import current_download_runtime, managed_run
+from .mp4box import mp4_copy_options
 from .utils import WINDOWS_INTERMEDIATE_PATH_LIMIT, bounded_path
 
 
@@ -187,6 +188,8 @@ def _upgrade_video_range(current: str, *, has_hdr10plus: bool, has_dv_rpu: bool)
     norm = str(current or "").strip().upper().replace(" ", "")
     has_dv = has_dv_rpu or ("DV" in norm or "DOVI" in norm or "DOLBYVISION" in norm)
     has_h10p = has_hdr10plus or ("HDR10+" in norm or "HDR10PLUS" in norm or "HDR10P" in norm)
+    if has_dv and "HLG" in norm:
+        return "DV+HLG"
     if has_dv and has_h10p:
         return "DV+HDR10+"
     if has_h10p:
@@ -436,7 +439,7 @@ def build_vui_bsf_args(codec_name: str, video_range: str) -> list[str]:
         bsf = "h264_metadata"
     else:
         return []
-    if vrange == "HLG":
+    if "HLG" in vrange:
         # BT.2020 primaries (9), ARIB STD-B67 HLG transfer (18), BT.2020 NCL matrix (9)
         return ["-bsf:v", f"{bsf}=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9"]
     if any(tok in vrange for tok in ("HDR10", "DV", "DOVI", "PQ")) or vrange == "HDR":
@@ -445,9 +448,19 @@ def build_vui_bsf_args(codec_name: str, video_range: str) -> list[str]:
     return []
 
 
+def _effective_vui_range(probe_stream: dict[str, Any], expected_range: str) -> str:
+    vrange = str(expected_range or "").strip().upper().replace(" ", "")
+    if any(str(row.get("dv_bl_signal_compatibility_id")) == "4"
+           for row in probe_stream.get("side_data_list") or [] if isinstance(row, dict)):
+        return "DV+HLG"
+    if vrange in {"DV", "DOVI", "DOLBYVISION"} and probe_stream.get("color_transfer") == "arib-std-b67":
+        return "DV+HLG"
+    return vrange
+
+
 def needs_vui_normalization(probe_stream: dict[str, Any], expected_range: str) -> bool:
     """Return True if ffprobe video stream VUI color tags are missing or contradict ``expected_range``."""
-    vrange = str(expected_range or "").strip().upper().replace(" ", "")
+    vrange = _effective_vui_range(probe_stream, expected_range)
     if not vrange or vrange in {"SDR", "UNKNOWN"}:
         return False
     primaries = str(probe_stream.get("color_primaries") or "").strip().lower()
@@ -456,7 +469,7 @@ def needs_vui_normalization(probe_stream: dict[str, Any], expected_range: str) -
     missing_values = {"", "unknown", "unspecified", "reserved"}
     if primaries in missing_values or transfer in missing_values or matrix in missing_values:
         return True
-    if vrange == "HLG":
+    if "HLG" in vrange:
         return primaries != "bt2020" or transfer != "arib-std-b67" or not matrix.startswith("bt2020")
     if any(tok in vrange for tok in ("HDR10", "DV", "DOVI", "PQ")) or vrange == "HDR":
         return primaries != "bt2020" or transfer != "smpte2084" or not matrix.startswith("bt2020")
@@ -497,6 +510,7 @@ def normalize_track_vui(track: Any, *, tools: dict[str, str] | None = None) -> A
         stream_meta = json.loads(probe.stdout)["streams"][0]
     except (ValueError, KeyError, IndexError):
         return track
+    vrange = _effective_vui_range(stream_meta, vrange)
     if not needs_vui_normalization(stream_meta, vrange):
         return track
     codec_name = str(stream_meta.get("codec_name") or getattr(stream, "codecs", "") or "")
@@ -524,6 +538,7 @@ def normalize_track_vui(track: Any, *, tools: dict[str, str] | None = None) -> A
             "-c",
             "copy",
             *bsf_args,
+            *mp4_copy_options(out),
             str(out),
         ],
         capture_output=True,
@@ -548,7 +563,7 @@ def normalize_tracks_vui(tracks: list[Any], *, enabled: bool) -> list[Any]:
     return [normalize_track_vui(item) for item in tracks]
 
 
-_HLS_CODECS_RE = re.compile(r'CODECS="([^"]+)"')
+_HLS_CODECS_RE = re.compile(r'(?<![-\w])CODECS="([^"]+)"')
 _HLS_SUPP_CODECS_RE = re.compile(r'SUPPLEMENTAL-CODECS="([^"]+)"')
 _HLS_VIDEO_RANGE_RE = re.compile(r"VIDEO-RANGE=([A-Z0-9_-]+)")
 
@@ -588,7 +603,8 @@ def restore_hls_dv_signaling(manifest_text: str) -> str:
                 ("dvh1." in line or "dvhe." in line)
                 and not _HLS_VIDEO_RANGE_RE.search(line)
             ):
-                line = f"{line},VIDEO-RANGE=PQ"
+                transfer = "HLG" if supp_match and "/db4h" in supp_match.group(1).lower() else "PQ"
+                line = f"{line},VIDEO-RANGE={transfer}"
         out_lines.append(line)
     trailing = "\n" if manifest_text.endswith("\n") else ""
     return "\n".join(out_lines) + trailing

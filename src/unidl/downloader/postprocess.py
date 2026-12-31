@@ -27,7 +27,14 @@ from .cenc_fragment import (
 from .crypto_backend import use_rust_decrypter
 from .embedding import DownloadRuntime, current_download_runtime, managed_popen, managed_run
 from .mp4_metadata import box_ranges, normalize_empty_c608_samples
-from .mp4box import join_stereo_sections, require_mp4box, stereo_configurations, validate_stereo
+from .mp4box import (
+    join_stereo_sections,
+    mp4_copy_options,
+    preserve_section_dovi,
+    require_mp4box,
+    stereo_configurations,
+    validate_stereo,
+)
 from .mux_diagnostics import mux_step, mux_tool_step
 from .subtitles import SubtitleConversionError, convert_subtitle_file
 from .utils import (
@@ -1239,6 +1246,7 @@ def mux_files(
                 args.extend(["-tag:v", "vvc1"])
             if vvc_mp4:
                 args.extend(["-avoid_negative_ts", "make_zero"])
+            args.extend(mp4_copy_options(output))
             args.append(str(output))
         else:
             raise ValueError(f"Unsupported muxer: {muxer}")
@@ -1951,6 +1959,7 @@ def _trim_mux_input(input_path: Path, output_path: Path, trim_start_ms: int) -> 
             "copy",
             "-avoid_negative_ts",
             "make_zero",
+            *mp4_copy_options(output_path),
             str(output_path),
         ],
         "mux input trimming",
@@ -1969,8 +1978,14 @@ def repackage_ffmpeg(input_path: str | Path, output_path: str | Path | None = No
         input_path.with_name(f"{input_path.stem}.repack{input_path.suffix}"),
         max_length=WINDOWS_INTERMEDIATE_PATH_LIMIT,
     )
-    maps = ["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-f", "mov"] if preserve_subtitles else []
-    _run_external([executable, "-hide_banner", "-y", "-i", str(input_path), "-c", "copy", *maps, str(output)], "repackaging")
+    maps = ["-map", "0:v?", "-map", "0:a?", "-map", "0:s?"] if preserve_subtitles else []
+    options = mp4_copy_options(output, subtitle_source=input_path if preserve_subtitles else None)
+    _run_external(
+        [executable, "-hide_banner", "-y", "-i", str(input_path), "-c", "copy", *maps, *options, str(output)],
+        "repackaging",
+    )
+    if preserve_subtitles and "mov" in options and input_path != output:
+        preserve_section_dovi([input_path], output)
     return output
 
 
@@ -2031,13 +2046,14 @@ def concat_media_files(
                 "0",
                 "-i",
                 str(list_path),
-                *(["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-f", "mov"] if preserve_subtitles else []),
+                *(["-map", "0:v?", "-map", "0:a?", "-map", "0:s?"] if preserve_subtitles else []),
                 *(["-f", "mp4"] if not preserve_subtitles and output.suffix.lower() == ".m4a" else []),
                 *(["-map", "0:a:0"] if audio_period_durations is not None else []),
                 "-c",
                 "copy",
                 "-avoid_negative_ts",
                 "make_zero",
+                *mp4_copy_options(output, subtitle_source=Path(inputs[0]) if preserve_subtitles and inputs else None),
                 str(temporary),
             ],
             "section concat",
@@ -2045,6 +2061,8 @@ def concat_media_files(
         )
         if not temporary.stat().st_size:
             raise RuntimeError("section concat produced an empty output")
+        if audio_period_durations is None:
+            preserve_section_dovi([Path(item) for item in inputs], temporary)
         temporary.replace(output)
     finally:
         if audio_work is not None:

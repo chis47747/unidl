@@ -231,7 +231,7 @@ def _schedule(config, args) -> int:
             return 0
         for job in jobs:
             due = scheduler.format_local_time(job.next_attempt_at or job.run_at)
-            state = job.status if job.enabled else "paused"
+            state = job.display_status
             extra = f" [{job.episode_expr}]" if job.episode_expr else ""
             print(f"{job.id:<10} {state:<16} {due:<18} {job.service_id:<14} {job.name}{extra}")
         return 0
@@ -245,14 +245,19 @@ def _schedule(config, args) -> int:
     remote_manager = RemoteServiceManager(config)
 
     if action == "run":
-        results = scheduler.run_due_jobs(
-            config=config,
-            job_id=getattr(args, "job_id", None),
-            dry_run=bool(getattr(args, "dry_run", False)),
-            service_registry=registry,
-            remote_manager=remote_manager,
-            on_log=lambda line: print(line),
-        )
+        try:
+            results = scheduler.run_due_jobs(
+                config=config,
+                strict=True,
+                job_id=getattr(args, "job_id", None),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                service_registry=registry,
+                remote_manager=remote_manager,
+                on_log=lambda line: print(line),
+            )
+        except scheduler.ScheduleError as exc:
+            print(exc, file=sys.stderr)
+            return 1
         if not results:
             print("No due scheduled jobs.")
             return 0

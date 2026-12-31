@@ -384,6 +384,12 @@ class ScheduledJob:
     def needs_attention(self) -> bool:
         return self.status in {"needs_auth", "needs_review", "failed"}
 
+    @property
+    def display_status(self) -> str:
+        if self.enabled or self.status in {"running", "done", "failed", "needs_auth", "needs_review"}:
+            return self.status
+        return "paused"
+
     def is_due(self, now: datetime | None = None) -> bool:
         if not self.is_active_pending():
             return False
@@ -1165,33 +1171,38 @@ def _expected_episode_keys(expr: str) -> list[str] | None:
 _EPISODE_KEY_RE = re.compile(r"^(?:S(\d+))?E(\d+)$")
 
 
+def _pending_episode_keys(
+    keys: Sequence[str], completed: Sequence[str], expected: Sequence[str] | None = None,
+) -> set[str]:
+    """Only bridge legacy E01 and SxxE01 ledgers in a single-season scope."""
+    done = set(completed)
+    pending = set(keys) - done
+    if not pending or not done:
+        return pending
+    scope = set(keys).union(expected or ())
+    ledger_seasons = {
+        match[1] for key in done if (match := _EPISODE_KEY_RE.fullmatch(key)) and match[1] is not None
+    }
+    seasons = ledger_seasons | {
+        match[1] for key in scope if (match := _EPISODE_KEY_RE.fullmatch(key)) and match[1] is not None
+    }
+    # A qualified ledger may still resolve E01 if it covers a single season
+    # and its exact SxxE01 is not itself another requested row.
+    unused = done - scope
+    if len(ledger_seasons) == 1:
+        prefix = "S" + next(iter(ledger_seasons))
+        pending -= {key for key in pending if key.startswith("E") and prefix + key in unused}
+    if len(seasons) == 1:
+        prefix = "S" + next(iter(seasons))
+        pending -= {
+            key for key in pending if key.startswith(prefix) and _EPISODE_KEY_RE.fullmatch(key)
+            and key.removeprefix(prefix) in unused
+        }
+    return pending
+
+
 def _episode_key_satisfied(expected_key: str, completed: set[str]) -> bool:
-    if expected_key in completed:
-        return True
-    match = _EPISODE_KEY_RE.match(expected_key)
-    if not match:
-        return False
-    exp_season, exp_ep = match.group(1), match.group(2)
-    suffix = f"E{exp_ep}"
-    seasons_in_completed: set[str] = set()
-    for item in completed:
-        m = _EPISODE_KEY_RE.match(item)
-        if m and m.group(1) is not None:
-            seasons_in_completed.add(m.group(1))
-    if exp_season is None:
-        # Only bridge seasonless E01 -> SxxE01 when completed tracks at most one season;
-        # otherwise a multi-season ledger could misattribute S01E02 to S02's E02.
-        if len(seasons_in_completed) > 1:
-            return False
-        return any(
-            (m := _EPISODE_KEY_RE.match(item)) is not None and m.group(1) is not None and m.group(2) == exp_ep
-            for item in completed
-        )
-    # Symmetric bridge: SxxE01 matches a previously recorded seasonless E01 only when
-    # completed does not already belong to a different season.
-    if suffix in completed:
-        return not (seasons_in_completed - {exp_season})
-    return False
+    return not _pending_episode_keys([expected_key], list(completed))
 
 
 def _missing_expected_episodes(
@@ -1200,8 +1211,8 @@ def _missing_expected_episodes(
 ) -> list[str]:
     if not expected:
         return []
-    done_set = set(completed)
-    return [key for key in expected if not _episode_key_satisfied(key, done_set)]
+    pending = _pending_episode_keys(expected, completed)
+    return [key for key in expected if key in pending]
 
 
 def _is_season_picker(ask: Pick, enabled: Sequence[Choice]) -> bool:
@@ -1420,13 +1431,10 @@ class ScheduledFlowPresenter:
                 entries = self._read_entries(enabled)
                 wanted_rows = sorted(selection.rows(entries))
                 if wanted_rows:
-                    done_set = set(self.job.completed_episodes)
                     if self.skip_delivered:
-                        wanted_rows = [
-                            row
-                            for row in wanted_rows
-                            if not _episode_key_satisfied(_episode_ledger_key(entries[row - 1], enabled[row - 1]), done_set)
-                        ]
+                        keys = [_episode_ledger_key(entries[i - 1], enabled[i - 1]) for i in wanted_rows]
+                        pending = _pending_episode_keys(keys, self.job.completed_episodes, self.expected_episode_keys)
+                        wanted_rows = [i for i, key in zip(wanted_rows, keys, strict=True) if key in pending]
                         if not wanted_rows:
                             missing = _missing_expected_episodes(
                                 self.expected_episode_keys, self.job.completed_episodes
@@ -1451,10 +1459,10 @@ class ScheduledFlowPresenter:
         if self.job.selection_mode == "new_episodes":
             entries = self._read_entries(enabled)
             if any(e.marked for e in entries):
-                done_set = set(self.job.completed_episodes)
-                for entry, choice in zip(entries, enabled, strict=True):
-                    key = _episode_ledger_key(entry, choice)
-                    if not _episode_key_satisfied(key, done_set):
+                keys = [_episode_ledger_key(entry, choice) for entry, choice in zip(entries, enabled, strict=True)]
+                pending = _pending_episode_keys(keys, self.job.completed_episodes, self.expected_episode_keys)
+                for key, choice in zip(keys, enabled, strict=True):
+                    if key in pending:
                         self.selected_episode_keys.append(key)
                         return choice.value
                 raise ScheduleNotReleased("No new episodes available yet.")
@@ -1495,12 +1503,9 @@ class ScheduledFlowPresenter:
             candidate_indices = list(range(len(enabled)))
 
         if self.skip_delivered:
-            done_set = set(self.job.completed_episodes)
-            fresh: list[int] = []
-            for idx in candidate_indices:
-                key = _episode_ledger_key(entries[idx], enabled[idx])
-                if not _episode_key_satisfied(key, done_set):
-                    fresh.append(idx)
+            keys = [_episode_ledger_key(entries[idx], enabled[idx]) for idx in candidate_indices]
+            pending = _pending_episode_keys(keys, self.job.completed_episodes, self.expected_episode_keys)
+            fresh = [idx for idx, key in zip(candidate_indices, keys, strict=True) if key in pending]
             if not fresh:
                 if self.job.selection_mode == "new_episodes":
                     raise ScheduleNotReleased("No new episodes available yet.")
@@ -1996,6 +2001,7 @@ def execute_scheduled_job(
     stale = False
     initial_enabled = bool(job.enabled)
     initial_run_at = str(job.run_at or "")
+    initial_repeat = job.repeat
     status = "done"
     summary = ""
 
@@ -2125,11 +2131,9 @@ def execute_scheduled_job(
         # Some services emit directly or ignore the picker. A retry must not
         # deliver the already completed portion of the batch a second time.
         if presenter.skip_delivered and job.completed_episodes:
-            done = set(job.completed_episodes)
-            playbacks = [
-                pb for pb in playbacks
-                if not _episode_key_satisfied(_delivered_episode_key(pb, presenter), done)
-            ]
+            keys = [_delivered_episode_key(pb, presenter) for pb in playbacks]
+            pending = _pending_episode_keys(keys, job.completed_episodes, presenter.expected_episode_keys)
+            playbacks = [pb for pb, key in zip(playbacks, keys, strict=True) if key in pending]
 
         def _check_problems() -> None:
             if not sink.problems:
@@ -2278,13 +2282,22 @@ def execute_scheduled_job(
             if ep and ep not in target.completed_episodes:
                 target.completed_episodes.append(ep)
         paused_by_user = (not target.enabled) and (initial_enabled or target.status == "paused")
+        # A schedule edited in flight owns the next attempt. The old run still
+        # contributes delivery checkpoints and its actual outcome to history.
+        if status != "paused" and (target.run_at != initial_run_at or target.repeat != initial_repeat):
+            target.attempts = 0
+            target.window_started_at = target.last_error = ""
+            target.enabled = not paused_by_user
+            target.status = "paused" if paused_by_user else "scheduled"
+            target.next_attempt_at = "" if paused_by_user else target.run_at
+            return
         if status == "done":
             target.last_error = ""
             target.window_started_at = ""
-            if paused_by_user or target.run_at != initial_run_at:
+            if paused_by_user:
                 target.attempts = 0
-                target.status = "paused" if paused_by_user else "scheduled"
-                target.next_attempt_at = "" if paused_by_user else target.run_at
+                target.status = "paused"
+                target.next_attempt_at = ""
             elif target.repeat == "once":
                 target.attempts += 1
                 target.status = "done"
@@ -2426,6 +2439,7 @@ def run_due_jobs(
     config: Config,
     job_id: str | None = None,
     dry_run: bool = False,
+    strict: bool = False,
     service_registry=default_registry,
     remote_services: Sequence[type[Service]] | None = None,
     remote_manager: Any = None,
@@ -2439,6 +2453,8 @@ def run_due_jobs(
 
     with try_runner_lock(config.paths.home) as acquired:
         if not acquired:
+            if strict:
+                raise ScheduleError("Scheduler lock held by another running UniDL process.")
             if on_log:
                 on_log("Scheduler lock held by another running UniDL process; skipping tick.")
             return []
@@ -2449,6 +2465,10 @@ def run_due_jobs(
             jobs = [target] if target is not None else []
         else:
             jobs = store.due_jobs(now=now)
+        if strict and store.last_error:
+            raise ScheduleError(store.last_error)
+        if strict and job_id and not jobs:
+            raise ScheduleError(f"Unknown scheduled job: {job_id}")
         if store.last_error and on_log:
             on_log(store.last_error)
         active_remote_mgr = remote_manager

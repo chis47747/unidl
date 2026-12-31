@@ -52,6 +52,7 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
         self._authorize_url = ""
         self._busy = False
         self._completed = False
+        self._pending_exchange: OAuthExchangeResult | None = None
 
     def compose(self) -> ComposeResult:
         if self._action == "bind":
@@ -171,7 +172,7 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
             srv.close()
 
     def _set_status(self, message: str) -> None:
-        if self.is_mounted:
+        if self.is_attached:
             self.query_one("#remote-unidl-auth-status", Static).update(
                 f"[$accent]●[/] {visual_markup(message)}"
             )
@@ -197,7 +198,7 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
             return
         self._stop_loopback()
         self._retry_required = True
-        if self._completed or not self.is_mounted or self.app.screen is not self:
+        if self._completed or not self.is_mounted:
             return
         if result is None:
             self._set_error(
@@ -251,6 +252,14 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
         self._stop_loopback()
         if self.is_mounted and self.app.screen is self:
             self.dismiss(exchanged)
+        elif self.is_mounted:
+            self._pending_exchange = exchanged
+
+    def on_screen_resume(self) -> None:
+        result = self._pending_exchange
+        if result is not None and self.app.screen is self:
+            self._pending_exchange = None
+            self.dismiss(result)
 
     def on_input_submitted(self, _event: Input.Submitted) -> None:
         self._submit_manual_code()
@@ -288,7 +297,7 @@ class BrowserAuthModal(ModalScreen[OAuthExchangeResult | None]):
             if self._authorize_url:
                 self.app.open_url(self._authorize_url)
         elif btn == "remote-unidl-auth-copy":
-            if self._authorize_url and self.app.copy_to_clipboard(self._authorize_url):
+            if self._authorize_url and self.app.copy_text(self._authorize_url):
                 self.notify(
                     tr("remote_unidl.acct.link_copied", default="Authorization link copied."),
                     timeout=3,
@@ -441,7 +450,7 @@ class NewCloudKeyRevealModal(ModalScreen[bool]):
         event.stop()
         btn = event.button.id or ""
         if btn == "remote-unidl-reveal-copy":
-            if self.app.copy_to_clipboard(self._api_key):
+            if self.app.copy_text(self._api_key):
                 self.notify(tr("remote_unidl.acct.key_copied", default="API key copied."), timeout=3)
         elif btn == "remote-unidl-reveal-activate":
             self.dismiss(True)
@@ -701,7 +710,7 @@ class EnableMfaModal(ModalScreen[str | None]):
         if btn == "remote-unidl-mfa-save":
             self.action_save()
         elif btn == "remote-unidl-mfa-copy":
-            if self.app.copy_to_clipboard(self._secret):
+            if self.app.copy_text(self._secret):
                 self.notify(tr("remote_unidl.acct.secret_copied", default="2FA secret copied."), timeout=3)
         else:
             self.action_cancel()

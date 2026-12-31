@@ -429,6 +429,9 @@ def _normalize_range(value: Any) -> str:
         "hdr10plus": "hdr10p",
         "hdrvivid": "vivid",
         "vivid": "vivid",
+        "dv+hdr10+": "dv",
+        "dv+hdr10": "dv",
+        "dv+hlg": "dv",
         "dv": "dv",
         "dovi": "dv",
         "dolbyvision": "dv",
@@ -474,34 +477,10 @@ def _canonical_media_type(value: Any) -> str:
 
 
 def _subtitle_flags(stream: Any) -> tuple[bool, bool, bool]:
-    extra = stream.extra if isinstance(getattr(stream, "extra", None), dict) else {}
-    raw = extra.get("raw") if isinstance(extra.get("raw"), dict) else {}
-    kind = str(extra.get("subtitle_kind") or "").strip().lower()
-    role_blob = " ".join(
-        str(item or "")
-        for item in (getattr(stream, "role", None), getattr(stream, "name", None), extra.get("characteristics"))
-    ).lower()
-    sdh = bool(
-        extra.get("sdh")
-        or raw.get("sdh")
-        or kind == "sdh"
-        or (extra.get("sdh") is not False and ("sdh" in role_blob or "hearing impaired" in role_blob))
-    )
-    cc = bool(
-        extra.get("cc")
-        or extra.get("closed_captions")
-        or raw.get("cc")
-        or kind == "cc"
-        or "closed caption" in role_blob
-    )
-    forced = bool(
-        extra.get("forced")
-        or extra.get("forced_track")
-        or raw.get("forced")
-        or kind == "forced"
-        or "forced" in role_blob
-    )
-    return sdh, forced, cc
+    from ..downloader.models import subtitle_flags
+
+    flags = subtitle_flags(stream)
+    return "sdh" in flags, "forced" in flags, "cc" in flags
 
 
 def _audio_descriptive(stream: Any) -> bool:
@@ -633,7 +612,7 @@ def track_rows_from_streams(
             channels = str(getattr(stream, "channels", "") or raw.get("channels") or "").strip()
             if channels:
                 row["channels"] = channels
-            if extra.get("audio_atmos") or raw.get("audio_atmos") or raw.get("atmos"):
+            if _flag(extra.get("audio_atmos")) or _flag(raw.get("audio_atmos")) or _flag(raw.get("atmos")):
                 row["atmos"] = True
             if _audio_descriptive(stream):
                 row["descriptive"] = True
@@ -804,17 +783,17 @@ def _rows_from_json_document(
                 channels = str(tr.get("channels") or "").strip()
                 if channels:
                     row["channels"] = channels
-                if tr.get("audio_atmos") or tr.get("atmos"):
+                if _flag(tr.get("audio_atmos")) or _flag(tr.get("atmos")):
                     row["atmos"] = True
-                if tr.get("descriptive") or tr.get("audio_description"):
+                if _flag(tr.get("descriptive")) or _flag(tr.get("audio_description")):
                     row["descriptive"] = True
             elif media_type == "subtitle":
                 kind_label = str(tr.get("subtitle_kind") or tr.get("kind") or "").lower()
-                if tr.get("sdh") or kind_label == "sdh":
+                if _flag(tr.get("sdh")) or kind_label == "sdh":
                     row["sdh"] = True
-                if tr.get("forced") or tr.get("forced_track") or kind_label == "forced":
+                if _flag(tr.get("forced")) or _flag(tr.get("forced_track")) or kind_label == "forced":
                     row["forced"] = True
-                if tr.get("cc") or tr.get("closed_captions") or kind_label == "cc":
+                if _flag(tr.get("cc")) or _flag(tr.get("closed_captions")) or kind_label == "cc":
                     row["cc"] = True
 
             if kids:
@@ -887,7 +866,7 @@ def _collect_bundle_sources(
     document: Mapping[str, Any],
     default_headers: Mapping[str, Any],
     *,
-    references: list[tuple[str, dict[str, str], str]],
+    references: list[tuple[str, dict[str, str], str, list[str] | None]],
     subtitle_sources: list[Mapping[str, Any]],
     depth: int = 0,
 ) -> None:
@@ -906,7 +885,7 @@ def _collect_bundle_sources(
         if rec_type == "reference":
             url = _http_url(record.get("url"))
             if url:
-                references.append((url, _cdn_headers(rec_headers), ""))
+                references.append((url, _cdn_headers(rec_headers), "", record.get("content_periods")))
         elif rec_type == "json" and isinstance(record.get("document"), Mapping):
             _collect_bundle_sources(
                 record["document"],
@@ -919,7 +898,7 @@ def _collect_bundle_sources(
 
 def _extract_manifests(entry: Any) -> tuple[list[dict[str, Any]], list[Mapping[str, Any]]]:
     """Extract shareable ``mediaexport`` manifest objects and sidecar subtitle sources."""
-    raw_refs: list[tuple[str, dict[str, str], str]] = []
+    raw_refs: list[tuple[str, dict[str, str], str, list[str] | None]] = []
     subtitle_sources: list[Mapping[str, Any]] = []
     entry_cdn = _cdn_headers(getattr(entry, "headers", None))
 
@@ -928,11 +907,11 @@ def _extract_manifests(entry: Any) -> tuple[list[dict[str, Any]], list[Mapping[s
     if primary_url:
         shareable = _http_url(primary_url) or base_url
         if shareable:
-            raw_refs.append((shareable, entry_cdn, ""))
+            raw_refs.append((shareable, entry_cdn, "", None))
         for alt in getattr(entry, "alternate_manifest_urls", ()) or ():
             alt_url = _http_url(alt)
             if alt_url:
-                raw_refs.append((alt_url, entry_cdn, ""))
+                raw_refs.append((alt_url, entry_cdn, "", None))
     elif isinstance(getattr(entry, "json_manifest", None), Mapping):
         jm = entry.json_manifest
         if BUNDLE_MARKER in jm:
@@ -944,15 +923,18 @@ def _extract_manifests(entry: Any) -> tuple[list[dict[str, Any]], list[Mapping[s
             )
 
     manifests: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    for url, headers, hint in raw_refs:
-        if url in seen_urls:
+    seen_refs = set()
+    for url, headers, hint, periods in raw_refs:
+        identity = (url, tuple(sorted(headers.items())), tuple(periods or ()))
+        if identity in seen_refs:
             continue
-        seen_urls.add(url)
+        seen_refs.add(identity)
         item: dict[str, Any] = {"url": url}
         mtype = _guess_manifest_type(url, hint)
         if mtype:
             item["type"] = mtype
+        if periods:
+            item.update(type="dash", content_periods=list(periods))
         item["role"] = "primary" if not manifests else "extra"
         if headers:
             item["headers"] = dict(headers)
@@ -1199,6 +1181,8 @@ def build_mediaexport_document(document: Any, *, native_version: int) -> dict[st
     for index, entry in enumerate(getattr(document, "entries", ()) or (), start=1):
         # Validate and construct the lossless UniDL entry payload first so
         # source_manifest() enforces all UniDL export invariants before writing.
+        if getattr(entry, "import_sources", None):
+            entry = entry._bundled_import()
         native_entry_doc = entry.as_document()
         x_unidl: dict[str, Any] = {
             "version": native_version,
@@ -1286,7 +1270,9 @@ def build_mediaexport_document(document: Any, *, native_version: int) -> dict[st
             title_doc["chapters"] = chapters
         if final_tracks:
             title_doc["tracks"] = final_tracks
-        if not manifests and not any(row.get("url") for row in final_tracks):
+        if not manifests and not any(
+            row.get("url") and row.get("type") in {"video", "audio"} for row in final_tracks
+        ):
             # Inline-only manifest (for example, UniDL media-manifest export mode
             # without remote URLs). Mark with ``crit`` so mediaexport/Unshackle
             # skips it cleanly instead of failing the file, while UniDL restores
@@ -1304,7 +1290,7 @@ def build_mediaexport_document(document: Any, *, native_version: int) -> dict[st
         "generator": _parse_generator(app),
         "created": created,
         "service": service_obj,
-        "titles": titles_out,
+        "titles": titles_out + [row for row, _ in getattr(document, "refused", ())],
     }
 
 
@@ -1372,6 +1358,38 @@ def _looks_like_mediaexport(raw: Mapping[str, Any]) -> bool:
     return raw.get("kind") == "mediaexport"
 
 
+def supported_titles(titles, *, native: bool):
+    """Validate the entire inventory, then isolate unsupported capabilities by title."""
+    from .exports import ExportError
+
+    seen = set()
+    accepted, refused = [], []
+    known = {"inline-manifests"} if native else set()
+    for position, title in enumerate(titles, 1):
+        if not isinstance(title, dict):
+            raise ExportError(f"mediaexport title {position} is not an object")
+        title_id = str(title.get("id") or f"title-{position}").strip()
+        if title_id in seen:
+            raise ExportError(f"mediaexport contains duplicate title id {title_id!r}")
+        seen.add(title_id)
+        if "crit" in title:
+            critical = title["crit"]
+            if (not isinstance(critical, list) or not critical or any(
+                not isinstance(token, str) or not token.strip() or token in {"id", "kind", "crit"}
+                for token in critical
+            ) or len(set(critical)) != len(critical)):
+                raise ExportError(f"mediaexport title {title_id!r} has invalid crit")
+            unsupported = [token for token in critical if token not in known]
+            if unsupported:
+                reason = f"mediaexport title {title_id!r} requires unsupported field {unsupported[0]!r}"
+                refused.append((title, reason))
+                continue
+        accepted.append(title)
+    if not accepted:
+        raise ExportError(refused[0][1] if refused else "mediaexport has no titles in it")
+    return accepted, refused
+
+
 def _load_mediaexport(raw: Mapping[str, Any]):
     """Read the shared mediaexport v1 shape into the inert UniDL model.
 
@@ -1393,20 +1411,14 @@ def _load_mediaexport(raw: Mapping[str, Any]):
     if not isinstance(titles, list) or not titles:
         raise ExportError("mediaexport has no titles in it")
 
-    entries = []
-    seen_ids: set[str] = set()
-    for position, title in enumerate(titles, start=1):
-        if not isinstance(title, Mapping):
-            raise ExportError(f"mediaexport title {position} is not an object")
-        entry = _mediaexport_entry(title, position=position)
-        if entry.title is not None and entry.title.id in seen_ids:
-            raise ExportError(f"mediaexport contains duplicate title id {entry.title.id!r}")
-        seen_ids.add(entry.title.id if entry.title is not None else entry.save_name)
-        entries.append(entry)
+    titles, refused = supported_titles(titles, native=False)
+    entries = [_mediaexport_entry(title, position=index) for index, title in enumerate(titles, 1)]
+    generator = raw.get("generator")
     return Document(
         service=str(service.get("tag")).strip(),
         service_name=str(service.get("name") or service.get("tag")).strip(),
-        app=str((raw.get("generator") or {}).get("app") or "mediaexport"),
+        app=str(generator.get("app") or "mediaexport") if isinstance(generator, Mapping) else "mediaexport",
+        refused=refused,
         created=str(raw.get("created") or ""),
         entries=entries,
         source_format=MEDIAEXPORT,
@@ -1417,20 +1429,6 @@ def _mediaexport_entry(title: Mapping[str, Any], *, position: int):
     from .exports import Entry, ExportError
 
     title_id = str(title.get("id") or f"title-{position}").strip()
-    critical = title.get("crit")
-    if critical is not None:
-        if not isinstance(critical, list) or not critical or any(not isinstance(item, str) or not item for item in critical):
-            raise ExportError(f"mediaexport title {title_id!r} has invalid crit")
-        if len(set(critical)) != len(critical):
-            raise ExportError(f"mediaexport title {title_id!r} repeats a crit field")
-        # UniDL currently implements only the settled base fields. A critical
-        # extension is a hard refusal; never fall back to a normal manifest and
-        # risk silently downloading the wrong source.
-        unsupported = list(critical)
-        if unsupported:
-            raise ExportError(
-                f"mediaexport title {title_id!r} requires unsupported field {unsupported[0]!r}"
-            )
     kind = str(title.get("kind") or "movie").strip().casefold()
     if kind not in {"movie", "episode", "song", "clip"}:
         kind = "movie"
@@ -1479,6 +1477,10 @@ def _mediaexport_entry(title: Mapping[str, Any], *, position: int):
         (m for m in manifests if str(m.get("role") or "").casefold() == "primary"),
         next((m for m in manifests if str(m.get("role") or "").casefold() != "extra"), None),
     )
+    if primary is None and manifests:
+        primary = manifests[0]
+    if primary is not None:
+        manifests = [primary, *(item for item in manifests if item is not primary)]
     manifest_urls = [str(m["url"]).strip() for m in manifests]
     if primary is not None:
         primary_url = str(primary["url"]).strip()
@@ -1500,12 +1502,22 @@ def _mediaexport_entry(title: Mapping[str, Any], *, position: int):
     if not primary_url and json_manifest is None:
         raise ExportError(f"mediaexport title {title_id!r} has no downloadable manifest or track URL")
 
-    # A side-loaded row needs the JSON variant alongside the primary manifest.
-    # Let Engine merge the inert JSON source with every authorized manifest;
-    # ordinary manifest-only exports keep their fast primary path.
+    # Keep Entry's URL inventory available for the picker. At playback bind
+    # each manifest to its own headers, never to the primary CDN's context.
     json_plus_manifests = bool(json_manifest and primary_url)
     effective_primary_url = "" if json_plus_manifests else primary_url
     effective_alternates = tuple(manifest_urls) if json_plus_manifests else alternates
+    records = []
+    for manifest, url in zip(manifests, manifest_urls, strict=True):
+        record = {"type": "reference", "url": url, "headers": _mediaexport_headers(manifest)}
+        if "content_periods" in manifest:
+            periods = manifest["content_periods"]
+            if (_manifest_type(manifest.get("type"), url) != "DASH" or not isinstance(periods, list)
+                    or not periods or not all(isinstance(p, str) and p.strip() for p in periods)):
+                raise ExportError(f"mediaexport title {title_id!r} has invalid DASH content_periods")
+            record["content_periods"] = list(periods)
+        records.append(record)
+    bundle = json_plus_manifests or len(records) > 1 or any("content_periods" in item for item in records)
 
     key_pairs = _mediaexport_keys(title.get("keys"), title_id=title_id)
     drm_system, pssh, wrm_header, protected = _mediaexport_drm(title.get("drm"), title_id=title_id)
@@ -1531,7 +1543,8 @@ def _mediaexport_entry(title: Mapping[str, Any], *, position: int):
         ),
         manifest_url=effective_primary_url,
         alternate_manifest_urls=effective_alternates,
-        merge_manifests=len(manifest_urls) > 1,
+        merge_manifests=json_plus_manifests or len(manifest_urls) > 1,
+        import_sources=tuple(records) if bundle else (),
         json_manifest=json_manifest,
         headers=_mediaexport_headers(primary),
         note=" · ".join(note_parts),
@@ -1545,15 +1558,7 @@ def _mediaexport_entry(title: Mapping[str, Any], *, position: int):
 
 
 def _mediaexport_headers(manifest: Mapping[str, Any] | None) -> dict[str, str]:
-    raw = manifest.get("headers") if manifest else {}
-    if not isinstance(raw, Mapping):
-        return {}
-    forbidden = {"cookie", "authorization"}
-    return {
-        str(key): str(value)
-        for key, value in raw.items()
-        if value is not None and str(key).casefold() not in forbidden
-    }
+    return _cdn_headers(manifest.get("headers") if manifest else None)
 
 
 def _mediaexport_keys(value: Any, *, title_id: str) -> list[str]:
@@ -2478,6 +2483,8 @@ def _json_track(
         "codec": _optional_text(track.get("codec")),
         "bitrate": _optional_int(track.get("bitrate")),
     }
+    if headers := _cdn_headers(track.get("headers")):
+        result["headers"] = headers
     if manifest_type == "HLS":
         result["manifest_url"] = url
     else:
@@ -2538,15 +2545,16 @@ def _json_track(
     elif media_type == "audio":
         result.update(
             channels=_optional_text(track.get("channels")),
-            descriptive=bool(track.get("descriptive")),
+            descriptive=_flag(track.get("descriptive")),
+            audio_atmos=_flag(track.get("atmos")) or _flag(track.get("audio_atmos")),
             joc=_optional_int(track.get("joc")),
-            is_original=bool(track.get("is_original_lang")),
+            is_original=_flag(track.get("is_original_lang")),
         )
     else:
         result.update(
-            forced=bool(track.get("forced")),
-            sdh=bool(track.get("sdh")),
-            cc=bool(track.get("cc")),
+            forced=_flag(track.get("forced")),
+            sdh=_flag(track.get("sdh")),
+            cc=_flag(track.get("cc")),
         )
     return {key: value for key, value in result.items() if value not in (None, "")}
 

@@ -576,6 +576,8 @@ def _codecs_have_audio(codecs: str | None) -> bool:
 
 def _variant_video_range(attrs: dict[str, str], child_reference: str | None = None) -> str | None:
     explicit = _normalize_video_range(attrs.get("VIDEO-RANGE"))
+    if not explicit and "/db4h" in (attrs.get("SUPPLEMENTAL-CODECS") or "").lower():
+        explicit = "HLG"
     if _variant_has_hdr10plus(attrs, child_reference):
         explicit = "HDR10+"
     return combine_dolby_vision_range(attrs.get("CODECS"), explicit, attrs.get("SUPPLEMENTAL-CODECS"))

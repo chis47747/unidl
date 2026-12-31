@@ -1562,7 +1562,7 @@ class ScheduleManagerScreen(Screen[None]):
         status_key = (
             "running"
             if is_running
-            else (job.status if job.enabled or job.status in {"done", "failed", "needs_auth", "needs_review"} else "paused")
+            else job.display_status
         )
         glyph, role = _STATUS_BADGE.get(status_key, ("○", "muted"))
         status_word = _status_label(status_key)
@@ -1625,7 +1625,7 @@ class ScheduleManagerScreen(Screen[None]):
         status_key = (
             "running"
             if is_running
-            else (job.status if job.enabled or job.status in {"done", "failed", "needs_auth", "needs_review"} else "paused")
+            else job.display_status
         )
         glyph, role = _STATUS_BADGE.get(status_key, ("○", "muted"))
         mode_label = tr(f"schedule.input_mode.{job.input_mode}", default=job.input_mode)

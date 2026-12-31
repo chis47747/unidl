@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from .embedding import current_download_runtime
-from .mp4_metadata import _boxes, walk_boxes
+from .mp4_metadata import _boxes, video_signature_from_init, walk_boxes
 
 INSTALL_HINT = "Install GPAC/MP4Box and add MP4Box to PATH (macOS: brew install gpac)."
 _MAX_HEADER = 16 * 1024 * 1024
@@ -64,6 +64,74 @@ def _header(path: Path, kind=b"moov") -> bytes:
                 source.seek(position)
                 return source.read(size)
     return b""
+
+
+def mp4_copy_options(output: Path, *, subtitle_source: Path | None = None) -> list[str]:
+    """Output options only. movenc needs unofficial compliance for DV in MP4."""
+    if subtitle_source is not None:
+        # QuickTime closed captions cannot be copied to the MP4 muxer.
+        if any(kind in {b"c608", b"c708"} for _, _, kind, _ in walk_boxes(_header(subtitle_source))):
+            return ["-f", "mov"]
+    if output.suffix.lower() in {".mp4", ".m4v", ".m4s"}:
+        return ["-f", "mp4", "-strict", "unofficial"]
+    return []
+
+
+def _dv_entry(data: bytes):
+    signature = video_signature_from_init(data)
+    if not signature or signature[0] != "h265":
+        return None
+    for pos, size, kind, header in walk_boxes(data):
+        if kind in _HEVC:
+            config = next((
+                data[p:p + length]
+                for p, length, box, h in _boxes(data, pos + header + 78, pos + size)
+                if box in {b"dvvC", b"dvcC"} and length == h + 24
+            ), None)
+            return signature[:3], pos, size, config
+    return None
+
+
+def preserve_section_dovi(inputs: list[Path], output: Path) -> None:
+    """Concat inherits only the first section's side data. Repair the temporary
+    output from an actual matching sample entry, never by guessing a DV profile.
+    Only a trailing moov can grow without invalidating chunk offsets.
+    """
+    if output.suffix.lower() not in {".mp4", ".m4v", ".mov", ".m4s"}:
+        return
+    data = _header(output)
+    entry = _dv_entry(data)
+    if not entry:
+        return
+    signature, pos, size, existing = entry
+    configs = set()
+    for path in inputs:
+        section = _dv_entry(_header(path))
+        if section and section[3]:
+            if section[0] != signature:
+                raise RuntimeError("Incompatible Dolby Vision section dimensions.")
+            configs.add(section[3])
+    if not configs:
+        return
+    if len(configs) != 1:
+        raise RuntimeError("Conflicting Dolby Vision section configurations.")
+    if existing:
+        return
+    config = configs.pop()
+    parents = [(p, n, kind, h) for p, n, kind, h in walk_boxes(data) if p <= pos and pos + size <= p + n]
+    if [box[2] for box in parents[:-1]] != [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"]:
+        raise RuntimeError("Unexpected Dolby Vision sample entry layout.")
+    updated = bytearray(data)
+    for p, n, _, h in parents:
+        offset, width = (p, 4) if h == 8 else (p + 8, 8)
+        updated[offset:offset + width] = (n + len(config)).to_bytes(width, "big")
+    updated[pos + size:pos + size] = config
+    with output.open("r+b") as target:
+        target.seek(-len(data), os.SEEK_END)
+        if target.read(len(data)) != data:
+            raise RuntimeError("Cannot grow a non-terminal MP4 header for Dolby Vision.")
+        target.seek(-len(data), os.SEEK_END)
+        target.write(updated)
 
 
 def stereo_configurations(path: Path) -> set[tuple[bytes, ...]]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -13,7 +14,7 @@ from ..utils import ceil_div_duration, join_uri, parse_frame_rate, parse_iso8601
 from ..video_range import HDR_VIVID, combine_dolby_vision_range, has_hdr_vivid_signal, is_hdr_vivid
 
 
-def parse_dash(uri: str, text: str) -> list[StreamInfo]:
+def parse_dash(uri: str, text: str, *, content_periods: list[str] | None = None) -> list[StreamInfo]:
     text = text.lstrip("\ufeff \t\r\n")
     root = ET.fromstring(text)
     if _local(root.tag) != "MPD":
@@ -32,13 +33,25 @@ def parse_dash(uri: str, text: str) -> list[StreamInfo]:
 
     periods = _children(root, "Period") or [root]
     period_starts, period_durations = _period_timing(periods, mpd_duration, live=is_live)
+    # Resolve durations against the original timeline, before dropping any
+    # periods. IDs can change between the export and the next CDN response.
+    allowed = set(content_periods or ())
+    if allowed and not any(period.get("id") in allowed for period in periods):
+        warnings.warn("No DASH content_periods IDs matched; keeping the complete manifest.", stacklevel=2)
+        allowed.clear()
+    elapsed = 0.0
     for period_index, period in enumerate(periods):
+        if allowed and period.get("id") not in allowed:
+            continue
         period_id = period.attrib.get("id") or str(period_index)
         period_start = period_starts[period_index]
         period_duration = period_durations[period_index]
         period_base = _extend_base(mpd_base, period)
-        if should_skip_dash_period(period_id, period_base, is_live):
+        if not allowed and should_skip_dash_period(period_id, period_base, is_live):
             continue
+        if allowed and not is_live:
+            period_start = elapsed
+            elapsed += period_duration or 0.0
 
         for adaptation in _children(period, "AdaptationSet"):
             adaptation_base = _extend_base(period_base, adaptation)

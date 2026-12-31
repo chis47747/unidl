@@ -37,7 +37,7 @@ ART = [
 
 ART_WIDTH = max(len(line) for line in ART)
 
-COPYRIGHT = "Copyright © 2026 Chris20"
+COPYRIGHT = "Copyright © 2026-2027 Chris20"
 
 
 # ------------------------------------------------------- small: service names

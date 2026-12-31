@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .models import StreamInfo
+from .models import subtitle_kinds as _subtitle_kinds
 from .utils import pretty_codec
 from .video_range import has_hdr_vivid_signal, is_hdr_vivid
 
@@ -274,9 +275,19 @@ def _select_subtitle_detailed(
     expr = _parse_filter_expr(options.select_subtitle)
     candidates = _apply_common_expr(candidates, expr)
     candidates = _filter_language(candidates, options.subtitle_lang or expr.get("lang"))
-    candidates = _filter_subtitle_kind(candidates, options.subtitle_kind or expr.get("kind"))
+    kind_filter = options.subtitle_kind or expr.get("kind")
+    before_kind = candidates
+    candidates = _filter_subtitle_kind(candidates, kind_filter)
 
     dub_mode = _normalize_dub_subtitles_mode(options.dub_subtitles or expr.get("dub"))
+    # The default kind filter can already have discarded every dubtitle.
+    # Do not turn that intentional exclusion into a missing A/V package.
+    excluded_by_kind = not candidates and bool(before_kind) and all(
+        _is_dub_subtitle(item) for item in before_kind
+    ) and (dub_mode != "all" or any(
+        token.startswith(("-", "!")) and _normalize_subtitle_kind(token[1:]) == "dub"
+        for token in _tokens(kind_filter)
+    ))
     had_pre_dub = bool(candidates)
     if dub_mode != "all":
         audio_expr = _parse_filter_expr(options.select_audio)
@@ -293,7 +304,7 @@ def _select_subtitle_detailed(
             audio_selection_attempted=audio_selection_attempted,
             requested_audio_langs=requested_audio_langs,
         )
-    dub_excluded_all = had_pre_dub and not candidates and dub_mode != "all"
+    dub_excluded_all = excluded_by_kind or (had_pre_dub and not candidates and dub_mode != "all")
 
     type_priority = [_normalize_subtitle_kind(tok) for tok in _tokens(options.subtitle_type_priority)]
 
@@ -931,67 +942,8 @@ def _prefer_ordinary_audio(candidates: list[StreamInfo]) -> list[StreamInfo]:
     return ordinary or candidates
 
 
-_DUB_SUBTITLE_RE = re.compile(
-    r"\b(?:dubtitle|dubtitles|dubbing|dubbed)\b|\(\s*dub\s*\)|\[\s*dub\s*\]",
-    re.IGNORECASE,
-)
-
-
 def _is_dub_subtitle(stream: StreamInfo) -> bool:
-    extra = stream.extra if isinstance(stream.extra, dict) else {}
-    raw = extra.get("raw")
-    if _extra_bool(stream, "dub") or _extra_bool(stream, "dubtitle"):
-        return True
-    if isinstance(raw, dict) and (_flag_is_true(raw.get("dub")) or _flag_is_true(raw.get("dubtitle"))):
-        return True
-    declared_kind = _normalize_subtitle_kind(str(extra.get("subtitle_kind") or ""))
-    if declared_kind == "dub":
-        return True
-    # Inspect descriptive metadata only (never stream.url, which can contain
-    # CDN location codes like dub001 for Dublin).
-    meta_text = " ".join(
-        str(item or "")
-        for item in (stream.id, stream.name, stream.role, stream.group_id, extra.get("characteristics"))
-    ).replace("-", " ").replace("_", " ")
-    return bool(_DUB_SUBTITLE_RE.search(meta_text))
-
-
-def _subtitle_kinds(stream: StreamInfo) -> set[str]:
-    extra = stream.extra if isinstance(stream.extra, dict) else {}
-    text = _stream_blob(stream).replace("-", " ").replace("_", " ")
-    compact = re.sub(r"[^a-z0-9]+", "", text)
-    declared_kind = _normalize_subtitle_kind(str(extra.get("subtitle_kind") or ""))
-    kinds: set[str] = set()
-    if (
-        _extra_bool(stream, "forced")
-        or _extra_bool(stream, "forced_track")
-        or declared_kind == "forced"
-        or "forced" in compact
-    ):
-        kinds.add("forced")
-    if (
-        _extra_bool(stream, "sdh")
-        or _extra_bool(stream, "cc")
-        or _extra_bool(stream, "closed_captions")
-        or declared_kind in {"sdh", "cc"}
-        or (
-            extra.get("sdh") is not False
-            and (
-                any(marker in compact for marker in ("sdh", "closedcaption", "hearingimpaired", "describesmusicandsound", "transcribesspokendialog"))
-                or "accessibility" in str(extra.get("characteristics") or "").lower()
-            )
-        )
-    ):
-        kinds.add("sdh")
-    if _is_dub_subtitle(stream):
-        kinds.add("dub")
-    if _extra_bool(stream, "commentary") or declared_kind == "commentary" or "commentary" in compact:
-        kinds.add("commentary")
-    if "audiodescription" in compact or "descriptive" in compact or declared_kind == "audio_description":
-        kinds.add("audio_description")
-    if not kinds:
-        kinds.add("normal")
-    return kinds
+    return "dub" in _subtitle_kinds(stream)
 
 
 def _subtitle_sort_key(stream: StreamInfo, type_priority: list[str] | None = None):

@@ -283,6 +283,53 @@ def _wait_connect_ready(pending: list[socket.socket], wait_seconds: float) -> li
     return ready
 
 
+# getaddrinfo has no portable cancellation API. Limit abandoned resolver
+# calls even when the OS resolver hangs and the caller has moved on.
+_RESOLVER_SLOTS = threading.BoundedSemaphore(16)
+
+
+def _resolve_candidates(host: str, port: int, deadline: float | None):
+    family = _urllib3_connection.allowed_gai_family()
+
+    def interval() -> float:
+        network_checkpoint()
+        if deadline is None:
+            return 0.05
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("timed out resolving host")
+        return min(left, 0.05)
+
+    if deadline is None and not _active.get():
+        return socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+    result = []
+    errors = []
+    ready = threading.Event()
+
+    def resolve():
+        try:
+            result.extend(socket.getaddrinfo(host, port, family, socket.SOCK_STREAM))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            _RESOLVER_SLOTS.release()
+            ready.set()
+
+    while not _RESOLVER_SLOTS.acquire(timeout=interval()):
+        pass
+    try:
+        threading.Thread(target=resolve, name="unidl-resolver", daemon=True).start()
+    except BaseException:
+        _RESOLVER_SLOTS.release()
+        raise
+    while not ready.wait(interval()):
+        pass
+    interval()
+    if errors:
+        raise errors[0]
+    return result
+
+
 def _happy_eyeballs_create_connection(
     address: tuple[str, int],
     timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
@@ -299,26 +346,13 @@ def _happy_eyeballs_create_connection(
     host, port = address
     if host.startswith("["):
         host = host.strip("[]")
-    family = _urllib3_connection.allowed_gai_family()
-    infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+    if timeout is not None and not isinstance(timeout, (int, float)):
+        timeout = socket.getdefaulttimeout()
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    infos = _resolve_candidates(host, port, deadline)
     if not infos:
         raise socket.gaierror("getaddrinfo returns an empty list")
-
-    # Fast path for single-IP hosts (localhost, literal IPs, single-A records).
-    if len(infos) == 1:
-        return _ORIG_URLLIB3_CREATE_CONNECTION(
-            address,
-            timeout=timeout,
-            source_address=source_address,
-            socket_options=socket_options,
-        )
-
     ordered = _interleave_addrinfos(infos)
-    has_numeric_timeout = isinstance(timeout, (int, float))
-    total_timeout = float(timeout) if has_numeric_timeout else None
-    if total_timeout is not None and total_timeout <= 0:
-        raise TimeoutError("timed out")
-    deadline = (time.monotonic() + total_timeout) if total_timeout is not None else None
     stagger_s = max(0.01, float(stagger))
 
     pending: list[socket.socket] = []
@@ -327,10 +361,14 @@ def _happy_eyeballs_create_connection(
     last_err: OSError | None = None
 
     def _finish_winner(winner: socket.socket) -> socket.socket:
-        if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
-            winner.settimeout(socket.getdefaulttimeout())
-        else:
+        try:
+            network_checkpoint()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
             winner.settimeout(timeout)
+        except BaseException:
+            winner.close()
+            raise
         return winner
 
     def _start_next() -> socket.socket | None:
@@ -375,6 +413,10 @@ def _happy_eyeballs_create_connection(
                 raise TimeoutError("timed out")
 
             if (not pending or now >= next_launch) and next_idx < len(ordered):
+                # Keep racing the remaining addresses even if every slot is
+                # occupied by an unresponsive peer.
+                if len(pending) >= _HAPPY_EYEBALLS_MAX_INFLIGHT:
+                    pending.pop(0).close()
                 winner = _start_next()
                 if winner is not None:
                     return winner
@@ -393,7 +435,7 @@ def _happy_eyeballs_create_connection(
                 if remaining <= 0:
                     raise TimeoutError("timed out")
                 wait_s = min(wait_s, remaining)
-            if next_idx < len(ordered) and len(pending) < _HAPPY_EYEBALLS_MAX_INFLIGHT:
+            if next_idx < len(ordered):
                 stagger_rem = next_launch - now
                 if stagger_rem > 0:
                     wait_s = min(wait_s, stagger_rem)

@@ -63,6 +63,7 @@ from .mediaexport import (
     MEDIAEXPORT_KIND,
     MEDIAEXPORT_VERSION,
     build_mediaexport_document,
+    supported_titles,
     track_rows_from_streams,
 )
 from .naming import clean_part
@@ -264,6 +265,18 @@ class Entry:
     #: Exact title half before track-derived release fields were appended.
     #: Optional for compatibility with exports written before this was retained.
     release_name_base: str = ""
+    # Keep per-source request contexts out of global playback headers.
+    import_sources: tuple[dict[str, Any], ...] = ()
+
+    def _bundled_import(self) -> Entry:
+        records = list(self.import_sources)
+        if self.json_manifest:
+            records.append({"type": "json", "document": self.json_manifest})
+        return replace(
+            self, import_sources=(), manifest_url="", alternate_manifest_urls=(),
+            # Equal codec/bitrate does not imply identical foreign sources.
+            merge_manifests=False, json_manifest=source_bundle(records, mode="collection"), headers={},
+        )
 
     def key_ids(self) -> list[str]:
         """The key ids this entry can open, lower-case hex, no dashes."""
@@ -294,6 +307,8 @@ class Entry:
         download without a licence request, a CDM or a signed-in account - and
         without one line of the download path knowing an import happened.
         """
+        if self.import_sources:
+            return self._bundled_import().playback()
         title = self.title if self.title is not None else Title(id="", kind=TitleKind.MOVIE, name="")
         sample_aes = normalize_sample_aes_records(self.hls_sample_aes) if self.hls_sample_aes else ()
         sample_aes_decryptor = SampleAesDecryptor.from_records(sample_aes) if sample_aes else None
@@ -379,6 +394,8 @@ class Entry:
         )
 
     def as_document(self) -> dict[str, Any]:
+        if self.import_sources:
+            return self._bundled_import().as_document()
         document: dict[str, Any] = {
             "save_name": self.save_name,
             "title": _title_document(self.title) if self.title is not None else {},
@@ -550,6 +567,7 @@ class Document:
     #: adapters set their own value so the UI can force the generic downloader
     #: even when the source service happens to be installed.
     source_format: str = KIND
+    refused: list[tuple[dict[str, Any], str]] = field(default_factory=list)
 
     @property
     def is_native(self) -> bool:
@@ -562,6 +580,8 @@ class Document:
     def add(self, entry: Entry) -> None:
         """Replace retries of the same title/variant, never just a namesake."""
         title = entry.title
+        if title is not None and title.id:
+            self.refused = [(row, reason) for row, reason in self.refused if row.get("id") != title.id]
         if title is not None and title.id and entry.save_name:
             for index, existing in enumerate(self.entries):
                 other = existing.title
@@ -941,7 +961,7 @@ def _is_native_mediaexport(raw: dict[str, Any]) -> bool:
     if _text(raw.get("kind")) != MEDIAEXPORT_KIND:
         return False
     gen = raw.get("generator")
-    if not isinstance(gen, dict) or not _text(gen.get("app")).strip().casefold().startswith("unidl"):
+    if not isinstance(gen, dict) or _text(gen.get("app")).strip().casefold() != "unidl":
         return False
     titles = raw.get("titles")
     if not isinstance(titles, list) or not titles:
@@ -967,6 +987,7 @@ def _load_native_mediaexport(raw: dict[str, Any]) -> Document:
     if not isinstance(titles, list) or not titles:
         raise ExportError("has no titles in it")
 
+    titles, refused = supported_titles(titles, native=True)
     first_ext = titles[0]["x-unidl"]
     service_tag = _text(svc.get("tag")).strip()
     service = _text(first_ext.get("service")).strip() or service_tag.lower()
@@ -979,6 +1000,8 @@ def _load_native_mediaexport(raw: dict[str, Any]) -> Document:
     entries: list[Entry] = []
     for title_doc in titles:
         ext = title_doc["x-unidl"]
+        if (_text(ext.get("service")).strip() or service_tag.lower()) != service:
+            raise ExportError("Native mediaexport contains titles from different services")
         native_version = ext.get("version")
         if type(native_version) is not int or native_version not in {1, 2, VERSION}:
             raise ExportError(
@@ -1004,6 +1027,7 @@ def _load_native_mediaexport(raw: dict[str, Any]) -> Document:
         created=_text(raw.get("created")),
         app=app,
         entries=entries,
+        refused=refused,
         source_format=KIND,
     )
 
